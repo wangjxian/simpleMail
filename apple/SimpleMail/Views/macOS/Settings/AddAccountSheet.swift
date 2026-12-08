@@ -16,6 +16,7 @@ struct AddAccountSheet: View {
     @State private var reveal = false
     @State private var name = ""
     @State private var sender = ""
+    @State private var colorHex = AppStore.accountPalette[0]
     @State private var signature = ""
     @State private var proxyID: String?
     @State private var imap = Endpoint(host: "", port: 993, starttls: false)
@@ -49,6 +50,7 @@ struct AddAccountSheet: View {
                     }
                     TextField("显示名称", text: $name)
                     TextField("发件人名称", text: $sender)
+                    colorPicker
                     ProxyPicker(proxies: store.proxies, selection: $proxyID)
                     if account != nil {
                         TextField("签名", text: $signature, axis: .vertical).lineLimit(2...4)
@@ -83,8 +85,8 @@ struct AddAccountSheet: View {
         }
         .frame(width: 670, height: 630)
         .task {
-            profiles = await providerProfiles()
             load(account)
+            profiles = await providerProfiles()
         }
     }
 
@@ -95,11 +97,44 @@ struct AddAccountSheet: View {
         email = account?.email ?? ""
         name = account?.displayName ?? ""
         sender = account?.senderName ?? ""
+        let usedColors = Set(store.accounts.map(\.colorHex))
+        colorHex = account?.colorHex ?? AppStore.accountPalette.first(where: { !usedColors.contains($0) }) ?? AppStore.accountPalette[0]
         signature = account?.signatureHtml ?? ""
         proxyID = account?.proxyId
         if let endpoint = account?.imap { imap = endpoint }
         if let endpoint = account?.smtp { smtp = endpoint }
         clientID = account?.clientId ?? ((try? store.engine?.getGeneralSettings().googleClientId) ?? "")
+    }
+
+    private var colorPicker: some View {
+        let names = ["蓝色", "红色", "琥珀色", "绿色", "紫色", "粉色", "青色", "靛色"]
+        return LabeledContent("账户颜色") {
+            HStack(spacing: 8) {
+                if !AppStore.accountPalette.contains(colorHex), let color = Color(hex: colorHex) {
+                    Circle().fill(color).frame(width: 16, height: 16)
+                        .accessibilityLabel("当前颜色 \(colorHex)")
+                }
+                ForEach(AppStore.accountPalette.indices, id: \.self) { index in
+                    colorSwatch(AppStore.accountPalette[index], name: names[index])
+                }
+            }
+        }
+    }
+
+    private func colorSwatch(_ hex: String, name: String) -> some View {
+        let selected = colorHex == hex
+        return Button {
+            colorHex = hex
+        } label: {
+            Circle().fill(Color(hex: hex) ?? .secondary).frame(width: 16, height: 16)
+                .padding(3)
+                .background { Circle().strokeBorder(selected ? Color.primary : Color.clear, lineWidth: 1) }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(name)
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var redirect: String? { try? googleRedirectUri(clientId: clientID.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -209,7 +244,7 @@ struct AddAccountSheet: View {
             if let account {
                 _ = try await engine.updateAccount(input: UpdateAccountInput(id: account.id, displayName: name, senderName: sender,
                     proxyId: proxyID, signatureHtml: signature, imap: profileID == "custom" ? imap : nil,
-                    smtp: profileID == "custom" ? smtp : nil), newSecret: password.isEmpty ? nil : password)
+                    smtp: profileID == "custom" ? smtp : nil, colorHex: colorHex), newSecret: password.isEmpty ? nil : password)
             } else {
                 let address = email.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let existing = store.accounts.first(where: { $0.email.caseInsensitiveCompare(address) == .orderedSame }) {
@@ -219,7 +254,8 @@ struct AddAccountSheet: View {
                     return
                 }
                 _ = try await engine.addDirectAccount(input: DirectAccountInput(profileId: profileID, email: email, displayName: name, senderName: sender,
-                    proxyId: proxyID, imap: profileID == "custom" ? imap : nil, smtp: profileID == "custom" ? smtp : nil), password: password)
+                    proxyId: proxyID, imap: profileID == "custom" ? imap : nil, smtp: profileID == "custom" ? smtp : nil,
+                    colorHex: colorHex), password: password)
             }
             store.refresh()
             dismiss()
@@ -242,7 +278,7 @@ struct AddAccountSheet: View {
             if let account {
                 guard address.caseInsensitiveCompare(account.email) == .orderedSame else { throw AppError("授权的 Google 邮箱与当前账户不同") }
                 _ = try await engine.updateAccount(input: UpdateAccountInput(id: account.id, displayName: name, senderName: sender, proxyId: proxyID,
-                    signatureHtml: signature, imap: nil, smtp: nil), newSecret: nil)
+                    signatureHtml: signature, imap: nil, smtp: nil, colorHex: colorHex), newSecret: nil)
                 try await engine.reauthorizeGmail(accountId: account.id, refreshToken: refresh, accessToken: tokens.accessToken)
             } else {
                 if let existing = store.accounts.first(where: { $0.email.caseInsensitiveCompare(address) == .orderedSame }) {
@@ -251,7 +287,7 @@ struct AddAccountSheet: View {
                     return
                 }
                 _ = try await engine.addGmailAccount(input: GmailAccountInput(email: address, displayName: name, senderName: sender,
-                    clientId: client, proxyId: proxyID), refreshToken: refresh, accessToken: tokens.accessToken)
+                    clientId: client, proxyId: proxyID, colorHex: colorHex), refreshToken: refresh, accessToken: tokens.accessToken)
             }
             store.refresh()
             dismiss()

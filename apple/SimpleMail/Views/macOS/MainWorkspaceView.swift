@@ -56,6 +56,10 @@ struct MainWorkspaceView: View {
             RecallBanner().padding(.bottom, 14)
         }
         .sheet(isPresented: $store.accountSheet) { AddAccountSheet(account: store.editingAccount) }
+        .onAppear { Task { @MainActor in store.restoreFromTrayBackgroundMode() } }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
+            store.rebuildDateSections()
+        }
         .task { await store.start() }
     }
 

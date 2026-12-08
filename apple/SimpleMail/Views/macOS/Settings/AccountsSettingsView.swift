@@ -18,7 +18,11 @@ struct AccountsSettingsView: View {
             List(store.accounts, id: \.id) { account in
                 HStack {
                     VStack(alignment: .leading) {
-                        Text(account.displayName.isEmpty ? account.email : account.displayName).fontWeight(.semibold)
+                        HStack(spacing: 6) {
+                            Circle().fill(store.accountColors[account.id] ?? .secondary).frame(width: 8, height: 8)
+                                .accessibilityHidden(true)
+                            Text(account.displayName.isEmpty ? account.email : account.displayName).fontWeight(.semibold)
+                        }
                         Text("\(account.email) · \(account.transport == "gmail_api" ? "OAuth2" : "IMAP / SMTP")")
                             .font(.caption).foregroundStyle(.secondary)
                         if let error = store.accountErrors[account.id] { Text(error).foregroundStyle(.orange).font(.caption) }
@@ -37,7 +41,12 @@ struct AccountsSettingsView: View {
         .sheet(isPresented: $adding) { AddAccountSheet(account: editing) }
         .confirmationDialog("移除本机邮箱账户？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
             Button("移除账户", role: .destructive) {
-                if let account = removing { store.perform { try await store.engine?.removeAccount(accountId: account.id) } }
+                if let account = removing {
+                    store.perform {
+                        defer { store.refresh() }
+                        try await store.engine?.removeAccount(accountId: account.id)
+                    }
+                }
             }
         } message: { Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。") }
     }

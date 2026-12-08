@@ -12,8 +12,20 @@ final class QuickLookPreview: NSObject, @preconcurrency QLPreviewPanelDataSource
         self.urls = urls
         if let responder { responder.window?.makeFirstResponder(responder) }
         panel.updateController()
+        if let responder, panel.currentController == nil || (panel.currentController as? QuickLookAnchor.PreviewResponder) === responder {
+            panel.dataSource = self
+            panel.delegate = self
+        }
         panel.reloadData()
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    func dismiss() {
+        urls = []
+        guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.dataSource === self else { return }
+        panel.dataSource = nil
+        panel.delegate = nil
+        panel.orderOut(nil)
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { urls.count }
@@ -40,12 +52,7 @@ struct QuickLookAnchor: NSViewRepresentable {
         override var acceptsFirstResponder: Bool { true }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
-            if newWindow == nil, QLPreviewPanel.sharedPreviewPanelExists(),
-               let panel = QLPreviewPanel.shared(), let preview, panel.dataSource === preview {
-                panel.dataSource = nil
-                panel.delegate = nil
-                panel.orderOut(nil)
-            }
+            if newWindow == nil { preview?.dismiss() }
             super.viewWillMove(toWindow: newWindow)
         }
 

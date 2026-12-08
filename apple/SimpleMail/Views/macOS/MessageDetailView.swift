@@ -11,15 +11,25 @@ struct MessageDetailView: View {
             if store.selection.count > 1 {
                 bulk
             } else if let detail = store.detail {
-                ReadingPane(detail: detail).id(detail.summary.id)
+                ReadingPane(detail: detail)
+                    .allowsHitTesting(store.selection == [detail.summary.id])
+                    .accessibilityHidden(store.selection != [detail.summary.id])
+                    .opacity(store.detailLoading ? 0.35 : 1)
+                    .overlay(alignment: .topTrailing) {
+                        if store.detailLoading {
+                            ProgressView().controlSize(.small).padding(8)
+                                .background(.regularMaterial, in: Capsule()).padding(8)
+                                .accessibilityLabel("正在加载邮件")
+                        }
+                    }
             } else if store.detailLoading {
                 ProgressView("正在加载邮件…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = store.detailError, let id = store.selection.first {
                 ContentUnavailableView {
                     Label("无法加载邮件", systemImage: "exclamationmark.triangle")
                 } description: { Text(error) } actions: {
-                    if let row = store.messages.first(where: { $0.id == id }) {
-                        Button("重试") { store.loadDetail(account: row.accountId, id: id) }
+                    if let account = store.selectedAccountID {
+                        Button("重试") { store.loadDetail(account: account, id: id) }
                     }
                 }
             } else {
@@ -77,11 +87,12 @@ private struct ReadingPane: View {
     let detail: FfiMessageDetail
     @State private var showSender = false
     @State private var allRecipients = false
-    @State private var allowOnce = false
-    @State private var trustedOverride: Bool?
+    @State private var allowOnceMessageID: Int64?
+    @State private var trustedOverride: (messageID: Int64, trusted: Bool)?
     @State private var downloads: [Int64: URL] = [:]
     @State private var downloading: Set<Int64> = []
     @State private var selectedAttachments: Set<Int64> = []
+    @State private var attachmentSession = UUID()
     @State private var preview = QuickLookPreview()
     @FocusState private var attachmentFocused: Bool
 
@@ -93,7 +104,9 @@ private struct ReadingPane: View {
         return nil
     }
     private var remoteImages: Bool {
-        allowOnce || (trustedOverride ?? detail.senderTrusted) || ((try? store.engine?.getGeneralSettings().blockRemoteImages) == false)
+        let id = detail.summary.id
+        let trusted = trustedOverride?.messageID == id ? trustedOverride?.trusted : nil
+        return allowOnceMessageID == id || (trusted ?? detail.senderTrusted) || !store.blockRemoteImages
     }
     private var sender: String { detail.summary.fromName.isEmpty ? detail.summary.fromAddr : detail.summary.fromName }
 
@@ -104,7 +117,7 @@ private struct ReadingPane: View {
                 HStack {
                     Label("已拦截远程图片与追踪像素", systemImage: "shield.lefthalf.filled")
                     Spacer(minLength: 4)
-                    Button("显示图片") { allowOnce = true }
+                    Button("显示图片") { allowOnceMessageID = detail.summary.id }
                     Button("始终信任此发件人", action: trust)
                 }
                 .padding(9).background(.quaternary)
@@ -124,6 +137,25 @@ private struct ReadingPane: View {
             }
             if !detail.attachments.isEmpty { attachments }
         }
+        .onChange(of: detail.summary.id) { resetMessageScopedState() }
+        .onChange(of: store.selection) { resetSelectionScopedState() }
+        .onDisappear { resetMessageScopedState() }
+    }
+
+    private func resetMessageScopedState() {
+        allowOnceMessageID = nil
+        trustedOverride = nil
+        resetSelectionScopedState()
+    }
+
+    private func resetSelectionScopedState() {
+        showSender = false
+        allRecipients = false
+        downloads = [:]
+        downloading = []
+        selectedAttachments = []
+        attachmentSession = UUID()
+        preview.dismiss()
     }
 
     private var header: some View {
@@ -148,6 +180,14 @@ private struct ReadingPane: View {
                 if recipients.count > 2 {
                     Button(allRecipients ? "收起" : "等 \(recipients.count) 人 ▾") { allRecipients.toggle() }
                         .buttonStyle(.link)
+                }
+                if let accountName = store.accountNames[detail.summary.accountId] {
+                    HStack(spacing: 4) {
+                        Circle().fill(store.accountColors[detail.summary.accountId] ?? .secondary).frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                        Text(accountName).lineLimit(1)
+                    }
+                    .help(accountName)
                 }
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(detail.summary.receivedAt)), format: .dateTime.year().month().day().hour().minute())
@@ -191,7 +231,7 @@ private struct ReadingPane: View {
     private func trust() {
         store.run {
             try store.engine?.setSenderTrustRemoteImages(email: detail.summary.fromAddr, trusted: true)
-            trustedOverride = true
+            trustedOverride = (detail.summary.id, true)
         }
     }
 
@@ -240,20 +280,35 @@ private struct ReadingPane: View {
     }
 
     private func previewFiles(_ attachments: [FfiAttachment]) {
+        let session = attachmentSession
         store.perform {
             var urls: [URL] = []
             for attachment in attachments {
-                urls.append(try await download(attachment))
+                guard let url = try await download(attachment, session: session) else { return }
+                urls.append(url)
             }
-            preview.show(urls)
+            if isCurrentAttachmentSession(session) { preview.show(urls) }
         }
     }
 
-    private func download(_ attachment: FfiAttachment) async throws -> URL {
+    private func isCurrentAttachmentSession(_ session: UUID) -> Bool {
+        session == attachmentSession && store.isMainWindowVisible && store.inlineCompose == nil
+            && store.selection == [detail.summary.id] && store.detail?.summary.id == detail.summary.id
+    }
+
+    private func download(_ attachment: FfiAttachment, session: UUID) async throws -> URL? {
+        guard isCurrentAttachmentSession(session) else { return nil }
         guard let engine = store.engine else { throw AppError("邮件资料库尚未打开") }
         downloading.insert(attachment.id)
-        defer { downloading.remove(attachment.id) }
-        let path = try await engine.downloadAttachment(accountId: detail.summary.accountId, attachmentId: attachment.id)
+        defer { if isCurrentAttachmentSession(session) { downloading.remove(attachment.id) } }
+        let path: String
+        do {
+            path = try await engine.downloadAttachment(accountId: detail.summary.accountId, attachmentId: attachment.id)
+        } catch {
+            guard isCurrentAttachmentSession(session) else { return nil }
+            throw error
+        }
+        guard isCurrentAttachmentSession(session) else { return nil }
         let url = URL(fileURLWithPath: path)
         try QuarantineHelper.apply(to: url)
         downloads[attachment.id] = url
@@ -262,8 +317,9 @@ private struct ReadingPane: View {
 
     private func open(_ attachment: FfiAttachment, saveAs: Bool = false) {
         guard !downloading.contains(attachment.id) else { return }
+        let session = attachmentSession
         store.perform {
-            let url = try await download(attachment)
+            guard let url = try await download(attachment, session: session) else { return }
             if saveAs {
                 let panel = NSSavePanel()
                 panel.nameFieldStringValue = attachment.filename

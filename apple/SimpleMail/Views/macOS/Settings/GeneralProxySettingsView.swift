@@ -92,8 +92,11 @@ struct GeneralProxySettingsView: View {
     private func save() {
         guard let settings else { return }
         Task {
-            do { try await store.engine?.saveGeneralSettings(settings: settings); feedback = "已保存" }
-            catch { feedback = message(for: error) }
+            do {
+                try await store.engine?.saveGeneralSettings(settings: settings)
+                store.refreshGeneralSettings()
+                feedback = "已保存"
+            } catch { feedback = message(for: error) }
         }
     }
 

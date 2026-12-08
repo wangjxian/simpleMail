@@ -28,19 +28,24 @@ struct MailWebView: NSViewRepresentable {
         coordinator.blocks = blocks
         if coordinator.message != summary.id || coordinator.csp != csp {
             coordinator.cancelLoads()
+            web.stopLoading()
+            let switchedMessage = coordinator.message != summary.id
+            let clearWebsiteData = switchedMessage && coordinator.remoteDataMayExist
+            coordinator.remoteDataMayExist = showRemoteImages || (!switchedMessage && coordinator.remoteDataMayExist)
             coordinator.message = summary.id
             coordinator.account = summary.accountId
             coordinator.csp = csp
             coordinator.ready = false
-            coordinator.initial = true
+            coordinator.initial = false
             coordinator.applied = nil
-            coordinator.navigation = web.loadHTMLString("""
+            coordinator.navigation = nil
+            coordinator.load("""
             <!doctype html><html><head><meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="\(csp)">
             <style>body{font:15px -apple-system;line-height:1.6;margin:20px;overflow-wrap:anywhere}
             img{max-width:100%;height:auto} pre{white-space:pre-wrap} table{max-width:100%}</style>
             </head><body>\(detail.html)</body></html>
-            """, baseURL: nil)
+            """, in: web, clearingWebsiteData: clearWebsiteData)
         } else {
             coordinator.applyTranslation(in: web)
         }
@@ -48,6 +53,7 @@ struct MailWebView: NSViewRepresentable {
 
     static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
         coordinator.cancelLoads()
+        coordinator.pendingHTML = nil
         web.stopLoading()
     }
 
@@ -57,14 +63,34 @@ struct MailWebView: NSViewRepresentable {
         var account = ""
         var message: Int64?
         var csp = ""
+        var remoteDataMayExist = false
         var blocks: [FfiTranslatedBlock]?
         var ready = false
         var initial = false
         var applied: [UInt32: String]?
         weak var navigation: WKNavigation?
+        var pendingHTML: String?
         private var loads: [ObjectIdentifier: (WKURLSchemeTask, Task<Void, Never>)] = [:]
 
         init(engine: SimpleMailEngine) { self.engine = engine }
+
+        func load(_ html: String, in web: WKWebView, clearingWebsiteData: Bool) {
+            if pendingHTML != nil {
+                pendingHTML = html
+            } else if clearingWebsiteData {
+                pendingHTML = html
+                web.configuration.websiteDataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                                                              modifiedSince: .distantPast) { [weak self, weak web] in
+                    guard let self, let web, let html = pendingHTML else { return }
+                    pendingHTML = nil
+                    initial = true
+                    navigation = web.loadHTMLString(html, baseURL: nil)
+                }
+            } else {
+                initial = true
+                navigation = web.loadHTMLString(html, baseURL: nil)
+            }
+        }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url else { return .cancel }
@@ -128,13 +154,13 @@ struct MailWebView: NSViewRepresentable {
             let task = Task {
                 do {
                     let asset = try await engine.readInlineCid(accountId: account, messageId: message, cidKey: key)
-                    guard let (job, _) = loads.removeValue(forKey: id) else { return }
+                    guard !Task.isCancelled, let (job, _) = loads.removeValue(forKey: id) else { return }
                     guard let asset else { job.didFailWithError(URLError(.fileDoesNotExist)); return }
                     job.didReceive(URLResponse(url: url, mimeType: asset.mimeType, expectedContentLength: asset.bytes.count, textEncodingName: nil))
                     job.didReceive(asset.bytes)
                     job.didFinish()
                 } catch {
-                    loads.removeValue(forKey: id)?.0.didFailWithError(error)
+                    if !Task.isCancelled { loads.removeValue(forKey: id)?.0.didFailWithError(error) }
                 }
             }
             loads[id] = (urlSchemeTask, task)

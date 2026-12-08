@@ -12,6 +12,8 @@ enum Mailbox: Hashable {
         return nil
     }
 
+    var showsAccountBadges: Bool { accountID == nil }
+
     var role: String? {
         switch self {
         case let .unified(role), let .folder(_, _, role?): role
@@ -22,6 +24,67 @@ enum Mailbox: Hashable {
 
 enum ReadingTranslation {
     case idle, translating, translated(FfiTranslationOutcome), sameLanguage, failed(String)
+}
+
+@MainActor @Observable
+final class TranslationMemoryCache {
+    private var entries: [Int64: ReadingTranslation] = [:]
+    @ObservationIgnored private var recency: [Int64] = []
+
+    var count: Int { entries.count }
+
+    subscript(id: Int64) -> ReadingTranslation? {
+        get {
+            guard let entry = entries[id] else { return nil }
+            touch(id)
+            return entry
+        }
+        set {
+            entries[id] = newValue
+            if newValue != nil { touch(id) }
+            else { recency.removeAll { $0 == id } }
+            // If every entry is in flight, trim as soon as a translation finishes.
+            while entries.count > 20, let oldest = recency.firstIndex(where: { id in
+                if case .translating = entries[id] { return false }
+                return true
+            }) {
+                entries[recency.remove(at: oldest)] = nil
+            }
+        }
+    }
+
+    func removeAll() {
+        entries.removeAll()
+        recency.removeAll()
+    }
+
+    private func touch(_ id: Int64) {
+        recency.removeAll { $0 == id }
+        recency.append(id)
+    }
+}
+
+struct MessageDateSection {
+    let key: Int
+    let messages: [FfiMessageSummary]
+}
+
+private struct PendingRefreshFlags {
+    var folders: Set<String> = []
+    var favorites = false
+    var drafts = false
+    var outbox = false
+    var messages: Mailbox?
+}
+
+extension Color {
+    init?(hex: String) {
+        let bytes = hex.utf8
+        guard bytes.count == 7, bytes.first == 35,
+              bytes.dropFirst().allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+              let rgb = UInt32(hex.dropFirst(), radix: 16) else { return nil }
+        self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+    }
 }
 
 struct Toast: Identifiable {
@@ -48,9 +111,23 @@ final class EventBridge: MailEventListener {
 
 @MainActor @Observable
 final class AppStore {
+    static let accountPalette = ["#2563EB", "#DC2626", "#D97706", "#059669", "#7C3AED", "#DB2777", "#0891B2", "#4F46E5"]
+
     var engine: SimpleMailEngine?
     var startupError: String?
-    var accounts: [FfiAccount] = []
+    private(set) var accounts: [FfiAccount] = [] {
+        didSet {
+            accountColors = Dictionary(uniqueKeysWithValues: accounts.compactMap { account in
+                Color(hex: account.colorHex).map { (account.id, $0) }
+            })
+            accountNames = Dictionary(uniqueKeysWithValues: accounts.map {
+                ($0.id, $0.displayName.isEmpty ? $0.email : $0.displayName)
+            })
+        }
+    }
+    private(set) var accountColors: [String: Color] = [:]
+    private(set) var accountNames: [String: String] = [:]
+    private(set) var blockRemoteImages = true
     var proxies: [ProxyInput] = []
     var folders: [String: [FfiFolder]] = [:]
     var favorites: [FfiFolder] = []
@@ -60,29 +137,26 @@ final class AppStore {
     var mailbox: Mailbox = .unified("inbox") {
         didSet {
             guard mailbox != oldValue else { return }
-            selection = []
-            detail = nil
-            messages = []
-            olderMessagesAvailable = true
-            refreshList()
+            reloadMailbox()
         }
     }
     var filter: MessageFilter = .all {
         didSet {
-            selection = []
-            detail = nil
-            messages = []
-            olderMessagesAvailable = true
-            refreshList()
+            guard filter != oldValue else { return }
+            reloadMailbox()
         }
     }
-    var messages: [FfiMessageSummary] = []
-    var olderMessagesAvailable = true
-    var selection: Set<Int64> = []
-    var detail: FfiMessageDetail?
-    var detailLoading = false
-    var detailError: String?
-    var translations: [Int64: ReadingTranslation] = [:]
+    private(set) var messages: [FfiMessageSummary] = [] {
+        didSet { rebuildDateSections() }
+    }
+    private(set) var dateSections: [MessageDateSection] = []
+    private(set) var olderMessagesAvailable = false
+    private(set) var selection: Set<Int64> = []
+    private(set) var selectedAccountID: String?
+    private(set) var detail: FfiMessageDetail?
+    private(set) var detailLoading = false
+    private(set) var detailError: String?
+    let translations = TranslationMemoryCache()
     var drafts: [FfiDraft] = []
     var outbox: [FfiOutboxItem] = []
     var allOutbox: [FfiOutboxItem] = []
@@ -92,13 +166,21 @@ final class AppStore {
     var accountSheet = false
     var settingsTab = SettingsTab.accounts
     var editingAccount: FfiAccount?
-    weak var mainWindow: NSWindow?
+    private(set) var isMainWindowVisible = true
+    private(set) weak var mainWindow: NSWindow?
+    @ObservationIgnored private let workspaceWindows = NSHashTable<NSWindow>.weakObjects()
     var openMain: (@MainActor () -> Void)? {
         didSet { routeNotificationClicksIfReady() }
     }
     var openCompose: (@MainActor (ComposeWindowTarget) -> Void)?
     private var expanded = UserDefaults.standard.dictionary(forKey: "mailboxExpansion") as? [String: Bool] ?? [:]
     private var toastQueue: [Toast] = []
+    private var nextPageCursor: MessagePageCursor?
+    private var lastMailbox: Mailbox?
+    private var lastSelectedMessage: (id: Int64, account: String)?
+    private var lastInlineDraftID: Int64?
+    private var translationGeneration = 0
+    private var pendingRefresh = PendingRefreshFlags()
     private var refreshTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
@@ -126,6 +208,7 @@ final class AppStore {
             self.engine = engine
             monitor = NetworkMonitor(engine: engine)
             startupError = nil
+            refreshGeneralSettings()
             refresh()
             routeNotificationClicksIfReady()
         } catch { startupError = message(for: error) }
@@ -141,62 +224,246 @@ final class AppStore {
     func refresh() {
         guard let engine else { return }
         run {
-            accounts = try engine.listAccounts()
+            let updatedAccounts = try engine.listAccounts()
+            if accounts != updatedAccounts { accounts = updatedAccounts }
             proxies = try engine.listProxies()
-            folders = try Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, try engine.listFolders(accountId: $0.id)) })
-            favorites = try engine.listFavoriteFolders()
             counts = try engine.unifiedCounts()
             allOutbox = try engine.listOutbox(accountId: nil)
-            if case let .folder(id, account, _) = mailbox, folders[account]?.contains(where: { $0.id == id }) != true {
-                mailbox = .unified("inbox")
-            }
-            refreshList()
+            guard isMainWindowVisible else { return }
+            folders = try Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, try engine.listFolders(accountId: $0.id)) })
+            favorites = try engine.listFavoriteFolders()
+            if !fallbackFromMissingFolder() { refreshList() }
         }
+    }
+
+    func refreshGeneralSettings() {
+        if let settings = try? engine?.getGeneralSettings() { blockRemoteImages = settings.blockRemoteImages }
+    }
+
+    func attachWorkspaceWindow(_ window: NSWindow) {
+        workspaceWindows.add(window)
+        mainWindow = window
+    }
+
+    func detachWorkspaceWindow(_ window: NSWindow) {
+        workspaceWindows.remove(window)
+        if mainWindow === window { mainWindow = workspaceWindows.anyObject }
+    }
+
+    func workspaceWindowClosed(_ window: NSWindow) {
+        detachWorkspaceWindow(window)
+        if mainWindow == nil { enterTrayBackgroundMode() }
+    }
+
+    func enterTrayBackgroundMode() {
+        guard isMainWindowVisible else { return }
+        isMainWindowVisible = false
+        pendingRefresh = PendingRefreshFlags(outbox: pendingRefresh.outbox)
+        if let draft = inlineCompose, !draft.busy {
+            if draft.close() {
+                lastInlineDraftID = draft.draftID
+                inlineCompose = nil
+            } else if !draft.status.isEmpty {
+                showToast(draft.status)
+            }
+        }
+        lastMailbox = mailbox
+        lastSelectedMessage = if selection.count == 1, let id = selection.first, let account = selectedAccountID {
+            (id, account)
+        } else {
+            nil
+        }
+        clearDetail()
+        selection = []
+        if !messages.isEmpty { messages = [] }
+        nextPageCursor = nil
+        olderMessagesAvailable = true
+        drafts = []
+        outbox = []
+        translationGeneration += 1
+        translations.removeAll()
+        engine?.releaseMemory()
+    }
+
+    func restoreFromTrayBackgroundMode() {
+        guard !isMainWindowVisible else { return }
+        if let lastMailbox { mailbox = lastMailbox }
+        isMainWindowVisible = true
+        refresh()
+        if let target = lastSelectedMessage, mailbox == lastMailbox {
+            selection = [target.id]
+            loadDetail(account: target.account, id: target.id)
+        }
+        if let id = lastInlineDraftID {
+            run {
+                if inlineCompose == nil, let draft = try engine?.getDraft(draftId: id) { openDraft(draft) }
+                lastInlineDraftID = nil
+            }
+        }
+    }
+
+    private func fallbackFromMissingFolder() -> Bool {
+        guard case let .folder(id, account, _) = mailbox,
+              folders[account]?.contains(where: { $0.id == id }) != true else { return false }
+        mailbox = .unified("inbox")
+        return true
+    }
+
+    private func reloadMailbox() {
+        clearDetail()
+        selection = []
+        if !messages.isEmpty { messages = [] }
+        nextPageCursor = nil
+        olderMessagesAvailable = false
+        drafts = []
+        outbox = []
+        refreshList()
     }
 
     func refreshList(older: Bool = false) {
-        guard let engine else { return }
+        guard isMainWindowVisible, let engine, !older || nextPageCursor != nil else { return }
         run {
             switch mailbox.role {
             case "drafts":
-                drafts = try engine.listDrafts(accountId: mailbox.accountID)
-                if mailbox.accountID == nil { messages = []; return }
+                if !older { drafts = try engine.listDrafts(accountId: mailbox.accountID) }
+                if mailbox.accountID == nil { return }
             case "outbox":
-                outbox = try engine.listOutbox(accountId: mailbox.accountID)
-                messages = []
+                refreshOutbox()
                 return
             default: break
             }
-            let scope: MessageListScope = switch mailbox {
-            case let .unified(role): .unified(role: role)
-            case let .folder(id, _, _): .folder(folderId: id)
-            }
-            let pageSize = 150
-            let limit = older ? pageSize : max(messages.count, pageSize)
-            let page = try engine.listMessages(scope: scope, filter: filter, limit: UInt32(limit), offset: older ? UInt32(messages.count) : 0)
-            olderMessagesAvailable = page.count == limit
-            if older { messages += page } else { messages = page }
+            try refreshMessages(engine, older: older)
         }
     }
 
-    private func receive(_ event: FfiMailEvent) {
+    private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) throws {
+        guard mailbox.role != "outbox", mailbox != .unified("drafts") else { return }
+        let scope: MessageListScope = switch mailbox {
+        case let .unified(role): .unified(role: role)
+        case let .folder(id, _, _): .folder(folderId: id)
+        }
+        let pageSize = 150
+        let windowLimit = UInt32(min(max(messages.count, pageSize), pageSize * 3))
+        let page = try engine.listMessagesPage(scope: scope, filter: filter, cursor: older ? nextPageCursor : nil,
+                                              limit: older ? UInt32(pageSize) : windowLimit)
+        if older {
+            var ids = Set(messages.map(\.id))
+            let additions = page.items.filter { ids.insert($0.id).inserted }
+            if !additions.isEmpty { messages += additions }
+        } else {
+            var refreshed = page.items
+            if messages.count > Int(windowLimit), page.hasMore, let boundary = refreshed.last {
+                var ids = Set(refreshed.map(\.id))
+                let tail = messages.filter {
+                    ($0.receivedAt, $0.id) < (boundary.receivedAt, boundary.id) && ids.insert($0.id).inserted
+                }
+                if !tail.isEmpty {
+                    refreshed += tail
+                    if messages != refreshed { messages = refreshed }
+                    return
+                }
+            }
+            if messages != refreshed { messages = refreshed }
+        }
+        nextPageCursor = page.nextCursor
+        olderMessagesAvailable = page.hasMore
+    }
+
+    private func refreshOutbox() {
+        outbox = mailbox.accountID.map { id in allOutbox.filter { $0.accountId == id } } ?? allOutbox
+    }
+
+    func rebuildDateSections() {
+        guard !messages.isEmpty else { dateSections = []; return }
+        let calendar = Calendar.current
+        let now = Date.now
+        let today = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        let week = calendar.dateInterval(of: .weekOfYear, for: now)
+        let month = calendar.dateInterval(of: .month, for: now)
+        let groups = Dictionary(grouping: messages) { summary -> Int in
+            let date = Date(timeIntervalSince1970: Double(summary.receivedAt))
+            if date >= today && date < tomorrow { return 0 }
+            if date >= yesterday && date < today { return 1 }
+            if let week, date >= week.start && date < week.end { return 2 }
+            if let month, date >= month.start && date < month.end { return 3 }
+            return 4
+        }
+        dateSections = groups.keys.sorted().map { MessageDateSection(key: $0, messages: groups[$0] ?? []) }
+    }
+
+    func receive(_ event: FfiMailEvent) {
         switch event {
         case let .syncStatusChanged(id, status):
             statuses[id] = status
             if status == .idle { accountErrors[id] = nil }
+            return
         case let .accountAuthError(id, message):
             accountErrors[id] = message
-        case let .toast(_, message), let .outboxFailed(_, _, message):
+            return
+        case let .toast(_, message):
             showToast(message)
-        default: break
+            return
+        case let .outboxFailed(_, _, message):
+            showToast(message)
+            pendingRefresh.outbox = true
+        case .outboxUpdated, .outboxSent:
+            pendingRefresh.outbox = true
+        case .draftsUpdated:
+            pendingRefresh.drafts = true
+        case let .foldersUpdated(account):
+            guard accounts.contains(where: { $0.id == account }) else { return }
+            if isMainWindowVisible {
+                queueMessageRefresh(account: account, folderIDs: [])
+                pendingRefresh.favorites = true
+            }
+        case let .messagesUpdated(account, folderIDs):
+            queueMessageRefresh(account: account, folderIDs: folderIDs)
+        case let .newMessages(account, _):
+            queueMessageRefresh(account: account, folderIDs: [])
         }
         if refreshTask == nil {
             refreshTask = Task {
                 try? await Task.sleep(for: .milliseconds(80))
                 refreshTask = nil
-                refresh()
+                applyPendingRefresh()
             }
         }
+    }
+
+    private func queueMessageRefresh(account: String, folderIDs: [Int64]) {
+        guard isMainWindowVisible else { return }
+        pendingRefresh.folders.insert(account)
+        if favorites.contains(where: { $0.accountId == account }) { pendingRefresh.favorites = true }
+        switch mailbox {
+        case let .unified(role):
+            if !folderIDs.isEmpty, let accountFolders = folders[account], !accountFolders.isEmpty,
+               !accountFolders.contains(where: { $0.role == role && folderIDs.contains($0.id) }) { return }
+            pendingRefresh.messages = mailbox
+        case let .folder(id, owner, _) where owner == account && (folderIDs.isEmpty || folderIDs.contains(id)):
+            pendingRefresh.messages = mailbox
+        default: break
+        }
+    }
+
+    private func applyPendingRefresh() {
+        let pending = pendingRefresh
+        pendingRefresh = PendingRefreshFlags()
+        guard let engine else { return }
+        run { counts = try engine.unifiedCounts() }
+        if pending.outbox { run { allOutbox = try engine.listOutbox(accountId: nil) } }
+        guard isMainWindowVisible else { return }
+        for id in pending.folders where accounts.contains(where: { $0.id == id }) {
+            run {
+                folders[id] = try engine.listFolders(accountId: id)
+                if mailbox.accountID == id { _ = fallbackFromMissingFolder() }
+            }
+        }
+        if pending.favorites { run { favorites = try engine.listFavoriteFolders() } }
+        if pending.drafts && mailbox.role == "drafts" { run { drafts = try engine.listDrafts(accountId: mailbox.accountID) } }
+        if pending.outbox && mailbox.role == "outbox" { refreshOutbox() }
+        if pending.messages == mailbox { run { try refreshMessages(engine) } }
     }
 
     func isExpanded(_ key: String) -> Bool { expanded[key] ?? (key != "favorites") }
@@ -213,19 +480,28 @@ final class AppStore {
     }
 
     func choose(_ ids: Set<Int64>) {
-        guard ids != selection else { return }
+        guard isMainWindowVisible, ids != selection else { return }
         selection = ids
-        detail = nil
-        detailError = nil
-        detailTask?.cancel()
-        detailLoading = false
-        guard ids.count == 1, let id = ids.first, let message = messages.first(where: { $0.id == id }) else { return }
+        guard ids.count == 1, let id = ids.first, let message = messages.first(where: { $0.id == id }) else {
+            clearDetail()
+            return
+        }
         loadDetail(account: message.accountId, id: id)
     }
 
-    func loadDetail(account: String, id: Int64) {
-        guard let engine else { return }
+    private func clearDetail() {
         detailTask?.cancel()
+        detailTask = nil
+        selectedAccountID = nil
+        detail = nil
+        detailError = nil
+        detailLoading = false
+    }
+
+    func loadDetail(account: String, id: Int64) {
+        guard isMainWindowVisible, let engine else { return }
+        detailTask?.cancel()
+        selectedAccountID = account
         detailLoading = true
         detailError = nil
         detailTask = Task {
@@ -233,11 +509,14 @@ final class AppStore {
                 let loaded = try await engine.loadMessageDetail(accountId: account, messageId: id)
                 guard !Task.isCancelled, selection == [id] else { return }
                 detail = loaded
-                if !loaded.summary.isRead { try engine.markMessagesRead(messageIds: [id], isRead: true) }
+                if !loaded.summary.isRead { run { try engine.markMessagesRead(messageIds: [id], isRead: true) } }
             } catch {
-                if !Task.isCancelled { detailError = message(for: error) }
+                guard !Task.isCancelled else { return }
+                detail = nil
+                detailError = message(for: error)
             }
-            if !Task.isCancelled { detailLoading = false }
+            detailLoading = false
+            detailTask = nil
         }
     }
 
@@ -250,7 +529,6 @@ final class AppStore {
         }
         mailbox = .unified("inbox")
         selection = [message]
-        detail = nil
         loadDetail(account: account, id: message)
     }
 
@@ -262,7 +540,7 @@ final class AppStore {
     }
 
     func translate(_ detail: FfiMessageDetail) {
-        guard let engine else { return }
+        guard isMainWindowVisible, let engine else { return }
         let id = detail.summary.id
         switch translations[id] ?? .idle {
         case .translated:
@@ -271,14 +549,18 @@ final class AppStore {
             break
         case .idle, .failed:
             translations[id] = .translating
+            let generation = translationGeneration
             Task {
                 do {
                     let result = try await engine.translateMessage(accountId: detail.summary.accountId, messageId: id)
+                    guard generation == translationGeneration else { return }
                     switch result {
                     case .alreadyTargetLanguage: translations[id] = .sameLanguage
                     case .translated: translations[id] = .translated(result)
                     }
-                } catch { translations[id] = .failed(message(for: error)) }
+                } catch {
+                    if generation == translationGeneration { translations[id] = .failed(message(for: error)) }
+                }
             }
         }
     }

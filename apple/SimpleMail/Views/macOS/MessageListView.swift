@@ -1,21 +1,10 @@
+import AppKit
 import SimpleMailCore
 import SwiftUI
 
 struct MessageListView: View {
     @Environment(AppStore.self) private var store
     @FocusState private var listFocused: Bool
-
-    private var dateSections: [(key: Int, messages: [FfiMessageSummary])] {
-        Dictionary(grouping: store.messages) { summary -> Int in
-            let date = Date(timeIntervalSince1970: Double(summary.receivedAt))
-            let calendar = Calendar.current
-            if calendar.isDateInToday(date) { return 0 }
-            if calendar.isDateInYesterday(date) { return 1 }
-            if calendar.isDate(date, equalTo: .now, toGranularity: .weekOfYear) { return 2 }
-            if calendar.isDate(date, equalTo: .now, toGranularity: .month) { return 3 }
-            return 4
-        }.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
-    }
 
     var body: some View {
         @Bindable var store = store
@@ -53,7 +42,7 @@ struct MessageListView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    ForEach(dateSections, id: \.key) { section in
+                    ForEach(store.dateSections, id: \.key) { section in
                         Section(["今天", "昨天", "本周", "本月", "更早"][section.key]) {
                             ForEach(section.messages, id: \.id) { summary in
                                 MessageRow(summary: summary)
@@ -123,6 +112,17 @@ private struct MessageRow: View {
                 .frame(width: 34, height: 34)
                 .background(Color(hue: Double(summary.id.magnitude % 20) / 20, saturation: 0.48, brightness: 0.70), in: Circle())
                 .accessibilityHidden(true)
+                .overlay(alignment: .bottomTrailing) {
+                    if store.mailbox.showsAccountBadges, let color = store.accountColors[summary.accountId],
+                       let name = store.accountNames[summary.accountId] {
+                        Circle().fill(color)
+                            .strokeBorder(Color(nsColor: .controlBackgroundColor), lineWidth: 1.5)
+                            .frame(width: 9, height: 9)
+                            .help(name)
+                            .accessibilityElement()
+                            .accessibilityLabel(name)
+                    }
+                }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     if !summary.isRead { Circle().fill(.blue).frame(width: 6, height: 6).accessibilityLabel("未读") }
@@ -193,7 +193,7 @@ func mailKey(_ key: KeyPress, store: AppStore) -> KeyPress.Result {
         let star = !store.messages.filter { store.selection.contains($0.id) }.allSatisfy(\.isStarred)
         store.run { try store.engine?.setMessagesStarred(messageIds: id, isStarred: star) }
     case "r", "a", "f", "t":
-        guard let detail = store.detail else { return .ignored }
+        guard let detail = store.detail, store.selection == [detail.summary.id] else { return .ignored }
         switch input {
         case "r": store.respond(to: detail, mode: .reply)
         case "a": store.respond(to: detail, mode: .all)

@@ -46,6 +46,8 @@ struct SidebarView: View {
                         ForEach(store.folders[account.id] ?? [], id: \.id, content: item)
                     } label: {
                         HStack {
+                            Circle().fill(store.accountColors[account.id] ?? .secondary).frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
                             Text(account.displayName.isEmpty ? account.email : account.displayName).lineLimit(1)
                             Spacer(minLength: 3)
                             if store.accountErrors[account.id] != nil || store.statuses[account.id] == .backingOff {
@@ -138,7 +140,10 @@ struct SidebarView: View {
         Button("新建文件夹") { folderName = ""; newFolderAccount = account.id }
         Button("编辑账户") { store.addAccount(editing: account) }
         Button(account.syncPaused ? "恢复同步" : "暂停同步") {
-            store.perform { try await store.engine?.setAccountSyncPaused(accountId: account.id, paused: !account.syncPaused) }
+            store.perform {
+                try await store.engine?.setAccountSyncPaused(accountId: account.id, paused: !account.syncPaused)
+                store.refresh()
+            }
         }
     }
 

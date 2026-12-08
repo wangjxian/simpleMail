@@ -79,7 +79,7 @@ struct SimpleMailApp: App {
     }
 }
 
-private struct WindowActions: NSViewRepresentable {
+struct WindowActions: NSViewRepresentable {
     var store: AppStore
     @Environment(\.openWindow) private var openWindow
 
@@ -91,7 +91,10 @@ private struct WindowActions: NSViewRepresentable {
             if let window = store?.mainWindow, window.isVisible || window.isMiniaturized {
                 if window.isMiniaturized { window.deminiaturize(nil) }
                 window.makeKeyAndOrderFront(nil)
-            } else { open(id: "main") }
+            } else {
+                store?.restoreFromTrayBackgroundMode()
+                open(id: "main")
+            }
             NSApp.activate()
         }
         store.openCompose = { open(id: "compose", value: $0); NSApp.activate() }
@@ -102,9 +105,31 @@ private struct WindowActions: NSViewRepresentable {
 
     final class MainWindowReference: NSView {
         weak var store: AppStore?
+        private weak var observedWindow: NSWindow?
+
         override func viewDidMoveToWindow() {
-            if let window { store?.mainWindow = window }
+            super.viewDidMoveToWindow()
+            guard observedWindow !== window else { return }
+            let center = NotificationCenter.default
+            if let observedWindow {
+                center.removeObserver(self, name: NSWindow.willCloseNotification, object: observedWindow)
+                store?.detachWorkspaceWindow(observedWindow)
+            }
+            observedWindow = window
+            if let window {
+                store?.attachWorkspaceWindow(window)
+                center.addObserver(self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: window)
+            }
         }
+
+        @objc private func windowWillClose(_ notification: Notification) {
+            guard let window = notification.object as? NSWindow, window === observedWindow else { return }
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
+            observedWindow = nil
+            store?.workspaceWindowClosed(window)
+        }
+
+        deinit { NotificationCenter.default.removeObserver(self) }
     }
 }
 
