@@ -1,0 +1,180 @@
+import AppKit
+import CryptoKit
+import Quartz
+import SQLite3
+import WebKit
+
+// Compiled by bench-m25.py into an isolated copy of the production window group.
+@MainActor
+enum M25Probe {
+    private static var started = false
+    private static let files = FileManager.default
+    private static var support: URL {
+        files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("dev.wangjx.SimpleMail", isDirectory: true)
+    }
+
+    static func seed() {
+        precondition(Bundle.main.bundleIdentifier?.hasPrefix("dev.wangjx.SimpleMail.m25.") == true)
+        do { try writeFixture() }
+        catch { fatalError("fixture: \(error)") }
+    }
+
+    private static func writeFixture() throws {
+        try files.createDirectory(at: support, withIntermediateDirectories: true)
+        let dbPath = support.appendingPathComponent("mail.db").path
+        precondition(!files.fileExists(atPath: dbPath))
+        var db: OpaquePointer?
+        precondition(sqlite3_open(dbPath, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        func sql(_ statement: String) {
+            precondition(sqlite3_exec(db, statement, nil, nil, nil) == SQLITE_OK,
+                         String(cString: sqlite3_errmsg(db)))
+        }
+        for name in ["schema", "schema_m23"] {
+            let path = Bundle.main.url(forResource: name, withExtension: "sql")!
+            sql(try String(contentsOf: path, encoding: .utf8))
+        }
+        sql("""
+        PRAGMA user_version=2;
+        BEGIN;
+        INSERT INTO accounts(id,email,display_name,provider_id,transport,keychain_ref,sync_paused,updated_at)
+        VALUES ('fixture','mailbox@example.test','Offline benchmark','custom','imap','unused-m25-fixture',1,0);
+        INSERT INTO folders(id,account_id,remote_name,display_name,role,total_count)
+        VALUES (1,'fixture','INBOX','Inbox','inbox',60);
+        """)
+        let digest = SHA256.hash(data: Data("fixture".utf8)).map { String(format: "%02x", $0) }.joined()
+        let bodies = support.appendingPathComponent("cache/bodies/\(digest)", isDirectory: true)
+        try files.createDirectory(at: bodies, withIntermediateDirectories: true)
+        for id in 1...60 {
+            let path = bodies.appendingPathComponent("\(id)", isDirectory: true)
+            try files.createDirectory(at: path, withIntermediateDirectories: false)
+            let body = path.appendingPathComponent("body.json").resolvingSymlinksInPath()
+            let subject = "Fixture message \(id)"
+            let text = "This offline message contains a short benchmark reading sample."
+            let html = "<article data-fixture=\"\(id)\"><h1>\(subject)</h1>"
+                + String(repeating: "<p>\(text)</p>", count: 48) + "</article>"
+            let json: [String: Any] = [
+                "subject": subject, "from_name": "Fixture", "from_addr": "sender@example.test",
+                "html": html, "plain_text": text, "snippet": text, "blocks": [],
+                "privacy": ["has_remote_images": false, "remote_image_count": 0, "tracker_count": 0],
+                "content_hash": "fixture-\(id)",
+            ]
+            try JSONSerialization.data(withJSONObject: json).write(to: body)
+            let escapedPath = body.path.replacingOccurrences(of: "'", with: "''")
+            sql("""
+            INSERT INTO messages(id,account_id,thread_key,subject,from_addr,received_at,is_read,body_path)
+            VALUES (\(id),'fixture','thread-\(id)','\(subject)','sender@example.test',\(1_760_000_000 + id),1,'\(escapedPath)');
+            INSERT INTO message_folders VALUES (\(id),1,\(id));
+            """)
+        }
+        sql("COMMIT")
+    }
+
+    static func start(_ store: AppStore) {
+        guard !started else { return }
+        started = true
+        Task {
+            do {
+                try await exercise(store)
+                await store.shutdown()
+                store.engine = nil
+                try signal("done")
+                exit(EXIT_SUCCESS)
+            } catch {
+                try? signal("error \(error)")
+                await store.shutdown()
+                store.engine = nil
+                exit(EXIT_FAILURE)
+            }
+        }
+    }
+
+    private static func exercise(_ store: AppStore) async throws {
+        try await waitFor("60 seeded messages and a visible window") {
+            store.messages.count == 60 && store.mainWindow?.isVisible == true
+        }
+        // Use a specific folder so reopen verifies a meaningful mailbox anchor.
+        store.mailbox = .folder(1, "fixture", "inbox")
+        for step in 1...50 {
+            let id = Int64(61 - step)
+            store.stepSelection(1)
+            try await waitFor("render message \(id), detail error: \(store.detailError ?? "none")") {
+                await rendered(store, id: id)
+            }
+            let history = store.mainWindow?.contentView.flatMap { webView($0)?.backForwardList.backList.count }
+            try await checkpoint(step, detail: "back=\(history ?? -1)")
+        }
+        store.mainWindow!.close()
+        #if !M25_BASELINE
+        precondition(!store.isMainWindowVisible && store.messages.isEmpty && store.detail == nil)
+        #endif
+        try await Task.sleep(for: .seconds(10))
+        try await checkpoint(51)
+        store.openMain?()
+        #if !M25_BASELINE
+        try await waitFor("restore selected message and mailbox") {
+            guard store.mailbox == .folder(1, "fixture", "inbox"), store.messages.count == 60 else { return false }
+            return await rendered(store, id: 11)
+        }
+        #else
+        try await waitFor("reopen baseline window") { store.mainWindow?.isVisible == true }
+        #endif
+        try await checkpoint(52)
+        #if !M25_BASELINE
+        let marker = support.appendingPathComponent("preview.txt")
+        try "Offline Quick Look fixture".write(to: marker, atomically: true, encoding: .utf8)
+        let preview = QuickLookPreview()
+        let responder = QuickLookAnchor.PreviewResponder()
+        responder.preview = preview
+        let panel = QLPreviewPanel.shared()!
+        responder.beginPreviewPanelControl(panel)
+        preview.show([marker])
+        panel.orderFrontRegardless()
+        try await waitFor("visible Quick Look fixture") {
+            panel.isVisible && panel.dataSource === preview && preview.numberOfPreviewItems(in: panel) == 1
+        }
+        preview.dismiss()
+        try await waitFor("hidden Quick Look panel with cleared ownership") {
+            !panel.isVisible && panel.dataSource == nil && panel.delegate == nil
+                && preview.numberOfPreviewItems(in: panel) == 0
+        }
+        try await checkpoint(53)
+        #endif
+    }
+
+    private static func rendered(_ store: AppStore, id: Int64) async -> Bool {
+        guard store.selection == [id], store.detail?.summary.id == id,
+              let window = store.mainWindow, window.isVisible, let view = window.contentView,
+              let web = webView(view), !web.isLoading else { return false }
+        let value = try? await web.evaluateJavaScript("document.querySelector('[data-fixture]')?.dataset.fixture")
+        return value as? String == String(id)
+    }
+
+    private static func webView(_ view: NSView) -> WKWebView? {
+        if let web = view as? WKWebView { return web }
+        return view.subviews.lazy.compactMap { webView($0) }.first
+    }
+
+    private static func waitFor(_ label: String, _ test: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !(await test()) {
+            guard ContinuousClock.now < deadline else {
+                throw NSError(domain: "M25Probe: \(label)", code: 1)
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+    }
+
+    private static func signal(_ value: String) throws {
+        try value.write(to: support.appendingPathComponent("m25-progress"), atomically: true, encoding: .utf8)
+    }
+
+    private static func checkpoint(_ step: Int, detail: String = "") async throws {
+        try signal("\(step) \(detail)")
+        let ack = support.appendingPathComponent("m25-continue")
+        try await waitFor("parent acknowledged step \(step)") {
+            (try? String(contentsOf: ack, encoding: .utf8)) == String(step)
+        }
+    }
+}

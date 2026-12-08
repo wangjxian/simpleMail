@@ -26,6 +26,7 @@ final class QuickLookPreview: NSObject, @preconcurrency QLPreviewPanelDataSource
         panel.dataSource = nil
         panel.delegate = nil
         panel.orderOut(nil)
+        if panel.isVisible { panel.order(.out, relativeTo: 0) }
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { urls.count }
