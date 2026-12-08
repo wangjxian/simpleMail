@@ -5,12 +5,14 @@ use std::{
 
 use lettre::{
     Address, Message,
+    address::Envelope,
     message::{Mailbox, header::Subject},
     transport::smtp::{
         authentication::{Credentials, Mechanism},
         client::AsyncSmtpConnection,
     },
 };
+use simplemail_core::provider::{ProviderError, ProviderResult, SendOutcome, SentCopyStatus};
 use simplemail_core::{Endpoint, Folder, Header, SentReceipt};
 use tokio::{
     sync::{Mutex, Semaphore},
@@ -22,7 +24,7 @@ use crate::{
     Result, imap,
     profiles::Profile,
     smtp,
-    transport::{self, Proxy, TIMEOUT},
+    transport::{self, BULK_TIMEOUT, Proxy, TIMEOUT},
 };
 
 pub struct DirectConfig {
@@ -83,6 +85,106 @@ pub struct DirectAccount {
 }
 
 impl DirectAccount {
+    pub(crate) async fn submit_mail(
+        &self,
+        envelope: Envelope,
+        raw: &[u8],
+        message_id: &str,
+        subject: Option<&str>,
+        sent_autosave: Option<bool>,
+    ) -> ProviderResult<SendOutcome> {
+        if message_id.is_empty() || message_id.chars().any(char::is_control) {
+            return Err(ProviderError::Permanent(
+                "Invalid outgoing Message-ID".into(),
+            ));
+        }
+        let mut known = self.budget.sent_autosave.lock().await;
+        let mut autosave = sent_autosave.or(*known);
+        let sent = if autosave == Some(true) {
+            None
+        } else {
+            let _permit = self
+                .budget
+                .connections
+                .acquire()
+                .await
+                .map_err(|_| smtp_unavailable())?;
+            let mut session = self.imap().await.map_err(|_| smtp_unavailable())?;
+            let folder = timeout(TIMEOUT, imap::sent_folder(&mut session))
+                .await
+                .map_err(|_| smtp_unavailable())?
+                .map_err(|_| {
+                    ProviderError::MailboxUnavailable("No accessible Sent mailbox".into())
+                })?;
+            let mailbox = timeout(TIMEOUT, session.examine(&folder))
+                .await
+                .map_err(|_| smtp_unavailable())?
+                .map_err(|_| {
+                    ProviderError::MailboxUnavailable("No accessible Sent mailbox".into())
+                })?;
+            Some((folder, mailbox.uid_validity.zip(mailbox.uid_next)))
+        };
+        {
+            let _permit = self
+                .budget
+                .connections
+                .acquire()
+                .await
+                .map_err(|_| smtp_unavailable())?;
+            let mut smtp = self.smtp().await.map_err(|_| smtp_unavailable())?;
+            timeout(BULK_TIMEOUT, smtp.send(&envelope, raw))
+                .await
+                .map_err(|_| smtp_uncertain())?
+                .map_err(|error| match error.status() {
+                    Some(status) => {
+                        ProviderError::Permanent(format!("SMTP submission rejected ({status})"))
+                    }
+                    None => smtp_uncertain(),
+                })?;
+        }
+        let copy_result: Result<()> = async {
+            let Some((sent, watermark)) = sent else {
+                return Ok(());
+            };
+            if autosave == Some(false) {
+                let _permit = self.budget.connections.acquire().await?;
+                let mut session = self.imap().await?;
+                timeout(
+                    BULK_TIMEOUT,
+                    session.append(sent, Some("(\\Seen)"), None, raw),
+                )
+                .await??;
+            } else {
+                let probe = self.config.sent_subject_fallback.then(|| {
+                    match subject.filter(|subject| !subject.is_empty()).zip(watermark) {
+                        Some((subject, (validity, next_uid))) => {
+                            imap::SentSubject::After(subject, validity, next_uid)
+                        }
+                        None => imap::SentSubject::Unavailable,
+                    }
+                });
+                self.confirm_sent(&sent, raw, message_id, probe, &mut autosave)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        let sent_copy = if copy_result.is_ok() {
+            *known = autosave;
+            SentCopyStatus::Confirmed
+        } else {
+            autosave = None;
+            SentCopyStatus::Unconfirmed(
+                "Message sent. A copy in the Sent mailbox could not be confirmed.".into(),
+            )
+        };
+        Ok(SendOutcome {
+            rfc_message_id: message_id.into(),
+            detected_sent_autosave: autosave,
+            sent_copy,
+        })
+    }
+
     pub fn new(config: DirectConfig, budget: Arc<AccountBudget>) -> Result<Self> {
         config
             .email
@@ -210,7 +312,7 @@ impl DirectAccount {
         {
             let _permit = self.budget.connections.acquire().await?;
             let mut smtp = self.smtp().await?;
-            timeout(TIMEOUT, smtp.send(mail.envelope(), &raw))
+            timeout(BULK_TIMEOUT, smtp.send(mail.envelope(), &raw))
                 .await
                 .map_err(|_| {
                     format!("SMTP submission timed out; check Sent before retrying ({message_id})")
@@ -223,7 +325,13 @@ impl DirectAccount {
                 })?;
         }
         let check = self
-            .confirm_sent(&sent, &raw, &message_id, subject.as_deref(), &mut autosave)
+            .confirm_sent(
+                &sent,
+                &raw,
+                &message_id,
+                subject.as_deref().map(imap::SentSubject::Unique),
+                &mut autosave,
+            )
             .await;
         check.map_err(|error| {
             format!("SMTP accepted {message_id}, but Sent verification failed: {error}").into()
@@ -235,9 +343,12 @@ impl DirectAccount {
         sent: &str,
         raw: &[u8],
         message_id: &str,
-        subject: Option<&str>,
+        subject: Option<imap::SentSubject<'_>>,
         autosave: &mut Option<bool>,
     ) -> Result<SentReceipt> {
+        if matches!(subject, Some(imap::SentSubject::Unavailable)) {
+            return Err("QQ Sent confirmation requires a subject and mailbox watermark".into());
+        }
         let _permit = self.budget.connections.acquire().await?;
         let mut session = self.imap().await?;
         let (attempts, pause, deadline) = if subject.is_some() {
@@ -245,7 +356,7 @@ impl DirectAccount {
         } else {
             (5, Duration::from_secs(1), TIMEOUT)
         };
-        timeout(deadline, async {
+        let mut copies = timeout(deadline, async {
             let mut copies = imap::sent_copies(&mut session, sent, message_id, subject).await?;
             // shortcut: servers saving after five seconds may need a longer observation window once measured.
             if subject.is_some() || *autosave != Some(false) {
@@ -258,29 +369,46 @@ impl DirectAccount {
                 }
             }
 
-            // QQ can expose the Sent copy well after SMTP acceptance.
-            if copies == 0 && subject.is_some() {
-                return Err("QQ Sent copy is not visible yet; check Sent before retrying".into());
-            }
-            if copies == 0 && *autosave != Some(true) {
-                session.append(sent, Some("(\\Seen)"), None, raw).await?;
-                copies = imap::sent_copies(&mut session, sent, message_id, subject).await?;
-                if copies == 1 {
-                    *autosave = Some(false);
-                }
-            } else if copies == 1 {
-                *autosave = Some(true);
-            }
-            if copies != 1 {
-                return Err(format!("expected 1 Sent copy, found {copies}").into());
-            }
-            Ok(SentReceipt {
-                message_id: message_id.into(),
-                copies,
-            })
+            Ok::<_, crate::Error>(copies)
         })
-        .await?
+        .await??;
+
+        // QQ can expose the Sent copy well after SMTP acceptance.
+        if copies == 0 && subject.is_some() {
+            return Err("QQ Sent copy is not visible yet".into());
+        }
+        let appended = copies == 0 && *autosave != Some(true);
+        if appended {
+            timeout(
+                BULK_TIMEOUT,
+                session.append(sent, Some("(\\Seen)"), None, raw),
+            )
+            .await??;
+            copies = timeout(
+                TIMEOUT,
+                imap::sent_copies(&mut session, sent, message_id, subject),
+            )
+            .await??;
+        }
+        if copies != 1 {
+            return Err(format!("expected 1 Sent copy, found {copies}").into());
+        }
+        *autosave = Some(!appended);
+        Ok(SentReceipt {
+            message_id: message_id.into(),
+            copies,
+        })
     }
+}
+
+fn smtp_unavailable() -> ProviderError {
+    ProviderError::Transient("Could not connect to send mail; check the account and network".into())
+}
+
+fn smtp_uncertain() -> ProviderError {
+    ProviderError::AmbiguousMessage(
+        "Mail submission could not be confirmed; check Sent before retrying".into(),
+    )
 }
 
 pub(crate) fn test_message(email: &str, sender_name: &str) -> Result<Message> {
@@ -321,6 +449,8 @@ pub(crate) fn message_id(mail: &Message) -> Result<String> {
 mod tests {
     use super::*;
     use simplemail_core::TlsMode;
+    #[path = "m23_greenmail.rs"]
+    mod m23_greenmail;
 
     fn greenmail_account(email: &str) -> Result<DirectAccount> {
         let endpoint = |variable: &str| Endpoint {
@@ -418,7 +548,7 @@ mod tests {
                 "QQ Sent",
                 &raw,
                 &submitted_id,
-                Some(&subject),
+                Some(imap::SentSubject::Unique(&subject)),
                 &mut autosave,
             ),
             server_saves_later,
@@ -433,7 +563,7 @@ mod tests {
                 "QQ Sent",
                 &raw,
                 &submitted_id,
-                Some(&subject),
+                Some(imap::SentSubject::Unique(&subject)),
                 &mut autosave,
             )
             .await

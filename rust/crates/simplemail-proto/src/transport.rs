@@ -23,18 +23,21 @@ use crate::Result;
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Proxy {
     #[default]
     Direct,
     Socks5 {
         host: String,
         port: u16,
+        #[serde(skip)]
         credentials: Option<(String, String)>,
     },
     HttpConnect {
         host: String,
         port: u16,
+        #[serde(skip)]
         credentials: Option<(String, String)>,
     },
 }
@@ -183,13 +186,17 @@ impl Proxy {
     }
 
     pub fn http_client(&self) -> Result<reqwest::Client> {
+        self.http_client_with_timeout(TIMEOUT)
+    }
+
+    pub fn http_client_with_timeout(&self, timeout: Duration) -> Result<reqwest::Client> {
         // reqwest uses the rustls process provider when built with rustls-no-provider.
         let _ = tls_config();
         let builder = reqwest::Client::builder()
             .no_proxy()
-            .timeout(TIMEOUT)
+            .timeout(timeout)
             .connect_timeout(TIMEOUT)
-            .read_timeout(TIMEOUT)
+            .read_timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         let (scheme, host, port, credentials) = match self {
             Self::Direct => return Ok(builder.build()?),

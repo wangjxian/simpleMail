@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/simplemail-core", "crates/simplemail-proto", "crates/simplemail-ffi", "crates/simplemail-mime", "xtask"]
+members = ["crates/simplemail-core", "crates/simplemail-proto", "crates/simplemail-ffi", "crates/simplemail-mime", "crates/simplemail-translate", "crates/simplemail-notify", "xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -26,3 +26,9 @@ lol_html = "2"
 encoding_rs = "0.8"
 chardetng = "0.1"
 sha2 = "0.10"
+whatlang = "0.16"
+uuid = { version = "1", features = ["v4"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+aes-gcm = "0.10"
+rand = "0.8"

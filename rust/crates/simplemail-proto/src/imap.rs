@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use async_imap::{Client, Session, types::NameAttribute};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
@@ -167,17 +167,34 @@ pub async fn sent_folder(session: &mut Session<TlsStream<TcpStream>>) -> Result<
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SentSubject<'a> {
+    Unique(&'a str),
+    After(&'a str, u32, u32),
+    Unavailable,
+}
+
 pub(crate) async fn sent_copies(
     session: &mut Session<TlsStream<TcpStream>>,
     folder: &str,
     message_id: &str,
-    subject: Option<&str>,
+    subject: Option<SentSubject<'_>>,
 ) -> Result<u32> {
     let mailbox = session.examine(folder).await?;
-    let mut matches = session
-        .uid_search(format!("HEADER Message-ID \"{message_id}\""))
-        .await?;
-    if let Some(subject) = subject
+    let mut matches: HashSet<_> = provider::search_rfc_matches(session, message_id)
+        .await?
+        .into_iter()
+        .collect();
+    let subject = match subject {
+        Some(SentSubject::Unique(subject)) => Some((subject, 0)),
+        Some(SentSubject::After(subject, validity, next_uid))
+            if mailbox.uid_validity == Some(validity) =>
+        {
+            Some((subject, next_uid))
+        }
+        _ => None,
+    };
+    if let Some((subject, min_uid)) = subject
         && mailbox.exists > 0
     {
         // shortcut: read the newest 50 Sent headers; expand the window if other clients can fill it during one probe.
@@ -191,6 +208,7 @@ pub(crate) async fn sent_copies(
         let parser = MessageParser::default();
         while let Some(item) = fetched.try_next().await? {
             if let (Some(uid), Some(header)) = (item.uid, item.header())
+                && uid >= min_uid
                 && let Some(message) = parser.parse_headers(header)
                 && message.subject() == Some(subject)
             {

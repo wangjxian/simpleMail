@@ -4,17 +4,17 @@ use async_imap::{
     Session,
     error::Error as ImapError,
     imap_proto::{
-        AttributeValue, BodyStructure, MailboxDatum, MessageSection, Response, ResponseCode,
-        SectionPath, Status, rfc4315::UidSetMember,
+        AttributeValue, BodyStructure, MailboxDatum, MessageSection, RequestId, Response,
+        ResponseCode, SectionPath, Status, rfc4315::UidSetMember,
     },
     types::{Capabilities, Capability, Mailbox, NameAttribute},
 };
 use futures_util::StreamExt;
 use simplemail_core::{
     provider::{
-        FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags, MailProvider, MessageLocation,
-        MessageMetadata, MoveOutcome, ProviderError, ProviderFuture, ProviderResult, RemoteFolder,
-        RemoteLocation, RemoteMessageState,
+        DraftUploadOutcome, FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags, MailProvider,
+        MessageLocation, MessageMetadata, MoveOutcome, ProviderError, ProviderFuture,
+        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, SendOutcome,
     },
     sync::SYNC_WINDOW,
 };
@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod body;
+mod compose;
 
 type ImapSession = Session<TlsStream<TcpStream>>;
 
@@ -368,9 +369,18 @@ async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     command: &str,
     parse_error: Option<&'static str>,
-    mut response: impl FnMut(&Response<'_>) + Send,
+    response: impl FnMut(&Response<'_>) + Send,
 ) -> ProviderResult<()> {
     let tag = session.run_command(command).await.map_err(protocol_error)?;
+    read_tagged(session, tag, parse_error, response).await
+}
+
+async fn read_tagged<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    tag: RequestId,
+    parse_error: Option<&'static str>,
+    mut response: impl FnMut(&Response<'_>) + Send,
+) -> ProviderResult<()> {
     while let Some(data) = session.read_response().await.map_err(|error| {
         if let Some(reason) = parse_error
             && error.kind() == std::io::ErrorKind::Other
@@ -658,7 +668,7 @@ async fn search_uids<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(found)
 }
 
-async fn search_rfc_matches<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+pub(super) async fn search_rfc_matches<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     rfc: &str,
 ) -> ProviderResult<Vec<u32>> {
@@ -962,6 +972,87 @@ async fn idle<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 }
 
 impl MailProvider for ImapProvider {
+    fn upsert_remote_draft<'a>(
+        &'a self,
+        existing_ref: Option<&'a str>,
+        raw_mime: &'a [u8],
+        rfc_message_id: &'a str,
+    ) -> ProviderFuture<'a, DraftUploadOutcome> {
+        let raw = raw_mime.to_owned();
+        let rfc = rfc_message_id.to_owned();
+        let uidplus = !self.disable_uidplus;
+        Box::pin(async move {
+            let remote_ref = self
+                .with_session_timeout(BULK_TIMEOUT, move |session| {
+                    Box::pin(compose::upsert_draft(session, raw, rfc, !uidplus))
+                })
+                .await?;
+            let cleanup_warning = if let Some(old) = existing_ref.filter(|old| *old != remote_ref) {
+                let old = old.to_owned();
+                match self
+                    .with_session(move |session| {
+                        Box::pin(async move { compose::delete_draft(session, &old, uidplus).await })
+                    })
+                    .await
+                {
+                    Ok(warning) => warning,
+                    Err(_) => Some(
+                        "The new draft was uploaded. The previous draft could not be removed."
+                            .into(),
+                    ),
+                }
+            } else {
+                None
+            };
+            Ok(DraftUploadOutcome {
+                remote_ref,
+                cleanup_warning,
+            })
+        })
+    }
+
+    fn delete_remote_draft<'a>(&'a self, remote_ref: &'a str) -> ProviderFuture<'a, ()> {
+        let reference = remote_ref.to_owned();
+        let uidplus = !self.disable_uidplus;
+        Box::pin(self.with_session(move |session| {
+            Box::pin(async move {
+                compose::delete_draft(session, &reference, uidplus)
+                    .await
+                    .map(|_| ())
+            })
+        }))
+    }
+
+    fn send_raw_message<'a>(
+        &'a self,
+        envelope_from: &'a str,
+        envelope_to: &'a [String],
+        raw_mime: &'a [u8],
+        rfc_message_id: &'a str,
+        subject: Option<&'a str>,
+        sent_autosave: Option<bool>,
+    ) -> ProviderFuture<'a, SendOutcome> {
+        Box::pin(async move {
+            let envelope = compose::smtp_envelope(envelope_from, envelope_to, raw_mime)?;
+            self.account
+                .submit_mail(envelope, raw_mime, rfc_message_id, subject, sent_autosave)
+                .await
+        })
+    }
+
+    fn find_sent_by_message_id<'a>(&'a self, rfc_message_id: &'a str) -> ProviderFuture<'a, bool> {
+        let rfc = rfc_message_id.to_owned();
+        Box::pin(self.with_session(move |session| {
+            Box::pin(async move {
+                let sent = super::sent_folder(session).await.map_err(|_| {
+                    ProviderError::MailboxUnavailable("No accessible Sent mailbox".into())
+                })?;
+                session.examine(&sent).await.map_err(protocol_error)?;
+                Ok(!search_rfc_matches(session, &rfc).await?.is_empty())
+            })
+        }))
+    }
+
     fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>> {
         Box::pin(self.with_session(|session| Box::pin(list_folders(session))))
     }

@@ -33,6 +33,25 @@ impl std::error::Error for ProviderError {}
 pub type ProviderResult<T> = Result<T, ProviderError>;
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = ProviderResult<T>> + Send + 'a>>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendOutcome {
+    pub rfc_message_id: String,
+    pub detected_sent_autosave: Option<bool>,
+    pub sent_copy: SentCopyStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SentCopyStatus {
+    Confirmed,
+    Unconfirmed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftUploadOutcome {
+    pub remote_ref: String,
+    pub cleanup_warning: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderRole {
@@ -295,6 +314,31 @@ pub trait MailProvider: Send + Sync {
     ) -> ProviderFuture<'a, Vec<u8>> {
         unsupported()
     }
+    fn upsert_remote_draft<'a>(
+        &'a self,
+        _existing_ref: Option<&'a str>,
+        _raw_mime: &'a [u8],
+        _rfc_message_id: &'a str,
+    ) -> ProviderFuture<'a, DraftUploadOutcome> {
+        unsupported()
+    }
+    fn delete_remote_draft<'a>(&'a self, _remote_ref: &'a str) -> ProviderFuture<'a, ()> {
+        unsupported()
+    }
+    fn send_raw_message<'a>(
+        &'a self,
+        _envelope_from: &'a str,
+        _envelope_to: &'a [String],
+        _raw_mime: &'a [u8],
+        _rfc_message_id: &'a str,
+        _subject: Option<&'a str>,
+        _sent_autosave: Option<bool>,
+    ) -> ProviderFuture<'a, SendOutcome> {
+        unsupported()
+    }
+    fn find_sent_by_message_id<'a>(&'a self, _rfc_message_id: &'a str) -> ProviderFuture<'a, bool> {
+        unsupported()
+    }
 }
 
 pub const GMAIL_ARCHIVE: &str = "simplemail:archive";
@@ -334,6 +378,21 @@ pub enum MailEvent {
     NewMessages {
         account_id: String,
         message_ids: Vec<i64>,
+    },
+    DraftsUpdated {
+        account_id: String,
+    },
+    OutboxUpdated {
+        account_id: String,
+    },
+    OutboxSent {
+        account_id: String,
+        outbox_id: i64,
+    },
+    OutboxFailed {
+        account_id: String,
+        outbox_id: i64,
+        error: String,
     },
     AccountAuthError {
         account_id: String,

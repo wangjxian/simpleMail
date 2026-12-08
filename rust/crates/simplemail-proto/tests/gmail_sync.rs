@@ -41,6 +41,9 @@ struct Data {
     deleted_label: bool,
     reject_profile: bool,
     download_calls: Vec<String>,
+    draft_requests: Vec<(String, String, Option<String>)>,
+    sent_raw: Option<String>,
+    bark_pushes: Vec<String>,
 }
 
 struct Mock {
@@ -132,6 +135,9 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
         if name.eq_ignore_ascii_case("authorization") {
             token = value.trim().into();
         }
+        if target.starts_with("/upload/") && name.eq_ignore_ascii_case("content-type") {
+            assert_eq!(value.trim(), "message/rfc822");
+        }
     }
     let mut body = vec![0; length];
     stream.read_exact(&mut body).await?;
@@ -194,6 +200,11 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
     }
     let url = reqwest::Url::parse(&format!("http://local{target}")).unwrap();
     let query: HashMap<_, _> = url.query_pairs().collect();
+    if url.path() == "/bark/fixture-device" {
+        assert_eq!(method, "POST");
+        data.bark_pushes.push(body.into());
+        return reply(200, json!({"code":200}));
+    }
     if url.path() == "/token" {
         assert_eq!(method, "POST");
         assert!(body.contains("grant_type=refresh_token"));
@@ -248,14 +259,44 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             body: output,
         };
     }
-    let path = url
-        .path()
+    let path = url.path();
+    let media = path.strip_prefix("/upload");
+    let path = media
+        .unwrap_or(path)
         .strip_prefix("/gmail/v1/users/me/")
         .unwrap_or_default();
     if path.starts_with("messages/with-attachment") {
         data.download_calls.push(target.into());
     }
     match (method, path) {
+        ("POST" | "PUT" | "DELETE", path) if path == "drafts" || path.starts_with("drafts/") => {
+            let raw = if method == "DELETE" {
+                None
+            } else {
+                assert!(media.is_some());
+                assert_eq!(query["uploadType"], "media");
+                Some(body.into())
+            };
+            data.draft_requests.push((method.into(), path.into(), raw));
+            match (method, path) {
+                ("PUT", "drafts/first") if data.draft_requests.len() == 2 => {
+                    reply(200, json!({"id":"first"}))
+                }
+                ("PUT", "drafts/first") | ("DELETE", "drafts/missing") => reply(404, json!({})),
+                ("POST", "drafts") if data.draft_requests.len() == 1 => {
+                    reply(200, json!({"id":"first"}))
+                }
+                ("POST", "drafts") => reply(200, json!({"id":"replacement"})),
+                ("DELETE", "drafts/replacement") => reply(204, json!({})),
+                _ => panic!("unexpected draft request"),
+            }
+        }
+        ("POST", "messages/send") => {
+            assert!(media.is_some());
+            assert_eq!(query["uploadType"], "media");
+            data.sent_raw = Some(body.into());
+            reply(200, json!({"id":"sent1"}))
+        }
         ("GET", "profile") => {
             data.profiles += 1;
             if data.reject_profile {
@@ -280,6 +321,25 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
         ),
         ("GET", "messages") => {
             let label = query.get("labelIds").map(|value| value.as_ref());
+            if let Some(message_id) = query
+                .get("q")
+                .and_then(|query| query.strip_prefix("rfc822msgid:"))
+            {
+                assert_eq!(label, Some("SENT"));
+                assert_eq!(query["maxResults"], "1");
+                let sent = data
+                    .sent_raw
+                    .as_ref()
+                    .is_some_and(|mime| mime.contains(&format!("Message-ID: <{message_id}>")));
+                return reply(
+                    200,
+                    if sent {
+                        json!({"messages":[{"id":"sent1"}]})
+                    } else {
+                        json!({})
+                    },
+                );
+            }
             if data.deleted_label && label == Some("Label_test") {
                 return reply(404, json!({"error":"label deleted"}));
             }
@@ -888,5 +948,252 @@ async fn gmail_polling_backs_off_on_permanent_errors_and_skips_a_disappearing_la
     );
     sync.cancel("gmail");
     tokio::time::timeout(Duration::from_secs(2), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_updates_and_recovers_drafts_and_sends_with_bcc() -> Result<()> {
+    use simplemail_core::{
+        cache::LocalCache,
+        drafts::{ComposeAttachment, ComposePayload, DraftSyncer, save_local_draft},
+        outbox::OutboxRunner,
+        provider::MailAddress,
+    };
+
+    let mock = Mock::new(Data::default()).await?;
+    let gmail = Arc::new(mock.gmail("fixture")?);
+    let store = store()?;
+    let (events, _) = broadcast::channel(32);
+    let events = Arc::new(events);
+    let syncer = DraftSyncer::new(
+        (*store).clone(),
+        "gmail".into(),
+        gmail.clone(),
+        events.clone(),
+    );
+    let mut payload = ComposePayload {
+        from_email: "fixture@example.test".into(),
+        bcc: vec![MailAddress {
+            email: "hidden@example.test".into(),
+            name: String::new(),
+        }],
+        ..Default::default()
+    };
+    let path = std::env::temp_dir().join(format!(
+        "simplemail-gmail-outbox-{}-{}",
+        std::process::id(),
+        mock.origin.rsplit_once(':').unwrap().1
+    ));
+    let cache = LocalCache::new(&path).await?;
+    let attachment = path.join("fixture.bin");
+    std::fs::File::create(&attachment)?.set_len(20 * 1024 * 1024)?;
+    payload.attachments.push(ComposeAttachment {
+        path: attachment,
+        filename: "fixture.bin".into(),
+        mime_type: "application/octet-stream".into(),
+    });
+    let mut id = None;
+    for (revision, expected) in [
+        ("First", "first"),
+        ("Revised", "first"),
+        ("Recreated", "replacement"),
+    ] {
+        payload.subject = revision.into();
+        let draft = save_local_draft(&store, id, "gmail", &payload)?;
+        id = Some(draft.id);
+        syncer.flush_on_close(draft.id).await?;
+        assert_eq!(
+            store.draft(draft.id)?.unwrap().remote_ref.as_deref(),
+            Some(expected)
+        );
+    }
+    syncer.discard_draft(id.unwrap()).await?;
+    gmail.delete_remote_draft("missing").await?;
+    {
+        let data = mock.data.lock().unwrap();
+        let requests: Vec<_> = data
+            .draft_requests
+            .iter()
+            .map(|(method, path, _)| (method.as_str(), path.as_str()))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                ("POST", "drafts"),
+                ("PUT", "drafts/first"),
+                ("PUT", "drafts/first"),
+                ("POST", "drafts"),
+                ("DELETE", "drafts/replacement"),
+                ("DELETE", "drafts/missing"),
+            ]
+        );
+        for (index, subject) in [
+            (0, "First"),
+            (1, "Revised"),
+            (2, "Recreated"),
+            (3, "Recreated"),
+        ] {
+            let raw = data.draft_requests[index].2.as_deref().unwrap();
+            assert!(raw.contains(&format!("Subject: {subject}")));
+            assert!((27 * 1024 * 1024..35 * 1000 * 1000).contains(&raw.len()));
+        }
+    }
+    let runner = OutboxRunner::new(
+        (*store).clone(),
+        cache,
+        "gmail".into(),
+        gmail.clone(),
+        events,
+    );
+    let item = runner.enqueue_send(None, payload, 0).await?;
+    runner.tick().await?;
+    std::fs::remove_dir_all(path)?;
+    assert_eq!(store.outbox_item(item.id)?.unwrap().state, "sent");
+    assert_eq!(store.account("gmail")?.unwrap().sent_autosave, Some(true));
+    assert!(gmail.find_sent_by_message_id(&item.rfc_message_id).await?);
+    assert!(
+        !gmail
+            .find_sent_by_message_id("<other@example.test>")
+            .await?
+    );
+    let data = mock.data.lock().unwrap();
+    let raw = data.sent_raw.as_ref().unwrap();
+    assert!(raw.contains("Bcc: hidden@example.test"));
+    assert!((27 * 1024 * 1024..35 * 1000 * 1000).contains(&raw.len()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_poll_notifies_new_unread_mail_after_silent_200_message_import() -> Result<()> {
+    use simplemail_notify::{
+        BarkAlgorithm, BarkPayload, BarkSecrets, NotificationDispatcher, NotificationSettings,
+        SystemNotification, SystemNotificationSink, decrypt_payload,
+    };
+    use tokio::{
+        sync::mpsc,
+        time::{Instant, timeout},
+    };
+
+    struct System(mpsc::UnboundedSender<SystemNotification>);
+    impl SystemNotificationSink for System {
+        fn notify(&self, notification: SystemNotification) -> std::result::Result<(), String> {
+            self.0
+                .send(notification)
+                .map_err(|_| "test sink closed".into())
+        }
+    }
+    let mut data = seeded(201);
+    data.messages.remove("m7");
+    let mock = Mock::new(data).await?;
+    let gmail = mock.gmail("fixture")?;
+    let store = store()?;
+    let (events, mut statuses) = broadcast::channel(128);
+    let (system, mut delivered) = mpsc::unbounded_channel();
+    let dispatcher = NotificationDispatcher::new(Arc::new(System(system)));
+    let config = NotificationSettings {
+        system_enabled: true,
+        bark_enabled: true,
+        bark_server_url: format!("{}/bark", mock.origin),
+        ..Default::default()
+    };
+    let secrets = BarkSecrets {
+        device_key: "fixture-device".into(),
+        encryption_key: "01234567890123456789012345678901".into(),
+    };
+    let listener = tokio::spawn({
+        let (store, rx, secrets) = ((*store).clone(), events.subscribe(), secrets.clone());
+        async move {
+            dispatcher
+                .run_notification_listener(store, rx, config, Some(secrets), || 600)
+                .await
+        }
+    });
+    let sync = Arc::new(
+        SyncCoordinator::new(store.clone(), Arc::new(events))
+            .with_gmail_retry(Duration::from_millis(2), Duration::from_millis(10)),
+    );
+    let interval = Duration::from_millis(200);
+    let poll = tokio::spawn({
+        let sync = sync.clone();
+        async move {
+            sync.run_gmail(
+                "gmail",
+                &gmail,
+                PollConfig {
+                    interval,
+                    ..Default::default()
+                },
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                statuses.recv().await.unwrap(),
+                MailEvent::SyncStatusChanged {
+                    status: SyncStatus::Idle,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await?;
+    let inbox = store.folder_by_role("gmail", FolderRole::Inbox)?.unwrap();
+    assert_eq!(inbox.total_count, 200);
+    assert!(delivered.try_recv().is_err());
+    assert!(mock.data.lock().unwrap().bark_pushes.is_empty());
+    {
+        let mut data = mock.data.lock().unwrap();
+        data.phase = 1;
+        data.messages.get_mut("m2").unwrap().remove("INBOX");
+        data.messages
+            .insert("new".into(), ["INBOX".into(), "UNREAD".into()].into());
+    }
+    let arrived = Instant::now();
+    let notification = timeout(interval + Duration::from_secs(1), delivered.recv())
+        .await?
+        .unwrap();
+    assert_eq!(notification.body, "Subject new");
+    let raw = timeout(interval + Duration::from_secs(1), async {
+        loop {
+            if let Some(body) = mock.data.lock().unwrap().bark_pushes.first().cloned() {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert!(arrived.elapsed() < interval + Duration::from_secs(1));
+    assert!(!raw.contains("Subject new") && !raw.contains("Fixture"));
+    let encrypted: Value = serde_json::from_str(&raw)?;
+    let payload = decrypt_payload(
+        BarkAlgorithm::Aes256Cbc,
+        secrets.encryption_key.as_bytes(),
+        encrypted["iv"].as_str().unwrap(),
+        encrypted["ciphertext"].as_str().unwrap(),
+    )?;
+    assert_eq!(
+        payload,
+        BarkPayload {
+            title: "Fixture".into(),
+            body: "Subject new".into(),
+            group: "fixture@example.test".into(),
+        }
+    );
+    assert!(
+        store
+            .message(notification.message_id)?
+            .unwrap()
+            .notified_at
+            .is_some()
+    );
+    assert!(delivered.try_recv().is_err());
+    assert_eq!(mock.data.lock().unwrap().bark_pushes.len(), 1);
+    sync.cancel("gmail");
+    poll.await??;
+    listener.abort();
     Ok(())
 }

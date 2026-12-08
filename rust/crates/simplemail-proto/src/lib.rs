@@ -3,6 +3,9 @@ pub mod gmail;
 
 pub mod imap;
 mod metadata;
+#[cfg(test)]
+#[path = "../../../test_support/http.rs"]
+mod mock_http;
 pub mod profiles;
 
 pub mod smtp;

@@ -10,4 +10,9 @@ serde_json.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 sha2.workspace = true
+lettre.workspace = true
+uuid.workspace = true
 simplemail-mime = { path = "../simplemail-mime" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

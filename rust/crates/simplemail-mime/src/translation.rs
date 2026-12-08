@@ -523,6 +523,13 @@ fn write_tag(html: &mut String, tag: &InlineTagSpec, closing: bool) {
 }
 
 fn finish(block: &TranslationBlock, html: &str, used_fallback: bool) -> RehydrateResult {
+    RehydrateResult {
+        html: sanitize_translation_html(block, html),
+        used_fallback,
+    }
+}
+
+pub fn sanitize_translation_html(block: &TranslationBlock, html: &str) -> String {
     let cids = block
         .original_html
         .split("sm-cid://")
@@ -534,8 +541,5 @@ fn finish(block: &TranslationBlock, html: &str, used_fallback: bool) -> Rehydrat
                 .then(|| key.to_owned())
         })
         .collect();
-    RehydrateResult {
-        html: sanitize(html, cids),
-        used_fallback,
-    }
+    sanitize(html, cids)
 }

@@ -7,7 +7,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Notify, RwLock, watch};
 
 use crate::provider::{
     FolderRole, GMAIL_ARCHIVE, GmailMessage, ImapCursor, ImapDelta, MessageLocation,
@@ -28,6 +28,9 @@ pub(crate) struct AccountRuntime {
     pub gate: RwLock<()>,
     pub network: watch::Sender<()>,
     pub queue_auth_paused: AtomicBool,
+    pub drafts: tokio::sync::Mutex<()>,
+    pub outbox_runner: tokio::sync::Mutex<()>,
+    pub outbox_wakeup: Notify,
 }
 
 pub(crate) fn now() -> i64 {
@@ -181,7 +184,12 @@ impl MailStore {
                 tx.pragma_update(None, "user_version", 1)?;
             }
             1 => {}
+            2 => {}
             _ => return Err(format!("unsupported mail database schema {version}").into()),
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("schema_m23.sql"))?;
+            tx.pragma_update(None, "user_version", 2)?;
         }
         tx.commit()?;
         let store = Self {
@@ -619,6 +627,37 @@ impl MailStore {
             }
             Ok(())
         })
+    }
+
+    pub fn claim_notification(
+        &self,
+        account: &str,
+        id: i64,
+        only_focused: bool,
+    ) -> StoreResult<bool> {
+        Ok(self.execute(
+            "UPDATE messages SET notified_at=?3 WHERE id=?1 AND account_id=?2
+             AND notified_at IS NULL AND is_read=0 AND (?4=0 OR is_focused=1)
+             AND EXISTS (SELECT 1 FROM accounts WHERE id=?2 AND initial_sync_done_at IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM contacts WHERE email=messages.from_addr COLLATE NOCASE AND is_blocked=1)",
+            params![id, account, now(), only_focused],
+        )? == 1)
+    }
+
+    pub fn recent_unnotified_messages(&self) -> StoreResult<Vec<(String, i64)>> {
+        let db = self.db()?;
+        rows(
+            &db,
+            "SELECT m.account_id,m.id FROM messages m JOIN accounts a ON a.id=m.account_id
+             WHERE a.initial_sync_done_at IS NOT NULL AND m.received_at>=?1
+               AND m.received_at>=a.initial_sync_done_at
+               AND m.notified_at IS NULL AND m.is_read=0
+               AND EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
+                           WHERE mf.message_id=m.id AND f.role='inbox')
+             ORDER BY m.account_id,m.received_at",
+            [now() - 15 * 60],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     pub fn remove_from_folder(&self, message: i64, folder: i64) -> StoreResult<()> {
@@ -1199,6 +1238,11 @@ impl MailStore {
             params![id,hash,lang,engine])?;
         Ok(())
     }
+
+    pub fn clear_translations(&self) -> StoreResult<()> {
+        self.execute("DELETE FROM translation_cache", [])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1226,7 +1270,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn schema_v1_reopens_with_wal_foreign_keys_and_contentless_fts() -> StoreResult<()> {
+    fn schema_reopens_with_wal_foreign_keys_and_contentless_fts() -> StoreResult<()> {
         let path = std::env::temp_dir().join(format!(
             "simplemail-test-{}-{}.db",
             std::process::id(),
@@ -1248,7 +1292,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
-                1
+                2
             );
             assert_eq!(
                 db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, u32>(0))?,

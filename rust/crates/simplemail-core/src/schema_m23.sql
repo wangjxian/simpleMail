@@ -1,0 +1,6 @@
+ALTER TABLE drafts ADD COLUMN from_email TEXT;
+ALTER TABLE drafts ADD COLUMN from_name TEXT;
+ALTER TABLE drafts ADD COLUMN last_upload_at INTEGER;
+ALTER TABLE drafts ADD COLUMN edit_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE drafts ADD COLUMN synced_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN envelope_json TEXT;

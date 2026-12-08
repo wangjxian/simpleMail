@@ -58,7 +58,7 @@ enum CacheLookup<T, M> {
 
 #[derive(Clone)]
 pub struct LocalCache {
-    cache_dir: PathBuf,
+    pub(crate) cache_dir: PathBuf,
 }
 
 impl LocalCache {
@@ -539,7 +539,7 @@ impl LocalCache {
             .ok_or_else(|| "cache path must use UTF-8".into())
     }
 
-    fn check_dirs(&self, path: &Path, create: bool) -> io::Result<bool> {
+    pub(crate) fn check_dirs(&self, path: &Path, create: bool) -> io::Result<bool> {
         use std::path::Component;
         let relative = path
             .strip_prefix(&self.cache_dir)
@@ -590,7 +590,7 @@ impl LocalCache {
         }
     }
 
-    fn read_file(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn read_file(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         if self.file_metadata(path)?.is_some() {
             match fs::read(path) {
                 Ok(bytes) => return Ok(Some(bytes)),
@@ -601,7 +601,14 @@ impl LocalCache {
         Ok(None)
     }
 
-    fn stage(&self, path: PathBuf, bytes: &[u8]) -> io::Result<StagedFile> {
+    pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
+        if self.file_metadata(path)?.is_some() {
+            ignore_missing(fs::remove_file(path))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage(&self, path: PathBuf, bytes: &[u8]) -> io::Result<StagedFile> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         let parent = path.parent().expect("cache file has a parent");
         if !self.check_dirs(parent, true)? {
@@ -633,13 +640,13 @@ impl LocalCache {
     }
 }
 
-struct StagedFile {
+pub(crate) struct StagedFile {
     temp: PathBuf,
     path: PathBuf,
 }
 
 impl StagedFile {
-    fn publish(&self) -> io::Result<()> {
+    pub(crate) fn publish(&self) -> io::Result<()> {
         fs::rename(&self.temp, &self.path)
     }
 }

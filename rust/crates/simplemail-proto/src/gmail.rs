@@ -12,10 +12,10 @@ use simplemail_core::{
     Folder, HEADER_LIMIT, Header, SentReceipt,
     cache::MAX_ATTACHMENT_BYTES,
     provider::{
-        FolderRole, GMAIL_ARCHIVE, GmailMessage, GmailProfile, HistoryResult, MailProvider,
-        MessageLocation, MetadataResults, MoveOutcome, ProviderError, ProviderFuture,
-        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, gmail_in_archive,
-        gmail_move_source,
+        DraftUploadOutcome, FolderRole, GMAIL_ARCHIVE, GmailMessage, GmailProfile, HistoryResult,
+        MailProvider, MessageLocation, MetadataResults, MoveOutcome, ProviderError, ProviderFuture,
+        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, SendOutcome,
+        SentCopyStatus, gmail_in_archive, gmail_move_source,
     },
 };
 use simplemail_mime::{BodyPart, BodySource, ParsedAttachment, normalize_cid, raw_part_index};
@@ -124,6 +124,7 @@ async fn token(proxy: &Proxy, form: &[(&str, &str)]) -> Result<Token> {
 
 pub struct Gmail {
     client: Client,
+    bulk_client: Client,
     api_base_url: Url,
     token_url: Url,
     batch_url: Option<Url>,
@@ -351,6 +352,7 @@ impl Gmail {
         let batch_url = Some(api_base_url.join("/batch/gmail/v1")?);
         Ok(Self {
             client: proxy.http_client()?,
+            bulk_client: proxy.http_client_with_timeout(BULK_TIMEOUT)?,
             api_base_url,
             token_url: http_endpoint(token_url)?,
             batch_url,
@@ -416,6 +418,20 @@ impl Gmail {
             .pop_if_empty()
             .extend(path);
         self.client.request(method, url)
+    }
+
+    fn upload(&self, method: Method, path: &[&str], raw_mime: &[u8]) -> RequestBuilder {
+        let mut url = self.api_base_url.clone();
+        url.set_path(&format!("/upload{}", self.api_base_url.path()));
+        url.path_segments_mut()
+            .expect("hierarchical Gmail endpoint")
+            .pop_if_empty()
+            .extend(path);
+        self.bulk_client
+            .request(method, url)
+            .query(&[("uploadType", "media")])
+            .header(reqwest::header::CONTENT_TYPE, "message/rfc822")
+            .body(raw_mime.to_vec())
     }
 
     async fn send(&self, request: RequestBuilder) -> ProviderResult<reqwest::Response> {
@@ -605,6 +621,7 @@ fn http_endpoint(value: &str) -> Result<Url> {
 }
 
 fn http_error(error: reqwest::Error) -> ProviderError {
+    let error = error.without_url();
     if error.is_decode() || error.is_builder() {
         ProviderError::Other("invalid Gmail request or response".into())
     } else {
@@ -1225,6 +1242,86 @@ fn gmail_id(location: &MessageLocation) -> ProviderResult<&str> {
 }
 
 impl MailProvider for Gmail {
+    fn upsert_remote_draft<'a>(
+        &'a self,
+        existing_ref: Option<&'a str>,
+        raw_mime: &'a [u8],
+        _rfc_message_id: &'a str,
+    ) -> ProviderFuture<'a, DraftUploadOutcome> {
+        Box::pin(async move {
+            if let Some(id) = existing_ref {
+                let response = self
+                    .send(self.upload(Method::PUT, &["drafts", id], raw_mime))
+                    .await?;
+                if response.status() != StatusCode::NOT_FOUND {
+                    check_status(response.status())?;
+                    let updated: MessageRef = response.json().await.map_err(http_error)?;
+                    return Ok(DraftUploadOutcome {
+                        remote_ref: updated.id,
+                        cleanup_warning: None,
+                    });
+                }
+            }
+            let created: MessageRef = self
+                .json(self.upload(Method::POST, &["drafts"], raw_mime))
+                .await?;
+            Ok(DraftUploadOutcome {
+                remote_ref: created.id,
+                cleanup_warning: None,
+            })
+        })
+    }
+
+    fn delete_remote_draft<'a>(&'a self, remote_ref: &'a str) -> ProviderFuture<'a, ()> {
+        Box::pin(async move {
+            let response = self
+                .send(self.request(Method::DELETE, &["drafts", remote_ref]))
+                .await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            check_status(response.status())
+        })
+    }
+
+    fn send_raw_message<'a>(
+        &'a self,
+        _envelope_from: &'a str,
+        _envelope_to: &'a [String],
+        raw_mime: &'a [u8],
+        rfc_message_id: &'a str,
+        _subject: Option<&'a str>,
+        _sent_autosave: Option<bool>,
+    ) -> ProviderFuture<'a, SendOutcome> {
+        Box::pin(async move {
+            let request = self.upload(Method::POST, &["messages", "send"], raw_mime);
+            let response = self.send(request).await.map_err(|error| match error {
+                ProviderError::Transient(_) => ProviderError::AmbiguousMessage(
+                    "Gmail send outcome could not be confirmed; check Sent before retrying".into(),
+                ),
+                error => error,
+            })?;
+            check_status(response.status())?;
+            Ok(SendOutcome {
+                rfc_message_id: rfc_message_id.into(),
+                detected_sent_autosave: Some(true),
+                sent_copy: SentCopyStatus::Confirmed,
+            })
+        })
+    }
+
+    fn find_sent_by_message_id<'a>(&'a self, rfc_message_id: &'a str) -> ProviderFuture<'a, bool> {
+        Box::pin(async move {
+            let query = format!("rfc822msgid:{}", rfc_message_id.trim_matches(['<', '>']));
+            let request = self.request(Method::GET, &["messages"]).query(&[
+                ("labelIds", "SENT"),
+                ("q", &query),
+                ("maxResults", "1"),
+            ]);
+            Ok(!self.json::<Messages>(request).await?.messages.is_empty())
+        })
+    }
+
     fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>> {
         Box::pin(self.remote_labels())
     }
