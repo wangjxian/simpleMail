@@ -1,0 +1,1518 @@
+use std::{fmt::Debug, sync::Arc, time::Duration};
+
+use async_imap::{
+    Session,
+    error::Error as ImapError,
+    imap_proto::{
+        AttributeValue, BodyStructure, MailboxDatum, MessageSection, Response, ResponseCode,
+        SectionPath, Status, rfc4315::UidSetMember,
+    },
+    types::{Capabilities, Capability, Mailbox, NameAttribute},
+};
+use futures_util::StreamExt;
+use simplemail_core::{
+    provider::{
+        FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags, MailProvider, MessageLocation,
+        MessageMetadata, MoveOutcome, ProviderError, ProviderFuture, ProviderResult, RemoteFolder,
+        RemoteLocation, RemoteMessageState,
+    },
+    sync::SYNC_WINDOW,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::{Mutex, Notify, OwnedSemaphorePermit, watch},
+    task::AbortHandle,
+    time::{Instant, timeout},
+};
+use tokio_rustls::client::TlsStream;
+
+use crate::{
+    account::{AccountBudget, DirectAccount, DirectConfig},
+    metadata::header_metadata,
+    transport::TIMEOUT,
+};
+
+type ImapSession = Session<TlsStream<TcpStream>>;
+
+const WORKER_IDLE: Duration = Duration::from_secs(15);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+struct Worker {
+    session: ImapSession,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Worker {
+    async fn logout(mut self) {
+        let _ = timeout(LOGOUT_TIMEOUT, self.session.logout()).await;
+    }
+}
+
+struct IdleWorker {
+    worker: Worker,
+    deadline: Instant,
+    expiry: AbortHandle,
+}
+
+#[derive(Default)]
+pub(crate) struct ImapPool {
+    idle: Arc<Mutex<Option<IdleWorker>>>,
+    returned: Notify,
+}
+
+impl ImapPool {
+    async fn checkout(&self, account: &DirectAccount) -> ProviderResult<Worker> {
+        loop {
+            let returned = self.returned.notified();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            if let Some(cached) = self.idle.lock().await.take() {
+                cached.expiry.abort();
+                return Ok(cached.worker);
+            }
+            tokio::select! {
+                permit = account.budget.connections.clone().acquire_owned() => {
+                    let permit = permit.map_err(|_| disconnected())?;
+                    let session = account.imap().await.map_err(connect_error)?;
+                    return Ok(Worker { session, _permit: permit });
+                }
+                _ = &mut returned => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn idle_port(&self) -> Option<u16> {
+        let idle = self.idle.lock().await;
+        Some(
+            idle.as_ref()?
+                .worker
+                .session
+                .get_ref()
+                .get_ref()
+                .0
+                .local_addr()
+                .ok()?
+                .port(),
+        )
+    }
+
+    async fn checkin(&self, worker: Worker) {
+        while worker.session.unsolicited_responses.try_recv().is_ok() {}
+        let mut idle = self.idle.lock().await;
+        if idle.is_some() {
+            tokio::spawn(worker.logout());
+            return;
+        }
+        let deadline = Instant::now() + WORKER_IDLE;
+        let weak = Arc::downgrade(&self.idle);
+        let expiry = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(idle) = weak.upgrade() {
+                let expired = {
+                    let mut idle = idle.lock().await;
+                    if idle
+                        .as_ref()
+                        .is_some_and(|cached| cached.deadline == deadline)
+                    {
+                        idle.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(expired) = expired {
+                    expired.worker.logout().await;
+                }
+            }
+        })
+        .abort_handle();
+        *idle = Some(IdleWorker {
+            worker,
+            deadline,
+            expiry,
+        });
+        self.returned.notify_one();
+    }
+}
+
+pub struct ImapProvider {
+    account: Arc<DirectAccount>,
+    pub disable_uidplus: bool,
+    pub disable_move: bool,
+    fallback_moves: Arc<Mutex<()>>,
+}
+
+impl ImapProvider {
+    pub fn new(config: DirectConfig, budget: Arc<AccountBudget>) -> crate::Result<Self> {
+        Ok(Self::from_account(Arc::new(DirectAccount::new(
+            config, budget,
+        )?)))
+    }
+
+    pub fn from_account(account: Arc<DirectAccount>) -> Self {
+        Self {
+            account,
+            disable_uidplus: false,
+            disable_move: false,
+            fallback_moves: Arc::default(),
+        }
+    }
+
+    async fn with_session<T>(
+        &self,
+        operation: impl for<'a> FnOnce(&'a mut ImapSession) -> ProviderFuture<'a, T>,
+    ) -> ProviderResult<T> {
+        let mut worker = self.account.imap_workers.checkout(&self.account).await?;
+        let result = timeout(TIMEOUT, operation(&mut worker.session))
+            .await
+            .map_err(|_| timed_out())?;
+        if result.is_ok() {
+            self.account.imap_workers.checkin(worker).await;
+        }
+        result
+    }
+
+    async fn set_flag(
+        &self,
+        location: &MessageLocation,
+        flag: &'static str,
+        value: bool,
+    ) -> ProviderResult<()> {
+        let location = location.clone();
+        self.with_session(|session| {
+            Box::pin(async move {
+                let uid = select_location(session, &location, true)
+                    .await?
+                    .ok_or_else(missing)?
+                    .uid;
+                let command = format!(
+                    "UID STORE {uid} {}FLAGS.SILENT ({flag})",
+                    if value { '+' } else { '-' }
+                );
+                session
+                    .run_command_and_check_ok(command)
+                    .await
+                    .map_err(protocol_error)
+            })
+        })
+        .await
+    }
+}
+
+fn connect_error(error: crate::Error) -> ProviderError {
+    if error.to_string().starts_with("IMAP login rejected") {
+        ProviderError::AuthExpired("IMAP login rejected".into())
+    } else if let Some(error) = error.downcast_ref::<ImapError>() {
+        protocol_error_ref(error)
+    } else {
+        ProviderError::Transient("IMAP connection failed".into())
+    }
+}
+
+fn protocol_error(error: ImapError) -> ProviderError {
+    protocol_error_ref(&error)
+}
+
+fn protocol_error_ref(error: &ImapError) -> ProviderError {
+    match error {
+        ImapError::Io(_) | ImapError::ConnectionLost => disconnected(),
+        ImapError::No(message)
+            if message.to_ascii_uppercase().contains("UNAVAILABLE")
+                || message.to_ascii_uppercase().contains("TRYLATER") =>
+        {
+            ProviderError::Transient("IMAP server temporarily unavailable".into())
+        }
+        ImapError::No(_) | ImapError::Bad(_) | ImapError::Validate(_) => {
+            ProviderError::Permanent("IMAP server rejected the command or mailbox".into())
+        }
+        _ => ProviderError::Other("invalid IMAP response".into()),
+    }
+}
+
+fn selection_error(folder: &str, error: ImapError) -> ProviderError {
+    if matches!(&error, ImapError::No(message) | ImapError::Bad(message)
+        if folder.eq_ignore_ascii_case("INBOX") && message.to_ascii_lowercase().contains("unsafe login"))
+    {
+        return ProviderError::AuthExpired("IMAP INBOX rejected an unsafe login".into());
+    }
+    let is_selection_rejection = matches!(&error, ImapError::No(_) | ImapError::Bad(_));
+    match protocol_error(error) {
+        ProviderError::Permanent(message) if is_selection_rejection => {
+            ProviderError::MailboxUnavailable(message)
+        }
+        error => error,
+    }
+}
+
+fn disconnected() -> ProviderError {
+    ProviderError::Transient("IMAP connection closed".into())
+}
+fn timed_out() -> ProviderError {
+    ProviderError::Transient("IMAP command timed out".into())
+}
+fn missing() -> ProviderError {
+    ProviderError::Permanent("message is no longer in its IMAP folder".into())
+}
+
+fn has(caps: &Capabilities, capability: &str) -> bool {
+    caps.iter()
+        .any(|cap| matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case(capability)))
+}
+
+fn quoted(value: &str) -> ProviderResult<String> {
+    if value.chars().any(char::is_control) {
+        return Err(ProviderError::Permanent("invalid IMAP string".into()));
+    }
+    Ok(format!(
+        "\"{}\"",
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+fn folder_info(
+    name: &str,
+    delimiter: Option<&str>,
+    attributes: &[NameAttribute<'_>],
+) -> RemoteFolder {
+    let display_name = super::display_name(name).unwrap_or_else(|| name.into());
+    let leaf = delimiter
+        .and_then(|d| display_name.rsplit_once(d))
+        .map_or(display_name.as_str(), |(_, leaf)| leaf);
+    let fallback = match leaf.to_lowercase().as_str() {
+        "inbox" | "收件箱" | "受信トレイ" | "posteingang" => Some(FolderRole::Inbox),
+        "sent" | "sent mail" | "sent messages" | "sent items" | "已发送" | "已发送邮件"
+        | "送信済み" | "gesendet" => Some(FolderRole::Sent),
+        "drafts" | "draft" | "草稿" | "草稿箱" | "下書き" | "entwürfe" => {
+            Some(FolderRole::Drafts)
+        }
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "已删除" | "废纸篓"
+        | "ゴミ箱" | "papierkorb" => Some(FolderRole::Trash),
+        "spam" | "junk" | "junk e-mail" | "垃圾邮件" | "垃圾箱" | "迷惑メール" => {
+            Some(FolderRole::Junk)
+        }
+        "archive" | "archives" | "存档" | "归档" | "アーカイブ" | "archiv" => {
+            Some(FolderRole::Archive)
+        }
+        "starred" | "flagged" | "星标邮件" => Some(FolderRole::Starred),
+        "important" | "重要邮件" => Some(FolderRole::Important),
+        _ => None,
+    };
+    let special = attributes.iter().find_map(|attr| match attr {
+        NameAttribute::Sent => Some(FolderRole::Sent),
+        NameAttribute::Drafts => Some(FolderRole::Drafts),
+        NameAttribute::Trash => Some(FolderRole::Trash),
+        NameAttribute::Junk => Some(FolderRole::Junk),
+        NameAttribute::Archive => Some(FolderRole::Archive),
+        NameAttribute::Flagged => Some(FolderRole::Starred),
+        NameAttribute::Extension(s) if s.eq_ignore_ascii_case("\\Important") => {
+            Some(FolderRole::Important)
+        }
+        _ => None,
+    });
+    RemoteFolder {
+        remote_name: name.into(),
+        display_name,
+        role: special.or(fallback),
+        delimiter: delimiter.map(str::to_owned),
+    }
+}
+
+async fn list_folders(session: &mut ImapSession) -> ProviderResult<Vec<RemoteFolder>> {
+    let caps = session.capabilities().await.map_err(protocol_error)?;
+    if has(&caps, "SPECIAL-USE") {
+        match list_mailboxes(session, "LIST \"\" \"*\" RETURN (SPECIAL-USE)").await {
+            // Some servers advertise SPECIAL-USE but reject LIST-EXTENDED.
+            Err(ProviderError::Permanent(_)) => {}
+            result => return result,
+        }
+    }
+    list_mailboxes(session, "LIST \"\" \"*\"").await
+}
+
+async fn list_mailboxes(
+    session: &mut ImapSession,
+    command: &str,
+) -> ProviderResult<Vec<RemoteFolder>> {
+    let mut folders = Vec::new();
+    read_command(session, command, |response| {
+        if let Response::MailboxData(MailboxDatum::List(data)) = response
+            && !data.name_attributes.contains(&NameAttribute::NoSelect)
+        {
+            folders.push(folder_info(
+                &data.name,
+                data.delimiter.as_deref(),
+                &data.name_attributes,
+            ));
+        }
+    })
+    .await?;
+    Ok(folders)
+}
+
+const RICH_FETCH: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)])";
+
+// The async-imap FETCH/SEARCH streams stop at the tag without exposing its status.
+async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    command: &str,
+    mut response: impl FnMut(&Response<'_>) + Send,
+) -> ProviderResult<()> {
+    let tag = session.run_command(command).await.map_err(protocol_error)?;
+    while let Some(data) = session.read_response().await.map_err(|_| disconnected())? {
+        let parsed = data.parsed();
+        response(parsed);
+        match parsed {
+            Response::Done {
+                tag: returned,
+                status,
+                outcome,
+            } if *returned == tag => {
+                return match status {
+                    Status::Ok => Ok(()),
+                    Status::No
+                        if outcome.information.as_ref().is_some_and(|info| {
+                            let info = info.to_ascii_uppercase();
+                            info.contains("UNAVAILABLE") || info.contains("TRYLATER")
+                        }) =>
+                    {
+                        Err(ProviderError::Transient(
+                            "IMAP server temporarily unavailable".into(),
+                        ))
+                    }
+                    Status::No | Status::Bad => Err(ProviderError::Permanent(
+                        "IMAP server rejected the command or mailbox".into(),
+                    )),
+                    _ => Err(disconnected()),
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(disconnected()),
+            _ => {}
+        }
+    }
+    Err(disconnected())
+}
+
+async fn checked_fetch<T: AsyncRead + AsyncWrite + Unpin + Debug + Send, R: Send>(
+    session: &mut Session<T>,
+    command: &str,
+    mut map: impl FnMut(u32, &[AttributeValue<'_>]) -> Option<R> + Send,
+) -> ProviderResult<Vec<R>> {
+    let mut result = Vec::new();
+    read_command(session, command, |response| {
+        if let Response::Fetch(_, attrs) = response
+            && let Some(uid) = attrs.iter().find_map(|attr| match attr {
+                AttributeValue::Uid(uid) => Some(*uid),
+                _ => None,
+            })
+            && let Some(value) = map(uid, attrs)
+        {
+            result.push(value);
+        }
+    })
+    .await?;
+    Ok(result)
+}
+
+fn flags(attrs: &[AttributeValue<'_>]) -> Option<(bool, bool, bool)> {
+    let flags = attrs.iter().find_map(|attr| match attr {
+        AttributeValue::Flags(flags) => Some(flags),
+        _ => None,
+    })?;
+    let contains = |name: &str| flags.iter().any(|flag| flag.eq_ignore_ascii_case(name));
+    Some((
+        contains("\\Seen"),
+        contains("\\Flagged"),
+        contains("\\Deleted"),
+    ))
+}
+
+fn header<'a>(attrs: &'a [AttributeValue<'_>]) -> Option<&'a [u8]> {
+    attrs.iter().find_map(|attr| match attr {
+        AttributeValue::BodySection {
+            section: Some(SectionPath::Full(MessageSection::Header)),
+            data: Some(data),
+            ..
+        }
+        | AttributeValue::Rfc822Header(Some(data)) => Some(data.as_ref()),
+        _ => None,
+    })
+}
+
+fn attachments(body: &BodyStructure<'_>) -> bool {
+    let common = match body {
+        BodyStructure::Basic { common, .. } | BodyStructure::Text { common, .. } => common,
+        BodyStructure::Message { common, body, .. } => {
+            if attachments(body) {
+                return true;
+            }
+            common
+        }
+        BodyStructure::Multipart { common, bodies, .. } => {
+            if bodies.iter().any(attachments) {
+                return true;
+            }
+            common
+        }
+    };
+    common.disposition.as_ref().is_some_and(|disp| {
+        disp.ty.eq_ignore_ascii_case("ATTACHMENT")
+            || disp
+                .params
+                .iter()
+                .flatten()
+                .any(|(name, _)| name.eq_ignore_ascii_case("FILENAME"))
+    }) || common
+        .ty
+        .params
+        .iter()
+        .flatten()
+        .any(|(name, _)| name.eq_ignore_ascii_case("NAME"))
+}
+
+fn fetch_metadata(uid: u32, attrs: &[AttributeValue<'_>]) -> Option<MessageMetadata> {
+    let mut data = header_metadata(header(attrs)?);
+    if data.thread_key.is_empty() {
+        data.thread_key = format!("uid:{uid}");
+    }
+    if let Some((read, starred, _)) = flags(attrs) {
+        data.is_read = read;
+        data.is_starred = starred;
+    }
+    for attr in attrs {
+        match attr {
+            AttributeValue::InternalDate(date) => {
+                let date = date.replacen('-', " ", 2);
+                if let Some(date) = mail_parser::DateTime::parse_rfc822(&date) {
+                    data.received_at = date.to_timestamp();
+                }
+            }
+            AttributeValue::BodyStructure(body) => data.has_attachments = attachments(body),
+            _ => {}
+        }
+    }
+    Some(data)
+}
+
+async fn sync_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    folder: &str,
+    cursor: ImapCursor,
+) -> ProviderResult<ImapDelta> {
+    let caps = session.capabilities().await.map_err(protocol_error)?;
+    let condstore = has(&caps, "CONDSTORE");
+    let mailbox = if condstore {
+        session.select_condstore(folder).await
+    } else {
+        session.examine(folder).await
+    }
+    .map_err(|error| selection_error(folder, error))?;
+    let large_gap = cursor
+        .uid_next
+        .zip(mailbox.uid_next)
+        .is_some_and(|(local, remote)| remote.saturating_sub(local) > SYNC_WINDOW as u32);
+    let missing_remote_cursor = mailbox.uid_next.is_none();
+    let reset = cursor.uid_validity != mailbox.uid_validity
+        || cursor.uid_next.is_none()
+        || large_gap
+        || missing_remote_cursor
+        || mailbox
+            .highest_modseq
+            .zip(cursor.highest_modseq)
+            .is_some_and(|(actual, old)| actual < old);
+    let mut delta = ImapDelta {
+        cursor: ImapCursor {
+            uid_validity: mailbox.uid_validity,
+            uid_next: mailbox.uid_next,
+            highest_modseq: mailbox.highest_modseq,
+        },
+        reset,
+        suppress_arrivals: large_gap || (missing_remote_cursor && cursor.uid_next.is_some()),
+        complete_membership: mailbox.exists as usize <= SYNC_WINDOW,
+        ..Default::default()
+    };
+    if mailbox.exists == 0 {
+        delta.recent_uids = Some(vec![]);
+        return Ok(delta);
+    }
+    let recent = format!(
+        "{}:{}",
+        mailbox.exists.saturating_sub(SYNC_WINDOW as u32 - 1).max(1),
+        mailbox.exists
+    );
+    if reset {
+        let mut known = Vec::new();
+        delta.messages = checked_fetch(
+            session,
+            &format!("FETCH {recent} {RICH_FETCH}"),
+            |uid, attrs| {
+                known.push(uid);
+                fetch_metadata(uid, attrs).map(|data| (uid, data))
+            },
+        )
+        .await?;
+        delta.recent_uids = Some(known);
+        return Ok(delta);
+    }
+    let next = cursor.uid_next.expect("reset checked");
+    let remote_next = mailbox.uid_next.expect("reset checked");
+    if remote_next > next {
+        delta.messages = checked_fetch(
+            session,
+            &format!("UID FETCH {next}:{} {RICH_FETCH}", remote_next - 1),
+            |uid, attrs| {
+                if (next..remote_next).contains(&uid) {
+                    fetch_metadata(uid, attrs).map(|data| (uid, data))
+                } else {
+                    None
+                }
+            },
+        )
+        .await?;
+    }
+    let changed_since = cursor
+        .highest_modseq
+        .filter(|_| condstore && mailbox.highest_modseq.is_some());
+    if let Some(modseq) = changed_since {
+        delta.flags = checked_fetch(
+            session,
+            &format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {modseq})"),
+            imap_flags,
+        )
+        .await?;
+    }
+    let attrs = if changed_since.is_some() {
+        "(UID)"
+    } else {
+        "(UID FLAGS)"
+    };
+    delta.recent_uids = Some(
+        checked_fetch(session, &format!("FETCH {recent} {attrs}"), |uid, attrs| {
+            if changed_since.is_none()
+                && let Some(flags) = imap_flags(uid, attrs)
+            {
+                delta.flags.push(flags);
+            }
+            Some(uid)
+        })
+        .await?,
+    );
+    Ok(delta)
+}
+
+fn imap_flags(uid: u32, attrs: &[AttributeValue<'_>]) -> Option<ImapFlags> {
+    let (is_read, is_starred, _) = flags(attrs)?;
+    Some(ImapFlags {
+        uid,
+        is_read,
+        is_starred,
+    })
+}
+
+async fn search_uids<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    query: &str,
+) -> ProviderResult<Vec<u32>> {
+    let mut found = Vec::new();
+    read_command(session, &format!("UID SEARCH {query}"), |response| {
+        if let Response::MailboxData(MailboxDatum::Search(uids)) = response {
+            found.extend_from_slice(uids);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+async fn search_rfc_matches<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    rfc: &str,
+) -> ProviderResult<Vec<u32>> {
+    let rfc = rfc.trim_matches(['<', '>']);
+    if rfc.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut matches = search_uids(session, &format!("HEADER Message-ID {}", quoted(rfc)?)).await?;
+    if matches.is_empty() {
+        return Ok(Vec::new());
+    }
+    matches.sort_unstable();
+    matches.dedup();
+    let ids = matches
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    checked_fetch(
+        session,
+        &format!("UID FETCH {ids} (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"),
+        |uid, attrs| {
+            mail_parser::MessageParser::default()
+                .parse_headers(header(attrs)?)
+                .is_some_and(|parsed| parsed.message_id() == Some(rfc))
+                .then_some(uid)
+        },
+    )
+    .await
+}
+
+async fn search_rfc<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    rfc: &str,
+) -> ProviderResult<Option<u32>> {
+    match search_rfc_matches(session, rfc).await?.as_slice() {
+        [uid] => Ok(Some(*uid)),
+        _ => Ok(None),
+    }
+}
+
+struct SelectedMessage {
+    location: RemoteLocation,
+    uid: u32,
+    is_read: bool,
+    is_starred: bool,
+    deleted: bool,
+}
+
+impl SelectedMessage {
+    fn into_state(self) -> RemoteMessageState {
+        RemoteMessageState {
+            is_read: self.is_read,
+            is_starred: self.is_starred,
+            locations: vec![self.location],
+        }
+    }
+}
+
+async fn select_location<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    location: &MessageLocation,
+    writable: bool,
+) -> ProviderResult<Option<SelectedMessage>> {
+    for loc in &location.locations {
+        let selected = if writable {
+            session.select(&loc.folder).await
+        } else {
+            session.examine(&loc.folder).await
+        };
+        let mailbox = match selected.map_err(|error| selection_error(&loc.folder, error)) {
+            Ok(mailbox) => mailbox,
+            Err(ProviderError::MailboxUnavailable(_)) if !writable => continue,
+            Err(ProviderError::MailboxUnavailable(_)) => return Err(missing()),
+            Err(error) => return Err(error),
+        };
+        let uid = if mailbox.uid_validity.is_some()
+            && mailbox.uid_validity == loc.uid_validity
+            && loc.uid.is_some()
+        {
+            loc.uid
+        } else if let Some(rfc) = &location.rfc_message_id {
+            search_rfc(session, rfc).await?
+        } else {
+            None
+        };
+        if let Some(uid) = uid {
+            let mut messages = checked_fetch(
+                session,
+                &format!("UID FETCH {uid} (UID FLAGS)"),
+                |found, attrs| (found == uid).then(|| flags(attrs)).flatten(),
+            )
+            .await?;
+            if let Some((is_read, is_starred, deleted)) = messages.pop() {
+                return Ok(Some(SelectedMessage {
+                    location: RemoteLocation {
+                        folder: loc.folder.clone(),
+                        uid_validity: mailbox.uid_validity,
+                        uid: Some(uid),
+                    },
+                    uid,
+                    is_read,
+                    is_starred,
+                    deleted,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn single_uid(set: &[UidSetMember]) -> Option<u32> {
+    match set {
+        [UidSetMember::Uid(uid)] => Some(*uid),
+        [UidSetMember::UidRange(range)] if range.start() == range.end() => Some(*range.start()),
+        _ => None,
+    }
+}
+
+async fn copy_or_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    uid: u32,
+    folder: &str,
+    command: &str,
+) -> ProviderResult<MoveOutcome> {
+    let command = format!("UID {command} {uid} {}", quoted(folder)?);
+    let mut result = MoveOutcome {
+        needs_relocate: true,
+        ..Default::default()
+    };
+    read_command(session, &command, |response| {
+        let code = match response {
+            Response::Data {
+                outcome,
+                status: Status::Ok,
+            }
+            | Response::Done {
+                outcome,
+                status: Status::Ok,
+                ..
+            } => &outcome.code,
+            _ => return,
+        };
+        if let Some(ResponseCode::CopyUid(validity, source, destination)) = code
+            && single_uid(source) == Some(uid)
+            && let Some(new_uid) = single_uid(destination)
+        {
+            result = MoveOutcome {
+                new_uid: Some(new_uid),
+                uid_validity: Some(*validity),
+                needs_relocate: false,
+            };
+        }
+    })
+    .await?;
+    Ok(result)
+}
+
+async fn uid_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    location: &MessageLocation,
+    folder: &str,
+    disable_uidplus: bool,
+    disable_move: bool,
+    fallback_moves: &Mutex<()>,
+) -> ProviderResult<MoveOutcome> {
+    let caps = session.capabilities().await.map_err(protocol_error)?;
+    let uidplus = has(&caps, "UIDPLUS") && !disable_uidplus;
+    let can_move = has(&caps, "MOVE") && !disable_move;
+    let _fallback = if !can_move && !uidplus {
+        Some(fallback_moves.lock().await)
+    } else {
+        None
+    };
+    let selected = select_location(session, location, true).await;
+    let selected = match selected {
+        Ok(Some(selected)) => selected,
+        Ok(None) | Err(ProviderError::Permanent(_)) => {
+            if let Some(rfc) = &location.rfc_message_id {
+                let mailbox = session.examine(folder).await.map_err(protocol_error)?;
+                if let Some(uid) = search_rfc(session, rfc).await? {
+                    return Ok(MoveOutcome {
+                        new_uid: Some(uid),
+                        uid_validity: mailbox.uid_validity,
+                        needs_relocate: false,
+                    });
+                }
+            }
+            return Err(missing());
+        }
+        Err(error) => return Err(error),
+    };
+    let uid = selected.uid;
+    let outcome = if can_move {
+        copy_or_move(session, uid, folder, "MOVE").await?
+    } else {
+        if !uidplus {
+            let deleted = search_uids(session, "DELETED").await?;
+            if deleted.iter().any(|other| *other != uid) {
+                return Err(ProviderError::Permanent(
+                    "another message is marked deleted; a global EXPUNGE would remove it".into(),
+                ));
+            }
+        }
+        let mut copied = None;
+        if selected.deleted
+            && let Some(rfc) = &location.rfc_message_id
+        {
+            let mailbox = session.examine(folder).await.map_err(protocol_error)?;
+            if let Some(new_uid) = search_rfc(session, rfc).await? {
+                copied = Some(MoveOutcome {
+                    new_uid: Some(new_uid),
+                    uid_validity: mailbox.uid_validity,
+                    needs_relocate: false,
+                });
+            }
+            let source = session
+                .select(&selected.location.folder)
+                .await
+                .map_err(protocol_error)?;
+            if source.uid_validity != selected.location.uid_validity {
+                return Err(ProviderError::Transient(
+                    "source IMAP UIDVALIDITY changed".into(),
+                ));
+            }
+        }
+        let outcome = match copied {
+            Some(outcome) => outcome,
+            // shortcut: a lost COPY response can leave a duplicate; persist the destination UID watermark for recovery when needed.
+            None => copy_or_move(session, uid, folder, "COPY").await?,
+        };
+        session
+            .run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"))
+            .await
+            .map_err(protocol_error)?;
+        let expunge = if uidplus {
+            format!("UID EXPUNGE {uid}")
+        } else {
+            "EXPUNGE".into()
+        };
+        session
+            .run_command_and_check_ok(expunge)
+            .await
+            .map_err(protocol_error)?;
+        outcome
+    };
+    Ok(if uidplus {
+        outcome
+    } else {
+        MoveOutcome {
+            needs_relocate: true,
+            ..Default::default()
+        }
+    })
+}
+
+async fn idle<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    mut session: Session<T>,
+    refresh: Duration,
+    mut cancel: watch::Receiver<bool>,
+) -> ProviderResult<IdleEvent> {
+    let caps = timeout(TIMEOUT, session.capabilities())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(protocol_error)?;
+    if !has(&caps, "IDLE") {
+        let _ = timeout(LOGOUT_TIMEOUT, session.logout()).await;
+        return Ok(IdleEvent::Unsupported);
+    }
+    timeout(TIMEOUT, session.examine("INBOX"))
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| selection_error("INBOX", error))?;
+    let mut idle = session.idle();
+    timeout(TIMEOUT, idle.init())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(protocol_error)?;
+    let refresh = tokio::time::sleep(refresh);
+    tokio::pin!(refresh);
+    let event = loop {
+        tokio::select! {
+            _ = cancel.wait_for(|value| *value) => break IdleEvent::Cancelled,
+            _ = &mut refresh => break IdleEvent::Timeout,
+            response = idle.next() => match response {
+                Some(Ok(response)) => match response.parsed() {
+                    Response::MailboxData(MailboxDatum::Exists(_)) | Response::Expunge(_) | Response::Fetch(..) => break IdleEvent::Changed,
+                    Response::Done { .. } | Response::Data {status: Status::Bye,..} => return Err(disconnected()),
+                    _ => {}
+                },
+                _ => return Err(disconnected()),
+            }
+        }
+    };
+    let mut session = timeout(TIMEOUT, idle.done())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(protocol_error)?;
+    let _ = timeout(LOGOUT_TIMEOUT, session.logout()).await;
+    Ok(event)
+}
+
+impl MailProvider for ImapProvider {
+    fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>> {
+        Box::pin(self.with_session(|session| Box::pin(list_folders(session))))
+    }
+
+    fn sync_folder_imap<'a>(
+        &'a self,
+        folder: &'a str,
+        cursor: ImapCursor,
+    ) -> ProviderFuture<'a, ImapDelta> {
+        let folder = folder.to_owned();
+        Box::pin(self.with_session(move |session| {
+            Box::pin(async move { sync_folder(session, &folder, cursor).await })
+        }))
+    }
+
+    fn set_read<'a>(&'a self, loc: &'a MessageLocation, value: bool) -> ProviderFuture<'a, ()> {
+        Box::pin(self.set_flag(loc, "\\Seen", value))
+    }
+
+    fn set_starred<'a>(&'a self, loc: &'a MessageLocation, value: bool) -> ProviderFuture<'a, ()> {
+        Box::pin(self.set_flag(loc, "\\Flagged", value))
+    }
+
+    fn move_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        folder: &'a str,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        let loc = loc.clone();
+        let folder = folder.to_owned();
+        let (disable_uidplus, disable_move) = (self.disable_uidplus, self.disable_move);
+        let fallback_moves = self.fallback_moves.clone();
+        Box::pin(self.with_session(move |session| {
+            Box::pin(async move {
+                uid_move(
+                    session,
+                    &loc,
+                    &folder,
+                    disable_uidplus,
+                    disable_move,
+                    &fallback_moves,
+                )
+                .await
+            })
+        }))
+    }
+
+    fn fetch_message_state<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+    ) -> ProviderFuture<'a, Option<RemoteMessageState>> {
+        Box::pin(async move {
+            let known = loc.clone();
+            let selected = self
+                .with_session(|session| {
+                    Box::pin(async move { select_location(session, &known, false).await })
+                })
+                .await?;
+            if let Some(found) = selected {
+                return Ok(Some(found.into_state()));
+            }
+            let Some(rfc) = &loc.rfc_message_id else {
+                return Ok(None);
+            };
+            let mut candidate = None;
+            let mut unresolved = None;
+            for folder in self.list_folders().await? {
+                let name = folder.remote_name;
+                let rfc = rfc.clone();
+                let result = self
+                    .with_session(|session| {
+                        Box::pin(async move {
+                            let mailbox = session
+                                .examine(&name)
+                                .await
+                                .map_err(|error| selection_error(&name, error))?;
+                            match search_rfc_matches(session, &rfc).await?.as_slice() {
+                                [] => Ok(None),
+                                [uid] => {
+                                    let loc = MessageLocation {
+                                        gmail_id: None,
+                                        rfc_message_id: Some(rfc),
+                                        locations: vec![RemoteLocation {
+                                            folder: name,
+                                            uid_validity: mailbox.uid_validity,
+                                            uid: Some(*uid),
+                                        }],
+                                    };
+                                    select_location(session, &loc, false).await
+                                }
+                                _ => Err(ProviderError::AmbiguousMessage(
+                                    "IMAP Message-ID matches multiple messages in a mailbox".into(),
+                                )),
+                            }
+                        })
+                    })
+                    .await;
+                match result {
+                    Ok(Some(found)) if candidate.is_none() => candidate = Some(found),
+                    Ok(Some(_)) => {
+                        return Err(ProviderError::AmbiguousMessage(
+                            "IMAP Message-ID exists in several mailboxes".into(),
+                        ));
+                    }
+                    Ok(None) | Err(ProviderError::MailboxUnavailable(_)) => {}
+                    Err(
+                        error
+                        @ (ProviderError::AuthExpired(_) | ProviderError::AmbiguousMessage(_)),
+                    ) => return Err(error),
+                    Err(error) => {
+                        unresolved.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = unresolved {
+                return Err(error);
+            }
+            Ok(candidate.map(SelectedMessage::into_state))
+        })
+    }
+
+    fn relocate_message<'a>(
+        &'a self,
+        folder: &'a str,
+        rfc: &'a str,
+    ) -> ProviderFuture<'a, Option<u32>> {
+        let (folder, rfc) = (folder.to_owned(), rfc.to_owned());
+        Box::pin(self.with_session(|session| {
+            Box::pin(async move {
+                session
+                    .examine(&folder)
+                    .await
+                    .map_err(|error| selection_error(&folder, error))?;
+                search_rfc(session, &rfc).await
+            })
+        }))
+    }
+
+    fn empty_folder<'a>(&'a self, folder: &'a str) -> ProviderFuture<'a, ()> {
+        let folder = folder.to_owned();
+        Box::pin(self.with_session(|session| {
+            Box::pin(async move {
+                let mailbox: Mailbox = session.select(folder).await.map_err(protocol_error)?;
+                if mailbox.exists == 0 {
+                    return Ok(());
+                }
+                session
+                    .run_command_and_check_ok("UID STORE 1:* +FLAGS.SILENT (\\Deleted)")
+                    .await
+                    .map_err(protocol_error)?;
+                session
+                    .run_command_and_check_ok("EXPUNGE")
+                    .await
+                    .map_err(protocol_error)?;
+                Ok(())
+            })
+        }))
+    }
+
+    fn create_folder<'a>(&'a self, name: &'a str) -> ProviderFuture<'a, RemoteFolder> {
+        let name = name.to_owned();
+        Box::pin(self.with_session(|session| {
+            Box::pin(async move {
+                session.create(&name).await.map_err(protocol_error)?;
+                Ok(list_folders(session)
+                    .await?
+                    .into_iter()
+                    .find(|folder| folder.remote_name == name)
+                    .unwrap_or_else(|| folder_info(&name, None, &[])))
+            })
+        }))
+    }
+
+    fn fetch_raw_message<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
+        let loc = loc.clone();
+        Box::pin(self.with_session(|session| {
+            Box::pin(async move {
+                let uid = select_location(session, &loc, false)
+                    .await?
+                    .ok_or_else(missing)?
+                    .uid;
+                let mut fetched = checked_fetch(
+                    session,
+                    &format!("UID FETCH {uid} (UID BODY.PEEK[])"),
+                    |found, attrs| {
+                        if found != uid {
+                            return None;
+                        }
+                        attrs.iter().find_map(|attr| match attr {
+                            AttributeValue::BodySection {
+                                section: None,
+                                data: Some(data),
+                                ..
+                            }
+                            | AttributeValue::Rfc822(Some(data)) => Some(data.to_vec()),
+                            _ => None,
+                        })
+                    },
+                )
+                .await?;
+                fetched.pop().ok_or_else(missing)
+            })
+        }))
+    }
+
+    fn idle_once(
+        &self,
+        refresh: Duration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> ProviderFuture<'_, IdleEvent> {
+        Box::pin(async move {
+            let _permit = tokio::select! {
+                _ = cancel.wait_for(|value| *value) => return Ok(IdleEvent::Cancelled),
+                permit = self.account.budget.connections.acquire() => permit.map_err(|_| disconnected())?,
+            };
+            let session = tokio::select! {
+                _ = cancel.wait_for(|value| *value) => return Ok(IdleEvent::Cancelled),
+                session = self.account.imap() => session.map_err(connect_error)?,
+            };
+            idle(session, refresh, cancel).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_imap::Client;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
+        task::JoinHandle,
+    };
+
+    use super::*;
+
+    async fn scripted(
+        script: Vec<(std::borrow::Cow<'static, str>, String)>,
+    ) -> (Session<DuplexStream>, JoinHandle<()>) {
+        let (client, server) = tokio::io::duplex(8192);
+        let task = tokio::spawn(async move {
+            let mut server = BufReader::new(server);
+            for (expected, replies) in
+                std::iter::once(("LOGIN \"user\" \"pass\"".into(), String::new())).chain(script)
+            {
+                let mut line = String::new();
+                assert_ne!(
+                    server.read_line(&mut line).await.unwrap(),
+                    0,
+                    "waiting for {expected}"
+                );
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                assert_eq!(command, expected);
+                server
+                    .write_all(format!("{replies}{tag} OK complete\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let session = Client::new(client).login("user", "pass").await.unwrap();
+        (session, task)
+    }
+
+    fn condstore() -> (std::borrow::Cow<'static, str>, String) {
+        (
+            "CAPABILITY".into(),
+            "* CAPABILITY IMAP4rev1 CONDSTORE\r\n".into(),
+        )
+    }
+
+    fn select_modseq(validity: u32) -> (std::borrow::Cow<'static, str>, String) {
+        (
+            "SELECT \"INBOX\" (CONDSTORE)".into(),
+            format!(
+                "* 2 EXISTS\r\n* OK [UIDVALIDITY {validity}] valid\r\n* OK [UIDNEXT 9] next\r\n* OK [HIGHESTMODSEQ 54] modseq\r\n"
+            ),
+        )
+    }
+
+    fn rich(sequence: u32, uid: u32, subject: &str) -> String {
+        let header = format!(
+            "Message-ID: <{uid}@example.test>\r\nSubject: {subject}\r\nFrom: Tester <t@example.test>\r\n\r\n"
+        );
+        format!(
+            "* {sequence} FETCH (UID {uid} FLAGS () INTERNALDATE \"08-Dec-2026 12:00:00 +0000\" BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)] {{{}}}\r\n{header})\r\n",
+            header.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn condstore_uses_changed_since_and_incremental_uid_range() -> crate::Result<()> {
+        let (mut client, server) = scripted(vec![
+            condstore(),
+            select_modseq(1),
+            (
+                format!("UID FETCH 8:8 {RICH_FETCH}").into(),
+                rich(2, 8, "new"),
+            ),
+            (
+                "UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 50)".into(),
+                "* 1 FETCH (UID 7 FLAGS (\\Seen \\Flagged) MODSEQ (53))\r\n".into(),
+            ),
+            (
+                "FETCH 1:2 (UID)".into(),
+                "* 1 FETCH (UID 7)\r\n* 2 FETCH (UID 8)\r\n".into(),
+            ),
+        ])
+        .await;
+        let delta = timeout(
+            Duration::from_secs(2),
+            sync_folder(
+                &mut client,
+                "INBOX",
+                ImapCursor {
+                    uid_validity: Some(1),
+                    uid_next: Some(8),
+                    highest_modseq: Some(50),
+                },
+            ),
+        )
+        .await??;
+        server.await?;
+        assert!(!delta.reset);
+        assert_eq!(delta.cursor.highest_modseq, Some(54));
+        assert_eq!(delta.messages[0].0, 8);
+        assert_eq!(delta.messages[0].1.subject, "new");
+        assert_eq!(
+            delta.flags,
+            [ImapFlags {
+                uid: 7,
+                is_read: true,
+                is_starred: true
+            }]
+        );
+        assert_eq!(delta.recent_uids, Some(vec![7, 8]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_uid_validity_fetches_full_recent_window() -> crate::Result<()> {
+        let (mut client, server) = scripted(vec![
+            condstore(),
+            select_modseq(2),
+            (
+                format!("FETCH 1:2 {RICH_FETCH}").into(),
+                format!("{}{}", rich(1, 7, "first"), rich(2, 8, "last")),
+            ),
+        ])
+        .await;
+        let delta = timeout(
+            Duration::from_secs(2),
+            sync_folder(
+                &mut client,
+                "INBOX",
+                ImapCursor {
+                    uid_validity: Some(1),
+                    uid_next: Some(400),
+                    highest_modseq: Some(50),
+                },
+            ),
+        )
+        .await??;
+        server.await?;
+        assert!(delta.reset);
+        assert_eq!(delta.cursor.uid_validity, Some(2));
+        assert_eq!(delta.messages.len(), 2);
+        assert_eq!(delta.recent_uids, Some(vec![7, 8]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_large_uid_gap_fetches_a_recent_window_without_arrival_notifications()
+    -> crate::Result<()> {
+        let (mut client, server) = scripted(vec![
+            condstore(),
+            (
+                "SELECT \"INBOX\" (CONDSTORE)".into(),
+                "* 250 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n* OK [UIDNEXT 20001] next\r\n"
+                    .into(),
+            ),
+            (
+                format!("FETCH 51:250 {RICH_FETCH}").into(),
+                rich(250, 20000, "last"),
+            ),
+        ])
+        .await;
+        let delta = timeout(
+            Duration::from_secs(2),
+            sync_folder(
+                &mut client,
+                "INBOX",
+                ImapCursor {
+                    uid_validity: Some(1),
+                    uid_next: Some(3),
+                    highest_modseq: None,
+                },
+            ),
+        )
+        .await??;
+        server.await?;
+        assert!(delta.reset);
+        assert!(delta.suppress_arrivals);
+        assert_eq!(delta.messages[0].0, 20000);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_message_id_is_not_an_error_during_relocation() -> crate::Result<()> {
+        let header = "Message-ID: <same@example.test>\r\n\r\n";
+        let response = |uid| {
+            format!(
+                "* {uid} FETCH (UID {uid} BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{header})\r\n",
+                header.len()
+            )
+        };
+        let (mut client, server) = scripted(vec![
+            (
+                "UID SEARCH HEADER Message-ID \"same@example.test\"".into(),
+                "* SEARCH 5 6\r\n".into(),
+            ),
+            (
+                "UID FETCH 5,6 (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into(),
+                format!("{}{}", response(5), response(6)),
+            ),
+        ])
+        .await;
+        assert_eq!(
+            timeout(
+                Duration::from_secs(2),
+                search_rfc(&mut client, "same@example.test")
+            )
+            .await??,
+            None
+        );
+        server.await?;
+        assert!(matches!(
+            selection_error("Target", ImapError::No("gone".into())),
+            ProviderError::MailboxUnavailable(_)
+        ));
+        assert!(matches!(
+            selection_error("INBOX", ImapError::No("Unsafe Login".into())),
+            ProviderError::AuthExpired(_)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imap_without_idle_returns_without_waiting_for_the_refresh_interval()
+    -> crate::Result<()> {
+        let (client, server) = scripted(vec![
+            ("CAPABILITY".into(), "* CAPABILITY IMAP4rev1\r\n".into()),
+            ("LOGOUT".into(), "* BYE closing\r\n".into()),
+        ])
+        .await;
+        let (_stop, cancel) = watch::channel(false);
+        assert_eq!(
+            timeout(
+                Duration::from_secs(2),
+                idle(client, Duration::from_secs(540), cancel)
+            )
+            .await??,
+            IdleEvent::Unsupported
+        );
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn move_uses_copyuid_or_requests_relocation_when_disabled() -> crate::Result<()> {
+        for disabled in [false, true] {
+            let (mut client, server) = scripted(vec![
+                (
+                    "CAPABILITY".into(),
+                    "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n".into(),
+                ),
+                (
+                    "SELECT \"INBOX\"".into(),
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n".into(),
+                ),
+                (
+                    "UID FETCH 7 (UID FLAGS)".into(),
+                    "* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n".into(),
+                ),
+                (
+                    "UID MOVE 7 \"Target\"".into(),
+                    "* OK [COPYUID 5 7 42] moved\r\n* 1 EXPUNGE\r\n".into(),
+                ),
+            ])
+            .await;
+            let loc = MessageLocation {
+                gmail_id: None,
+                rfc_message_id: Some("7@example.test".into()),
+                locations: vec![RemoteLocation {
+                    folder: "INBOX".into(),
+                    uid_validity: Some(1),
+                    uid: Some(7),
+                }],
+            };
+            let outcome = timeout(
+                Duration::from_secs(2),
+                uid_move(
+                    &mut client,
+                    &loc,
+                    "Target",
+                    disabled,
+                    false,
+                    &Mutex::new(()),
+                ),
+            )
+            .await??;
+            server.await?;
+            assert_eq!(outcome.new_uid, (!disabled).then_some(42));
+            assert_eq!(outcome.uid_validity, (!disabled).then_some(5));
+            assert_eq!(outcome.needs_relocate, disabled);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_sends_done_on_refresh_change_and_cancellation() -> crate::Result<()> {
+        for mode in [IdleEvent::Timeout, IdleEvent::Changed, IdleEvent::Cancelled] {
+            let (client, server) = tokio::io::duplex(4096);
+            let (stop, cancel) = watch::channel(false);
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                for (expected, replies) in [
+                    ("LOGIN \"user\" \"pass\"", ""),
+                    ("CAPABILITY", "* CAPABILITY IMAP4rev1 IDLE\r\n"),
+                    ("EXAMINE \"INBOX\"", "* 0 EXISTS\r\n"),
+                ] {
+                    let mut line = String::new();
+                    server.read_line(&mut line).await.unwrap();
+                    let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                    assert_eq!(command, expected);
+                    server
+                        .write_all(format!("{replies}{tag} OK complete\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                let mut line = String::new();
+                server.read_line(&mut line).await.unwrap();
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                assert_eq!(command, "IDLE");
+                server.write_all(b"+ idling\r\n").await.unwrap();
+                if mode == IdleEvent::Changed {
+                    server.write_all(b"* 1 EXISTS\r\n").await.unwrap();
+                }
+                entered.send(()).unwrap();
+                let mut done = String::new();
+                server.read_line(&mut done).await.unwrap();
+                assert_eq!(done, "DONE\r\n");
+                server
+                    .write_all(format!("{tag} OK complete\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut logout = String::new();
+                server.read_line(&mut logout).await.unwrap();
+                let (tag, command) = logout.trim_end().split_once(' ').unwrap();
+                assert_eq!(command, "LOGOUT");
+                server
+                    .write_all(format!("* BYE closing\r\n{tag} OK complete\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            });
+            let session = Client::new(client).login("user", "pass").await.unwrap();
+            let keep_alive = async {
+                ready.await.unwrap();
+                if mode == IdleEvent::Cancelled {
+                    stop.send(true).unwrap();
+                }
+                server.await
+            };
+            let refresh = if mode == IdleEvent::Timeout {
+                Duration::from_millis(20)
+            } else {
+                Duration::from_secs(3)
+            };
+            let (result, server) = timeout(Duration::from_secs(2), async {
+                tokio::join!(idle(session, refresh, cancel), keep_alive)
+            })
+            .await?;
+            server?;
+            assert_eq!(result?, mode);
+        }
+        Ok(())
+    }
+}

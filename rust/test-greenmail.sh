@@ -24,19 +24,31 @@ SM_TEST_PASSWORD=$(openssl rand -hex 12)
 export SM_TEST_PASSWORD
 container=$(docker run -d -p 127.0.0.1::3025 -p 127.0.0.1::3143 \
     -v "$fixture/server.p12:/home/greenmail/test.p12:ro" \
-    -e "GREENMAIL_OPTS=-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.setup.starttlsenabled -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.tls.keystore.file=/home/greenmail/test.p12 -Dgreenmail.tls.keystore.password=changeit -Dgreenmail.users.login=email -Dgreenmail.users=m1:$SM_TEST_PASSWORD@example.test" \
+    -e "GREENMAIL_OPTS=-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.setup.starttlsenabled -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.tls.keystore.file=/home/greenmail/test.p12 -Dgreenmail.tls.keystore.password=changeit -Dgreenmail.users.login=email -Dgreenmail.users=m1:$SM_TEST_PASSWORD@example.test,m2:$SM_TEST_PASSWORD@example.test" \
     greenmail/standalone:2.1.17)
 SM_TEST_SMTP=$(docker port "$container" 3025/tcp | cut -d: -f2)
 SM_TEST_IMAP=$(docker port "$container" 3143/tcp | cut -d: -f2)
 SM_TEST_CA=$fixture/ca.pem
 export SM_TEST_SMTP SM_TEST_IMAP SM_TEST_CA
+smtp_ready() {
+    case "$(printf 'QUIT\r\n' | nc -w 1 127.0.0.1 "$SM_TEST_SMTP" | head -n 1)" in
+        '220 '*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+imap_ready() {
+    case "$(printf 'A0001 LOGOUT\r\n' | nc -w 1 127.0.0.1 "$SM_TEST_IMAP" | head -n 1)" in
+        '* OK '*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 remaining=40
-while ! nc -z -w 1 127.0.0.1 "$SM_TEST_SMTP" || ! nc -z -w 1 127.0.0.1 "$SM_TEST_IMAP"; do
+while ! smtp_ready || ! imap_ready; do
     remaining=$((remaining - 1))
     if [ "$remaining" -eq 0 ]; then
-        printf 'GreenMail did not open its SMTP and IMAP ports\n' >&2
+        printf 'GreenMail did not send SMTP and IMAP greetings\n' >&2
         exit 1
     fi
     sleep 1
 done
-cargo test --locked -p simplemail-proto --lib greenmail_starttls_headers_and_sent_copy -- --ignored
+cargo test --locked -p simplemail-proto --lib greenmail_ -- --ignored

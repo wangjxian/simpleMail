@@ -14,6 +14,10 @@ use crate::{
     transport::{self, Proxy, TIMEOUT},
 };
 
+mod provider;
+pub(crate) use provider::ImapPool;
+pub use provider::ImapProvider;
+
 const HEADER_QUERY: &str = "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)])";
 
 pub async fn connect(
@@ -26,6 +30,9 @@ pub async fn connect(
 ) -> Result<Session<TlsStream<TcpStream>>> {
     timeout(TIMEOUT, async {
         let mut stream = transport::connect_stream(&endpoint.host, endpoint.port, proxy).await?;
+        socket2::SockRef::from(&stream).set_tcp_keepalive(
+            &socket2::TcpKeepalive::new().with_time(std::time::Duration::from_secs(60)),
+        )?;
         let starttls = endpoint.tls == TlsMode::StartTls;
         if starttls {
             let mut client = Client::new(stream);

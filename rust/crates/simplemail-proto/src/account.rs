@@ -61,14 +61,14 @@ impl DirectConfig {
 }
 
 pub struct AccountBudget {
-    connections: Semaphore,
+    pub(crate) connections: Arc<Semaphore>,
     sent_autosave: Mutex<Option<bool>>,
 }
 
 impl AccountBudget {
     pub fn new(limit: usize) -> Self {
         Self {
-            connections: Semaphore::new(limit),
+            connections: Arc::new(Semaphore::new(limit)),
             sent_autosave: Mutex::new(None),
         }
     }
@@ -76,7 +76,8 @@ impl AccountBudget {
 
 pub struct DirectAccount {
     config: DirectConfig,
-    budget: Arc<AccountBudget>,
+    pub(crate) budget: Arc<AccountBudget>,
+    pub(crate) imap_workers: imap::ImapPool,
     tls: Arc<ClientConfig>,
     ca_pem: Option<Vec<u8>>,
 }
@@ -93,6 +94,7 @@ impl DirectAccount {
         Ok(Self {
             config,
             budget,
+            imap_workers: imap::ImapPool::default(),
             tls: transport::tls_config(),
             ca_pem: None,
         })
@@ -117,7 +119,7 @@ impl DirectAccount {
         self
     }
 
-    async fn imap(
+    pub(crate) async fn imap(
         &self,
     ) -> Result<async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
         let c = &self.config;
@@ -320,19 +322,17 @@ mod tests {
     use super::*;
     use simplemail_core::TlsMode;
 
-    #[tokio::test]
-    #[ignore = "run rust/test-greenmail.sh"]
-    async fn greenmail_starttls_headers_and_sent_copy() -> Result<()> {
+    fn greenmail_account(email: &str) -> Result<DirectAccount> {
         let endpoint = |variable: &str| Endpoint {
             host: "127.0.0.1".into(),
             port: std::env::var(variable).unwrap().parse().unwrap(),
             tls: TlsMode::StartTls,
         };
-        let account = DirectAccount::new(
+        Ok(DirectAccount::new(
             DirectConfig {
-                email: "m1@example.test".into(),
+                email: email.into(),
                 sender_name: String::new(),
-                imap_login: "m1@example.test".into(),
+                imap_login: email.into(),
                 password: std::env::var("SM_TEST_PASSWORD")?,
                 imap: endpoint("SM_TEST_IMAP"),
                 smtp: endpoint("SM_TEST_SMTP"),
@@ -343,7 +343,13 @@ mod tests {
             },
             Arc::new(AccountBudget::new(3)),
         )?
-        .with_test_ca(std::fs::read(std::env::var("SM_TEST_CA")?)?);
+        .with_test_ca(std::fs::read(std::env::var("SM_TEST_CA")?)?))
+    }
+
+    #[tokio::test]
+    #[ignore = "run rust/test-greenmail.sh"]
+    async fn greenmail_starttls_headers_and_sent_copy() -> Result<()> {
+        let account = greenmail_account("m1@example.test")?;
         account.test_smtp().await?;
         let mut imap = account.imap().await?;
         imap.create("Sent").await?;
@@ -433,6 +439,189 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "expected 1 Sent copy, found 2");
+        Ok(())
+    }
+
+    async fn append_fixture(
+        imap: &mut async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+        n: u32,
+    ) -> Result<()> {
+        let raw = format!(
+            "From: Tester <m2@example.test>\r\nTo: m2@example.test\r\nMessage-ID: <m2-{n}@example.test>\r\nSubject: M2 fixture {n}\r\n\r\nbody\r\n"
+        );
+        imap.append("INBOX", None, None, raw).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "run rust/test-greenmail.sh"]
+    async fn greenmail_m2_queue_incremental_idle_and_relocation() -> Result<()> {
+        use simplemail_core::{
+            provider::{FolderRole, IdleEvent, MailEvent, MailProvider},
+            queue::{Operation, QueueProcessor},
+            store::{Account, MailStore},
+            sync::SyncCoordinator,
+        };
+        use std::collections::HashMap;
+        use tokio::sync::{broadcast, watch};
+
+        let account = Arc::new(greenmail_account("m2@example.test")?);
+        let provider = Arc::new(imap::ImapProvider::from_account(account.clone()));
+        let mut remote = account.imap().await?;
+        remote.create("Replay").await?;
+        remote.create("Relocation").await?;
+        for n in 0..20 {
+            append_fixture(&mut remote, n).await?;
+        }
+        let store = Arc::new(MailStore::open_in_memory()?);
+        store.insert_account(&Account {
+            id: "live".into(),
+            email: "m2@example.test".into(),
+            transport: "imap".into(),
+            provider_id: "greenmail".into(),
+            keychain_ref: "test:greenmail".into(),
+            ..Default::default()
+        })?;
+        let (events, mut listener) = broadcast::channel(256);
+        let events = Arc::new(events);
+        let sync = SyncCoordinator::new(store.clone(), events.clone());
+        let initial = sync.sync_account("live", provider.as_ref()).await?;
+        assert!(initial.new_message_ids.is_empty());
+        let worker_port = account.imap_workers.idle_port().await.unwrap();
+        assert_eq!(account.budget.connections.available_permits(), 2);
+        provider.list_folders().await?;
+        assert_eq!(account.imap_workers.idle_port().await, Some(worker_port));
+        let inbox = store.folder_by_role("live", FolderRole::Inbox)?.unwrap();
+        let replay = store.folder_by_remote("live", "Replay")?.unwrap();
+        let messages = store.messages_in_folder(inbox.id, 200, 0)?;
+        assert_eq!(messages.len(), 20);
+        assert_eq!(messages[0].from_name, "Tester");
+        assert_eq!(inbox.unread_count, 20);
+        assert!(inbox.uid_validity.is_some());
+        let queue = QueueProcessor::new(
+            store.clone(),
+            provider.clone(),
+            events.clone(),
+            "live".into(),
+        )?;
+        for message in &messages {
+            queue.enqueue_op(
+                message.id,
+                Operation::Move {
+                    to_folder_id: replay.id,
+                },
+            )?;
+            queue.enqueue_op(message.id, Operation::MarkRead)?;
+        }
+        assert_eq!(store.pending_ops("live")?.len(), 40);
+        assert_eq!(store.folder(inbox.id)?.unwrap().total_count, 0);
+        assert_eq!(store.folder(replay.id)?.unwrap().total_count, 20);
+        assert_eq!(remote.examine("INBOX").await?.exists, 20);
+        assert_eq!(remote.examine("Replay").await?.exists, 0);
+
+        queue.on_network_online()?;
+        let (stop_queue, queue_cancel) = watch::channel(false);
+        let convergence = async {
+            timeout(Duration::from_secs(60), async {
+                while !store.pending_ops("live")?.is_empty() {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Ok::<(), crate::Error>(())
+            })
+            .await
+            .map_err(|_| {
+                format!(
+                    "GreenMail replay did not converge: {:?}",
+                    store.pending_ops("live")
+                )
+            })??;
+            stop_queue.send(true)?;
+            Ok::<(), crate::Error>(())
+        };
+        tokio::try_join!(queue.run(queue_cancel), convergence)?;
+        assert_eq!(remote.examine("INBOX").await?.exists, 0);
+        let actual = provider
+            .sync_folder_imap("Replay", Default::default())
+            .await?;
+        assert_eq!(actual.messages.len(), 20);
+        let server: HashMap<_, _> = actual
+            .messages
+            .into_iter()
+            .map(|(uid, message)| (message.rfc_message_id.unwrap(), (uid, message.is_read)))
+            .collect();
+        for message in store.messages_in_folder(replay.id, 200, 0)? {
+            let locations = store.message_detail(message.id)?.unwrap().1;
+            assert_eq!(locations[0].folder, "Replay");
+            assert_eq!(
+                server[message.rfc_message_id.as_ref().unwrap()],
+                (locations[0].uid.unwrap(), message.is_read)
+            );
+            assert!(message.is_read);
+        }
+
+        append_fixture(&mut remote, 20).await?;
+        let added = sync.sync_account("live", provider.as_ref()).await?;
+        assert_eq!(added.new_message_ids.len(), 1);
+        assert_eq!(
+            store.message(added.new_message_ids[0])?.unwrap().subject,
+            "M2 fixture 20"
+        );
+        let mut notices = Vec::new();
+        while let Ok(event) = listener.try_recv() {
+            if let MailEvent::NewMessages { message_ids, .. } = event {
+                notices.extend(message_ids);
+            }
+        }
+        assert_eq!(notices, added.new_message_ids);
+
+        let (keep_idle, cancel) = watch::channel(false);
+        let idle = provider.idle_once(Duration::from_secs(8), cancel);
+        let trigger = async {
+            sleep(Duration::from_millis(350)).await;
+            append_fixture(&mut remote, 21).await
+        };
+        let (event, appended) = timeout(Duration::from_secs(4), async {
+            tokio::join!(idle, trigger)
+        })
+        .await?;
+        assert_eq!(event?, IdleEvent::Changed);
+        appended?;
+        drop(keep_idle);
+        let refresh = sync.sync_account("live", provider.as_ref()).await?;
+        assert_eq!(refresh.new_message_ids.len(), 1);
+
+        let mut without_uidplus = imap::ImapProvider::from_account(account);
+        without_uidplus.disable_uidplus = true;
+        let without_uidplus = Arc::new(without_uidplus);
+        let queue = QueueProcessor::new(
+            store.clone(),
+            without_uidplus.clone(),
+            events,
+            "live".into(),
+        )?;
+        let relocation = store.folder_by_remote("live", "Relocation")?.unwrap();
+        let message = refresh.new_message_ids[0];
+        queue.enqueue_op(
+            message,
+            Operation::Move {
+                to_folder_id: relocation.id,
+            },
+        )?;
+        queue.drain().await?;
+        let (unresolved, loc) = store.message_detail(message)?.unwrap();
+        assert!(unresolved.needs_relocate);
+        assert_eq!(loc[0].folder, "Relocation");
+        assert_eq!(loc[0].uid, None);
+        sync.sync_account("live", without_uidplus.as_ref()).await?;
+        let (resolved, loc) = store.message_detail(message)?.unwrap();
+        assert!(!resolved.needs_relocate);
+        assert_eq!(
+            loc[0].uid,
+            without_uidplus
+                .relocate_message("Relocation", "m2-21@example.test")
+                .await?
+        );
+        assert!(loc[0].uid.is_some());
         Ok(())
     }
 }

@@ -2,6 +2,7 @@ pub mod account;
 pub mod gmail;
 
 pub mod imap;
+mod metadata;
 pub mod profiles;
 
 pub mod smtp;
