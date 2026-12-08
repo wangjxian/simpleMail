@@ -40,14 +40,21 @@ Error: "SMTP authentication rejected (535); check SMTP access and your app passw
 
 ## 2. 真实账户验证
 
-| 账户 | 当前结果 | 用户侧操作 |
-| --- | --- | --- |
-| QQ | 待登录冒烟，本机没有 `.env.local`。 | 网页邮箱开启 IMAP/SMTP 并生成授权码，填入 `QQ_*`。 |
-| 网易 163 | 本地模拟通过登录 → ID → SELECT，待真实账户冒烟。 | 网页邮箱开启 IMAP/SMTP、生成客户端授权码，填入 `NETEASE_163_*`。 |
-| iCloud | 真实 SMTP 587 的 STARTTLS 公网握手通过，待认证收发。 | 生成 Apple App 专用密码，填入 `ICLOUD_*`。 |
-| Gmail REST | 待用户通过 macOS 系统会话授权并执行 API 动作。 | 按 [Google Cloud 配置和授权步骤](spikes/04-gmail-refresh-token.md) 操作。保留 SOCKS5 `127.0.0.1:7890`，依次点「测试连接」「列出文件夹」「拉取最近 50 封」「给自己发测试邮件」。核对标签、邮件头数量和 Sent 的 1 份回执。 |
+2026-12-08 使用本机 `.env.local` 的真实账户配置依次执行三条命令，每个账户各自发一封给自己。
 
-从根目录运行 `cp .env.example .env.local && chmod 600 .env.local`，在本机填三组邮箱和专用密码，逐条执行以下命令。它们逐一打印文件夹、INBOX 邮件头数量和 Sent 副本计数，并各发送一封测试信给自己。应用专用密码留在本机。真正连接前，三条命令均因缺少该文件退出。
+| 账户 | 路由 | 文件夹 | INBOX 邮件头 | 发信与已发送 |
+| --- | --- | ---: | ---: | --- |
+| QQ | 直连 | 7 | 15 | SMTP 已接受。只读回查确认收件箱和已发送各有 1 份本轮测试信。自动冒烟在补存步骤报错，退出码 1。 |
+| 网易 163 | 直连 | 9 | 50 | 通过。真实账户使用网易 `ID` 登录路径，按 Message-ID 核对到 1 份已发送副本。退出码 0。 |
+| iCloud | SOCKS5 | 8 | 50 | 通过。经 SMTP 587 STARTTLS 完成认证和发信，按 Message-ID 核对到 1 份已发送副本。退出码 0。 |
+
+QQ 只读回查按本轮时间、自发自收地址、测试主题和正文匹配。收件箱和已发送中的测试信共享同一个服务器返回的 Message-ID，与 SMTP 提交的 Message-ID 不同。QQ 的 `UID SEARCH HEADER Message-ID` 按提交的 ID 和服务端返回的 ID 都查到 0，后者带或不带尖括号结果一致。当前客户端因此误走 APPEND 并报错；该错误发生在发送 APPEND 邮件内容之前。本轮未重复发信。
+
+```text
+Error: "SMTP accepted <本机 Message-ID>, but Sent verification failed: could not append mail to mailbox"
+```
+
+真实账户冒烟使用以下命令。首次配置时，把 [示例配置](../.env.example) 复制到 Git 忽略的 `.env.local`，设为 `0600`，再填入本机专用密码。
 
 ```sh
 cd rust
@@ -56,9 +63,7 @@ cargo run --locked -p simplemail-proto --example smoke -- --account 163
 cargo run --locked -p simplemail-proto --example smoke -- --account icloud
 ```
 
-```text
-Error: "cannot read repository .env.local: No such file or directory (os error 2)"
-```
+Gmail REST 仍待真实账户验证。按 [Google Cloud 配置和授权步骤](spikes/04-gmail-refresh-token.md) 完成 macOS 系统会话授权，在 SOCKS5 路由下测试连接、列出标签、拉取最近 50 封邮件头并自发一封，核对已发送中的 1 份回执。
 
 ## 3. 技术验证与后续选型
 
@@ -75,7 +80,7 @@ Error: "cannot read repository .env.local: No such file or directory (os error 2
 - 系统代理通过 CFNetwork 针对目标主机解析路由，显式 PAC 或自动代理发现均报错。当前测试覆盖自建代理协议和真实 SMTP 隧道，系统 PAC 分支未切换本机网络配置做实机复现。
 
 - M1 调试窗口处理一个活动账户。连接上限由按地址共享的信号量控制，QQ 和腾讯企业邮为 2，其余为 3。工作连接按操作创建，Sent 自动保存探测结果在应用进程内复用。完整的 IDLE、增量同步与离线状态保留到后续里程碑。
-- 首次 IMAP 发信后最多观察约 5 秒再决定是否 APPEND。若真实服务商延迟更长，可能需调整观察窗口。SMTP 结果不明或 Sent 回读失败时，界面返回该 Message-ID 供核对。
+- 首次 IMAP 发信后最多观察约 5 秒再决定是否 APPEND。QQ 实测中服务端返回的 Message-ID 与提交时不同，且服务端按这两个 ID 搜索均无命中，当前自动防重需修正。SMTP 结果不明或 Sent 回读失败时，界面返回提交的 Message-ID 供核对。
 - Gmail M1 日常请求读取每个标签最近 50 封元数据，用最多 8 个并发的单条 `messages.get`。2.2.2 的 200 封批量初始化、historyId 回退及相关测试随增量同步实现。
 - 断线时的退避、移动、UIDPLUS、IDLE 等覆盖等待对应业务功能。GreenMail 此次覆盖 M1 的协议和发送路径。
-- Google 授权浏览器使用系统网络路径。其余 token 和 Gmail API 请求使用本窗口选择的代理。真实 Google 回调、Gmail REST 冒烟、三组直连账户和第 7 天刷新仍需实际验证。
+- Google 授权浏览器使用系统网络路径。其余 token 和 Gmail API 请求使用本窗口选择的代理。真实 Google 回调、Gmail REST 冒烟和第 7 天刷新仍需实际验证。
