@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     collections::HashMap,
+    fmt::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -78,6 +79,83 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn engine_two_mib_stacks_handle_mime_translation_and_sqlite() {
+    const TEXT: &str = "Stack safety fixture";
+    const MIME_DEPTH: usize = 3_000;
+
+    let fixture = Fixture::new();
+    let runtime = crate::runtime::build_runtime().unwrap();
+    let exercise = |db_path| {
+        use simplemail_mime::{parse_and_sanitize, rehydrate_tagged_translation};
+
+        let leaf = format!("Content-Type: text/html; charset=utf-8\r\n\r\n<p><b>{TEXT}</b></p>");
+        let mut multipart = String::new();
+        for depth in 0..MIME_DEPTH {
+            write!(
+                multipart,
+                "Content-Type: multipart/mixed; boundary=part{depth}\r\n\r\n--part{depth}\r\n"
+            )
+            .unwrap();
+        }
+        multipart.push_str(&leaf);
+        for depth in (0..MIME_DEPTH).rev() {
+            write!(multipart, "\r\n--part{depth}--").unwrap();
+        }
+        multipart.push_str("\r\n");
+
+        let html_prefix = "Content-Type: text/html; charset=utf-8\r\n\r\n";
+        for raw in [
+            format!(
+                "{html_prefix}{}<p><b>{TEXT}</b></p>{}",
+                "<div>".repeat(500),
+                "</div>".repeat(500)
+            ),
+            format!(
+                "{html_prefix}{}<p>{TEXT}</p>{}",
+                "<div>".repeat(600),
+                "</div>".repeat(600)
+            ),
+            format!(
+                "{html_prefix}{}{TEXT}{}",
+                "<b><i><u><s>".repeat(18_000),
+                "</s></u></i></b>".repeat(18_000)
+            ),
+            multipart,
+        ] {
+            let parsed = parse_and_sanitize(raw.as_bytes());
+            assert_eq!(parsed.plain_text.trim(), TEXT);
+            let [block] = parsed.blocks.as_slice() else {
+                panic!("expected one translation block");
+            };
+            let restored = rehydrate_tagged_translation(block, &block.template);
+            assert!(!restored.used_fallback);
+            assert!(restored.html.contains(TEXT));
+        }
+
+        let store = core::store::MailStore::open(db_path).unwrap();
+        store.set_setting("stack_test", &TEXT).unwrap();
+        assert_eq!(
+            store.setting::<String>("stack_test").unwrap().as_deref(),
+            Some(TEXT)
+        );
+        store.shrink_memory().unwrap();
+        assert_eq!(
+            store.setting::<String>("stack_test").unwrap().as_deref(),
+            Some(TEXT)
+        );
+    };
+
+    let worker_db = fixture.0.join("worker.db");
+    let blocking_db = fixture.0.join("blocking.db");
+    let worker = runtime.spawn(async move { exercise(worker_db) });
+    let blocking = runtime.spawn_blocking(move || exercise(blocking_db));
+    runtime.block_on(async {
+        worker.await.unwrap();
+        blocking.await.unwrap();
+    });
 }
 
 fn account(email: &str) -> DirectAccountInput {

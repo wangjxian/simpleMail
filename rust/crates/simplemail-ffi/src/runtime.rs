@@ -297,6 +297,18 @@ impl State {
     }
 }
 
+pub(crate) fn build_runtime() -> Result<Runtime, MailError> {
+    Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .thread_keep_alive(Duration::from_secs(15))
+        .thread_stack_size(2 * 1024 * 1024) // BODYSTRUCTURE recursion. macOS commits pages on use.
+        .enable_all()
+        .thread_name("simplemail-runtime")
+        .build()
+        .map_err(failure)
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl SimpleMailEngine {
     #[uniffi::constructor]
@@ -318,11 +330,7 @@ impl SimpleMailEngine {
         let cache = LocalCache::new(cache_dir).await.map_err(failure)?;
         let cache_cleanup = cache.prune_orphans(&store).await;
         let outbox_cleanup = OutboxRunner::prune_orphans(&store, &cache).await;
-        let runtime = Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("simplemail-runtime")
-            .build()
-            .map_err(failure)?;
+        let runtime = build_runtime()?;
         let handle = runtime.handle().clone();
         let (events, mut ui_events) = broadcast::channel(1024);
         let mut notification_events = events.subscribe();
