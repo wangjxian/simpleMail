@@ -70,6 +70,7 @@ pub enum TranslateError {
         target_lang: String,
     },
     UnknownSourceLanguage,
+    Local(String),
     InvalidConfiguration,
     InvalidResponse,
     Network,
@@ -82,6 +83,7 @@ impl fmt::Display for TranslateError {
         match self {
             Self::LanguagePackMissing { .. } => f.write_str("Translation language pack is missing"),
             Self::UnknownSourceLanguage => f.write_str("The source language could not be detected"),
+            Self::Local(message) => f.write_str(message),
             Self::InvalidConfiguration => f.write_str("Invalid translation configuration"),
             Self::InvalidResponse => {
                 f.write_str("Translation service returned an invalid response")
@@ -109,6 +111,18 @@ pub struct DeepLConfig {
     /// Empty uses the official Free or Pro endpoint for this key.
     pub api_base_url: String,
     pub proxy: Proxy,
+}
+
+impl DeepLConfig {
+    pub fn base_url(&self) -> &str {
+        if !self.api_base_url.is_empty() {
+            &self.api_base_url
+        } else if self.api_key.ends_with(":fx") {
+            "https://api-free.deepl.com/v2"
+        } else {
+            "https://api.deepl.com/v2"
+        }
+    }
 }
 
 pub struct LlmConfig {
@@ -423,14 +437,7 @@ async fn deepl(
     struct TranslatedText {
         text: String,
     }
-    let base = if !config.api_base_url.is_empty() {
-        &config.api_base_url
-    } else if config.api_key.ends_with(":fx") {
-        "https://api-free.deepl.com/v2"
-    } else {
-        "https://api.deepl.com/v2"
-    };
-    let url = endpoint(base, "translate")?;
+    let url = endpoint(config.base_url(), "translate")?;
     let client = config
         .proxy
         .http_client()
@@ -460,7 +467,8 @@ async fn deepl(
         batches.last_mut().unwrap().push(&input.text);
         size += encoded.len();
     }
-    let responses: Vec<Vec<String>> = stream::iter(batches)
+    let requests = batches
+        .into_iter()
         .map(|batch| {
             let mut body =
                 serde_json::json!({ "text": batch, "target_lang": target, "tag_handling": "xml" });
@@ -474,17 +482,20 @@ async fn deepl(
                     format!("DeepL-Auth-Key {}", config.api_key),
                 )
                 .json(&body);
-            async move {
-                let reply: Response = response(request).await?;
-                if reply.translations.len() != batch.len() {
-                    return Err(TranslateError::InvalidResponse);
-                }
-                Ok(reply
-                    .translations
-                    .into_iter()
-                    .map(|translation| translation.text)
-                    .collect())
+            (request, batch.len())
+        })
+        .collect::<Vec<_>>();
+    let responses: Vec<Vec<String>> = stream::iter(requests)
+        .map(|(request, count)| async move {
+            let reply: Response = response(request).await?;
+            if reply.translations.len() != count {
+                return Err(TranslateError::InvalidResponse);
             }
+            Ok(reply
+                .translations
+                .into_iter()
+                .map(|translation| translation.text)
+                .collect())
         })
         .buffered(PARALLEL_REQUESTS)
         .try_collect()
@@ -523,7 +534,8 @@ async fn llm(
         Some(custom) => format!("{LLM_PROMPT}\nAdditional translation preferences: {custom}"),
         None => LLM_PROMPT.into(),
     };
-    stream::iter(inputs)
+    let requests = inputs
+        .iter()
         .map(|input| {
             let data = serde_json::json!({
                 "id": input.id, "text": input.text, "from": source, "target": target,
@@ -539,26 +551,29 @@ async fn llm(
             if let Some(key) = &config.api_key {
                 request = request.bearer_auth(key);
             }
-            async move {
-                let reply: Response = match response(request).await {
-                    Ok(reply) => reply,
-                    Err(TranslateError::InvalidResponse) => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                let [choice] = reply.choices.as_slice() else {
-                    return Ok(None);
-                };
-                let content = choice.message.content.trim();
-                let content = content
-                    .strip_prefix("```json")
-                    .or_else(|| content.strip_prefix("```"))
-                    .and_then(|fenced| fenced.strip_suffix("```"))
-                    .unwrap_or(content);
-                Ok(serde_json::from_str::<Text>(content)
-                    .ok()
-                    .filter(|output| output.id == input.id)
-                    .map(|output| output.text))
-            }
+            (request, input.id.clone())
+        })
+        .collect::<Vec<_>>();
+    stream::iter(requests)
+        .map(|(request, id)| async move {
+            let reply: Response = match response(request).await {
+                Ok(reply) => reply,
+                Err(TranslateError::InvalidResponse) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let [choice] = reply.choices.as_slice() else {
+                return Ok(None);
+            };
+            let content = choice.message.content.trim();
+            let content = content
+                .strip_prefix("```json")
+                .or_else(|| content.strip_prefix("```"))
+                .and_then(|fenced| fenced.strip_suffix("```"))
+                .unwrap_or(content);
+            Ok(serde_json::from_str::<Text>(content)
+                .ok()
+                .filter(|output| output.id == id)
+                .map(|output| output.text))
         })
         .buffered(PARALLEL_REQUESTS)
         .try_collect()

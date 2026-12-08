@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import SimpleMailCore
 
 enum KeychainStore {
     static func get(_ key: String) throws -> String? {
@@ -11,7 +12,7 @@ enum KeychainStore {
         if status == errSecItemNotFound { return nil }
         try check(status)
         guard let data = result as? Data, let value = String(data: data, encoding: .utf8) else {
-            throw DebugError("钥匙串条目格式无效")
+            throw AppError("钥匙串条目格式无效")
         }
         return value
     }
@@ -51,12 +52,29 @@ enum KeychainStore {
     private static func check(_ status: OSStatus) throws {
         guard status == errSecSuccess else {
             let detail = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
-            throw DebugError("钥匙串操作失败（\(detail)）")
+            throw AppError("钥匙串操作失败（\(detail)）")
         }
     }
 }
 
-struct DebugError: LocalizedError {
+final class KeychainSecretStore: SecretStore {
+    func getSecret(key: String) throws -> String? {
+        do { return try KeychainStore.get(key) }
+        catch { throw MailError.Failed(message: error.localizedDescription) }
+    }
+
+    func setSecret(key: String, value: String) throws {
+        do { try KeychainStore.set(value, for: key) }
+        catch { throw MailError.Failed(message: error.localizedDescription) }
+    }
+
+    func deleteSecret(key: String) throws {
+        do { try KeychainStore.remove(key) }
+        catch { throw MailError.Failed(message: error.localizedDescription) }
+    }
+}
+
+struct AppError: LocalizedError {
     var errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }

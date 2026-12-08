@@ -9,7 +9,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use lol_html::{HtmlRewriter, Settings, element};
+use lol_html::{HtmlRewriter, RewriteStrSettings, Settings, element, rewrite_str};
 use mail_parser::decoders::html::{add_html_token, html_to_text};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,96 @@ use crate::{
 
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTML_DEPTH: usize = 512;
+
+pub struct ComposedBody {
+    pub plain: String,
+    pub html: String,
+    pub inline_images: Vec<ComposedImage>,
+}
+
+pub struct ComposedImage {
+    pub content_id: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+pub fn sanitize_composed_body(
+    html: &str,
+    message_uuid: &str,
+    attachment_budget: usize,
+) -> Result<ComposedBody, String> {
+    const BODY_LIMIT: &str = "Email HTML exceeds the 2 MiB size limit";
+    const IMAGE_LIMIT: &str = "Inline images and attachments exceed the 20 MiB size limit";
+    if html.len() > MAX_HTML_BYTES.saturating_add(attachment_budget.saturating_mul(2)) {
+        return Err(format!("{BODY_LIMIT} or {IMAGE_LIMIT}"));
+    }
+    let mut images = Vec::new();
+    let mut remaining = attachment_budget;
+    let rewritten = rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!("img[src]", |el| {
+                let Some(src) = el.get_attribute("src") else {
+                    return Ok(());
+                };
+                let src = unescape(&src);
+                let Some((mime_type, encoded)) = data_image(&src) else {
+                    return Ok(());
+                };
+                if encoded.len() > remaining.div_ceil(3).saturating_mul(4) {
+                    return Err(IMAGE_LIMIT.into());
+                }
+                let bytes = STANDARD
+                    .decode(encoded)
+                    .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+                    .map_err(|_| "Invalid base64 data in inline image")?;
+                if !raster_image(&mime_type, &bytes) {
+                    return Err("Inline image data does not match its media type".into());
+                }
+                remaining = remaining.checked_sub(bytes.len()).ok_or(IMAGE_LIMIT)?;
+                let content_id = format!("{message_uuid}-{}@simplemail.local", images.len());
+                el.set_attribute("src", &format!("cid:{content_id}"))?;
+                images.push(ComposedImage {
+                    content_id,
+                    mime_type,
+                    bytes,
+                });
+                Ok(())
+            })],
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    if rewritten.len() > MAX_HTML_BYTES {
+        return Err(BODY_LIMIT.into());
+    }
+    let bounded = bounded_html(&rewritten).ok_or("Email HTML is nested too deeply")?;
+    let html = sanitize_with_aliases(
+        &bounded,
+        HashSet::new(),
+        HashMap::new(),
+        Some(
+            images
+                .iter()
+                .map(|image| image.content_id.clone())
+                .collect(),
+        ),
+    );
+    let referenced: HashSet<_> = html
+        .match_indices(" src=\"cid:")
+        .filter_map(|(start, prefix)| {
+            html[start + prefix.len()..]
+                .split_once('"')
+                .map(|(id, _)| id)
+        })
+        .collect();
+    images.retain(|image| referenced.contains(image.content_id.as_str()));
+    Ok(ComposedBody {
+        plain: html_to_text(&html),
+        html,
+        inline_images: images,
+    })
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PrivacyReport {
@@ -57,7 +147,7 @@ pub(crate) fn prepare(html: &str, ids: impl Iterator<Item = String>) -> (String,
             PrivacyReport::default(),
         );
     };
-    let html = sanitize_with_aliases(&prepared, cids, aliases);
+    let html = sanitize_with_aliases(&prepared, cids, aliases, None);
     let report = RefCell::new(PrivacyReport::default());
     let mut rewriter = HtmlRewriter::new(
         Settings {
@@ -98,13 +188,14 @@ pub(crate) fn prepare(html: &str, ids: impl Iterator<Item = String>) -> (String,
 }
 
 pub(crate) fn sanitize(html: &str, cids: HashSet<String>) -> String {
-    sanitize_with_aliases(html, cids, HashMap::new())
+    sanitize_with_aliases(html, cids, HashMap::new(), None)
 }
 
 fn sanitize_with_aliases(
     html: &str,
     cids: HashSet<String>,
     aliases: HashMap<String, String>,
+    composed_cids: Option<HashSet<String>>,
 ) -> String {
     Builder::new()
         .tags(
@@ -242,9 +333,14 @@ fn sanitize_with_aliases(
                 Some(Cow::Borrowed(value))
             }
             ("img", "src") if has_scheme(value, &["http", "https"]) => Some(Cow::Borrowed(value)),
-            ("img", "src") if safe_data_image(value) => Some(Cow::Borrowed(value)),
+            ("img", "src") if composed_cids.is_none() && safe_data_image(value) => {
+                Some(Cow::Borrowed(value))
+            }
             ("img", "src") if has_scheme(value, &["cid"]) => {
                 let raw = value.split_once(':')?.1;
+                if let Some(ids) = &composed_cids {
+                    return ids.contains(raw).then_some(Cow::Borrowed(value));
+                }
                 let id = cid_url_id(raw).or_else(|| crate::normalize_cid(raw))?;
                 let key = cid_key(&id)?;
                 let key = if cids.contains(&key) {
@@ -561,27 +657,24 @@ pub(crate) fn raster_type(mime: &str) -> bool {
     )
 }
 
-fn safe_data_image(value: &str) -> bool {
-    let Some((header, data)) = value.split_once(',') else {
-        return false;
-    };
+fn data_image(value: &str) -> Option<(String, &str)> {
+    let (header, data) = value.split_once(',')?;
     let header = header.to_ascii_lowercase();
-    let Some(mime) = header
-        .strip_prefix("data:")
-        .and_then(|s| s.strip_suffix(";base64"))
-    else {
+    let mime = header.strip_prefix("data:")?.strip_suffix(";base64")?;
+    raster_type(mime).then(|| (mime.into(), data))
+}
+
+fn safe_data_image(value: &str) -> bool {
+    let Some((mime, data)) = data_image(value) else {
         return false;
     };
-    if !raster_type(mime) {
-        return false;
-    }
     let Ok(bytes) = STANDARD
         .decode(data)
         .or_else(|_| STANDARD_NO_PAD.decode(data))
     else {
         return false;
     };
-    raster_image(mime, &bytes)
+    raster_image(&mime, &bytes)
 }
 
 pub(crate) fn raster_image(mime: &str, bytes: &[u8]) -> bool {

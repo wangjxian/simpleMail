@@ -13,15 +13,41 @@ use simplemail_proto::{
 
 uniffi::setup_scaffolding!();
 
+mod accounts;
+mod callbacks;
+mod compose;
+mod messages;
+mod runtime;
+mod settings;
+
+pub use accounts::*;
+pub use callbacks::*;
+pub use compose::*;
+pub use messages::*;
+pub use settings::*;
+
 #[derive(Debug, uniffi::Error)]
 pub enum MailError {
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
+    LanguagePackMissing {
+        source_lang: String,
+        target_lang: String,
+    },
 }
 
 impl std::fmt::Display for MailError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Failed { message } => f.write_str(message),
+            Self::LanguagePackMissing {
+                source_lang,
+                target_lang,
+            } => write!(
+                f,
+                "Translation language pack is missing ({source_lang} → {target_lang})"
+            ),
         }
     }
 }
@@ -33,7 +59,7 @@ fn failure(error: impl std::fmt::Display) -> MailError {
     }
 }
 
-#[derive(uniffi::Enum)]
+#[derive(Clone, uniffi::Enum)]
 pub enum ProxyOptions {
     Direct,
     System,
@@ -49,7 +75,7 @@ pub trait SystemProxyResolver: Send + Sync {
     fn resolve(&self, url: String) -> Result<ProxyOptions, MailError>;
 }
 
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
@@ -89,7 +115,7 @@ pub async fn provider_profiles() -> Vec<ProviderProfile> {
         .collect()
 }
 
-#[derive(uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct DirectSettings {
     pub profile_id: String,
     pub email: String,
@@ -169,6 +195,7 @@ impl From<gmail::Token> for Token {
 pub struct SimpleMailEngine {
     resolver: Box<dyn SystemProxyResolver>,
     budgets: Mutex<HashMap<String, (usize, Arc<AccountBudget>)>>,
+    state: Option<runtime::State>,
 }
 
 impl SimpleMailEngine {
@@ -201,23 +228,11 @@ impl SimpleMailEngine {
             }
         }
     }
-}
-
-#[uniffi::export(async_runtime = "tokio")]
-impl SimpleMailEngine {
-    #[uniffi::constructor]
-    pub fn new(resolver: Box<dyn SystemProxyResolver>) -> Self {
-        Self {
-            resolver,
-            budgets: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn direct_account(
+    fn direct_config(
         &self,
         settings: DirectSettings,
         proxy: ProxyOptions,
-    ) -> Result<Arc<ImapAccount>, MailError> {
+    ) -> Result<(DirectConfig, Arc<AccountBudget>), MailError> {
         let mut config;
         let limit;
         if settings.profile_id == "custom" {
@@ -285,8 +300,29 @@ impl SimpleMailEngine {
             }
             *entry = (limit, Arc::new(AccountBudget::new(limit)));
         }
+        Ok((config, entry.1.clone()))
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SimpleMailEngine {
+    #[uniffi::constructor]
+    pub fn new(resolver: Box<dyn SystemProxyResolver>) -> Self {
+        Self {
+            resolver,
+            budgets: Mutex::default(),
+            state: None,
+        }
+    }
+
+    pub fn direct_account(
+        &self,
+        settings: DirectSettings,
+        proxy: ProxyOptions,
+    ) -> Result<Arc<ImapAccount>, MailError> {
+        let (config, budget) = self.direct_config(settings, proxy)?;
         Ok(Arc::new(ImapAccount(
-            DirectAccount::new(config, entry.1.clone()).map_err(failure)?,
+            DirectAccount::new(config, budget).map_err(failure)?,
         )))
     }
 
@@ -398,3 +434,6 @@ impl GmailAccount {
             .map_err(failure)
     }
 }
+
+#[cfg(test)]
+mod tests;

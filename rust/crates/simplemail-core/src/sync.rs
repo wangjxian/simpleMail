@@ -498,7 +498,17 @@ impl SyncCoordinator {
         provider: &dyn MailProvider,
         config: PollConfig,
     ) -> ProviderResult<()> {
-        let (_keep_alive, mut cancel) = self.register(id);
+        let (_keep_alive, cancel) = self.register(id);
+        self.run_gmail_until(id, provider, config, cancel).await
+    }
+
+    pub async fn run_gmail_until(
+        &self,
+        id: &str,
+        provider: &dyn MailProvider,
+        config: PollConfig,
+        mut cancel: watch::Receiver<bool>,
+    ) -> ProviderResult<()> {
         let mut network = self.store.runtime(id).network.subscribe();
         let mut failures: u32 = 0;
         while !*cancel.borrow() && !self.account(id)?.sync_paused {
@@ -533,7 +543,19 @@ impl SyncCoordinator {
         queue: Option<&QueueProcessor>,
         config: IdleConfig,
     ) -> ProviderResult<()> {
-        let (_keep_alive, mut cancel) = self.register(id);
+        let (_keep_alive, cancel) = self.register(id);
+        self.run_imap_idle_until(id, provider, queue, config, cancel)
+            .await
+    }
+
+    pub async fn run_imap_idle_until(
+        &self,
+        id: &str,
+        provider: &dyn MailProvider,
+        queue: Option<&QueueProcessor>,
+        config: IdleConfig,
+        mut cancel: watch::Receiver<bool>,
+    ) -> ProviderResult<()> {
         let mut network = self.store.runtime(id).network.subscribe();
         let mut failures: u32 = 0;
         let mut full_at = Instant::now();

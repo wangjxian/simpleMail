@@ -76,8 +76,11 @@ impl AccountBudget {
     }
 }
 
+pub type PasswordProvider = Arc<dyn Fn() -> ProviderResult<String> + Send + Sync>;
+
 pub struct DirectAccount {
     config: DirectConfig,
+    password_provider: Option<PasswordProvider>,
     pub(crate) budget: Arc<AccountBudget>,
     pub(crate) imap_workers: imap::ImapPool,
     tls: Arc<ClientConfig>,
@@ -186,15 +189,32 @@ impl DirectAccount {
     }
 
     pub fn new(config: DirectConfig, budget: Arc<AccountBudget>) -> Result<Self> {
+        Self::with_credentials(config, budget, None)
+    }
+
+    pub fn with_password_provider(
+        config: DirectConfig,
+        budget: Arc<AccountBudget>,
+        password_provider: PasswordProvider,
+    ) -> Result<Self> {
+        Self::with_credentials(config, budget, Some(password_provider))
+    }
+
+    fn with_credentials(
+        config: DirectConfig,
+        budget: Arc<AccountBudget>,
+        password_provider: Option<PasswordProvider>,
+    ) -> Result<Self> {
         config
             .email
             .parse::<Address>()
             .map_err(|_| "invalid email address")?;
-        if config.password.is_empty() {
+        if config.password.is_empty() && password_provider.is_none() {
             return Err("app password is required".into());
         }
         Ok(Self {
             config,
+            password_provider,
             budget,
             imap_workers: imap::ImapPool::default(),
             tls: transport::tls_config(),
@@ -221,6 +241,13 @@ impl DirectAccount {
         self
     }
 
+    fn password(&self) -> ProviderResult<String> {
+        match &self.password_provider {
+            Some(provide) => provide(),
+            None => Ok(self.config.password.clone()),
+        }
+    }
+
     pub(crate) async fn imap(
         &self,
     ) -> Result<async_imap::Session<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
@@ -229,7 +256,7 @@ impl DirectAccount {
             &c.imap,
             &c.imap_proxy,
             &c.imap_login,
-            &c.password,
+            &self.password()?,
             c.imap_id,
             self.tls.clone(),
         )
@@ -238,6 +265,7 @@ impl DirectAccount {
 
     async fn smtp(&self) -> Result<AsyncSmtpConnection> {
         let c = &self.config;
+        let credentials = Credentials::new(c.email.clone(), self.password()?);
         let mut connection = smtp::connect_with_ca(
             &c.smtp.host,
             c.smtp.port,
@@ -246,7 +274,6 @@ impl DirectAccount {
             self.ca_pem.as_deref(),
         )
         .await?;
-        let credentials = Credentials::new(c.email.clone(), c.password.clone());
         timeout(
             TIMEOUT,
             connection.auth(&[Mechanism::Plain, Mechanism::Login], &credentials),

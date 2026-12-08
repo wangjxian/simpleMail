@@ -8,6 +8,13 @@ crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
 simplemail-core = { path = "../simplemail-core" }
+simplemail-mime = { path = "../simplemail-mime" }
+simplemail-notify = { path = "../simplemail-notify" }
+simplemail-translate = { path = "../simplemail-translate" }
+async-trait = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 simplemail-proto = { path = "../simplemail-proto" }
 uniffi = { workspace = true, features = ["tokio"] }
 tokio.workspace = true

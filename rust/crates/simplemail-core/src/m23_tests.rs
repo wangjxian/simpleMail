@@ -274,6 +274,73 @@ fn mime_compose_preserves_envelope_privacy_and_safe_alternative() -> StoreResult
     Ok(())
 }
 
+#[test]
+fn large_inline_png_uses_related_mime_and_preserves_html() -> StoreResult<()> {
+    let mut payload = payload();
+    // A valid 1×1 PNG with a 2 MiB ancillary chunk.
+    let png_base64 = format!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAgAABucEFk{}AACTioVbAAAAAElFTkSuQmCC",
+        "AAAA".repeat(699_050)
+    );
+    payload.body_html = format!(
+        "<p><b>Screenshot</b><img src=\"data:image/png;base64,{png_base64}\" alt=\"Screenshot\"></p>"
+    );
+    let raw = String::from_utf8(compose_message(&payload, false)?.raw_mime)?;
+    let (headers, body) = raw
+        .split_once("Content-Type: text/html; charset=utf-8\r\n")
+        .unwrap()
+        .1
+        .split_once("\r\n\r\n")
+        .unwrap();
+    let transfer = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Transfer-Encoding: "))
+        .unwrap_or("7bit");
+    let html =
+        simplemail_mime::decode_transfer(body.split_once("\r\n--").unwrap().0.as_bytes(), transfer);
+    let html = std::str::from_utf8(&html)?;
+    let cid = raw
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-ID: <"))
+        .and_then(|id| id.strip_suffix('>'))
+        .unwrap();
+    assert!(raw.contains("multipart/related") && raw.contains("Content-Type: image/png"));
+    assert!(
+        html.contains("<b>Screenshot</b>") && html.contains(&format!("<img src=\"cid:{cid}\""))
+    );
+    assert!(!html.contains("data:image"));
+    let parsed = simplemail_mime::parse_and_sanitize(raw.as_bytes());
+    assert_eq!(parsed.inline_resources[0].bytes.len(), 2 * 1024 * 1024 + 79);
+
+    let dir = TestDir::new()?;
+    let file = dir.0.join("large.bin");
+    fs::File::create(&file)?.set_len(19 * 1024 * 1024)?;
+    payload.attachments.push(ComposeAttachment {
+        path: file,
+        filename: "large.bin".into(),
+        mime_type: "application/octet-stream".into(),
+    });
+    assert!(
+        compose_message(&payload, false)
+            .unwrap_err()
+            .to_string()
+            .contains("20 MiB")
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_composed_markup_is_rejected_instead_of_flattened() {
+    let mut payload = payload();
+    payload.body_html = format!("<b>{}</b>", "x".repeat(2 * 1024 * 1024));
+    assert!(
+        compose_message(&payload, false)
+            .unwrap_err()
+            .to_string()
+            .contains("2 MiB")
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn continuous_draft_edits_throttle_and_flush_latest_version() -> StoreResult<()> {
     let store = MailStore::open_in_memory()?;

@@ -509,7 +509,10 @@ impl QueueProcessor {
         let runtime = self.store.runtime(&self.account_id);
         let mut network = runtime.network.subscribe();
         while !*cancel.borrow() {
-            self.drain().await?;
+            tokio::select! {
+                _ = cancelled(&mut cancel) => return Ok(()),
+                result = self.drain() => result?,
+            }
             let retry = {
                 let db = self.store.db()?;
                 db.query_row("SELECT MIN(COALESCE(p.next_retry_at,0)) FROM pending_ops p

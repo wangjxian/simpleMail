@@ -1,11 +1,156 @@
+import AppKit
+import SimpleMailCore
 import SwiftUI
+import UserNotifications
+
+struct SendComposeKey: FocusedValueKey {
+    typealias Value = @MainActor () -> Void
+}
+
+extension FocusedValues {
+    var sendCompose: SendComposeKey.Value? {
+        get { self[SendComposeKey.self] }
+        set { self[SendComposeKey.self] = newValue }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var closeEngine: (@MainActor () async -> Void)?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = NotificationBridge.shared
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let closeEngine else { return .terminateNow }
+        Task {
+            await closeEngine()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
 
 @main
 struct SimpleMailApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @State private var store = AppStore()
+    @FocusedValue(\.sendCompose) private var sendCompose
+
     var body: some Scene {
-        Window("SimpleMail M1", id: "debug") {
-            DebugView()
+        WindowGroup(id: "main") {
+            MainWorkspaceView()
+                .environment(store)
+                .frame(minWidth: 960, minHeight: 550)
+                .background(WindowActions(store: store))
+                .onAppear { delegate.closeEngine = { await store.shutdown() } }
         }
-        .defaultSize(width: 780, height: 760)
+        .defaultSize(width: 1280, height: 800)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("新建邮件") { store.openMain?(); store.newMail() }
+                    .keyboardShortcut("n", modifiers: .command)
+                Button("发送邮件") { sendCompose?() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(sendCompose == nil)
+            }
+            CommandMenu("邮件") {
+                Button("立即同步") { store.perform { try await store.engine?.syncAll() } }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(store.engine == nil)
+            }
+        }
+
+        WindowGroup("撰写邮件", id: "compose", for: ComposeWindowTarget.self) { $target in
+            if let target { ComposeWindow(target: target).environment(store) }
+        }
+        .defaultSize(width: 760, height: 640)
+
+        Settings { SettingsView().environment(store) }
+
+        MenuBarExtra {
+            MailMenu().environment(store)
+        } label: {
+            Label(store.counts.inbox == 0 ? "SimpleMail" : store.counts.inbox.formatted(), systemImage: "envelope")
+        }
+    }
+}
+
+private struct WindowActions: NSViewRepresentable {
+    var store: AppStore
+    @Environment(\.openWindow) private var openWindow
+
+    func makeNSView(context: Context) -> MainWindowReference {
+        let view = MainWindowReference()
+        view.store = store
+        let open = openWindow
+        store.openMain = { [weak store] in
+            if let window = store?.mainWindow, window.isVisible || window.isMiniaturized {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            } else { open(id: "main") }
+            NSApp.activate()
+        }
+        store.openCompose = { open(id: "compose", value: $0); NSApp.activate() }
+        return view
+    }
+
+    func updateNSView(_ view: MainWindowReference, context: Context) {}
+
+    final class MainWindowReference: NSView {
+        weak var store: AppStore?
+        override func viewDidMoveToWindow() {
+            if let window { store?.mainWindow = window }
+        }
+    }
+}
+
+private struct MailMenu: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("打开 SimpleMail", action: showMain)
+        Button("新建邮件") { showMain(); store.newMail() }
+        Button("立即同步") { store.perform { try await store.engine?.syncAll() } }.disabled(store.engine == nil)
+        SettingsLink { Text("设置…") }
+        Divider()
+        Button("退出 SimpleMail") { NSApp.terminate(nil) }
+    }
+
+    private func showMain() {
+        if let show = store.openMain { show() }
+        else { openWindow(id: "main"); NSApp.activate() }
+    }
+}
+
+private struct ComposeWindow: View {
+    let target: ComposeWindowTarget
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Group {
+            if let draft = store.composeWindows[target.token] {
+                ComposeView(draft: draft, finish: { dismiss() })
+                    .frame(minWidth: 570, minHeight: 440)
+                    .onDisappear {
+                        draft.close()
+                        store.composeWindows[target.token] = nil
+                    }
+            } else {
+                ProgressView("正在打开草稿…")
+            }
+        }
+        .task {
+            await store.start()
+            if store.composeWindows[target.token] == nil,
+               let draft = try? store.engine?.getDraft(draftId: target.draftID) {
+                store.composeWindows[target.token] = ComposeDraftState(store: store, draft: draft)
+            }
+        }
     }
 }

@@ -511,6 +511,38 @@ impl MailStore {
         )?)
     }
 
+    pub fn favorite_folders(&self) -> StoreResult<Vec<CachedFolder>> {
+        let db = self.db()?;
+        rows(
+            &db,
+            "SELECT * FROM folders WHERE is_favorite=1",
+            [],
+            CachedFolder::row,
+        )
+    }
+
+    pub fn filtered_messages(
+        &self,
+        folder: Option<i64>,
+        role: Option<FolderRole>,
+        filter: u8,
+        limit: u32,
+        offset: u32,
+    ) -> StoreResult<Vec<CachedMessage>> {
+        let db = self.db()?;
+        rows(
+            &db,
+            "SELECT m.* FROM messages m WHERE EXISTS (
+                SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
+                WHERE mf.message_id=m.id AND (f.id=?1 OR f.role=?2))
+             AND CASE ?3 WHEN 1 THEN NOT m.is_read WHEN 2 THEN m.is_starred
+                         WHEN 3 THEN m.has_attachments ELSE 1 END
+             ORDER BY m.received_at DESC,m.id DESC LIMIT ?4 OFFSET ?5",
+            params![folder, role.map(FolderRole::as_str), filter, limit, offset],
+            CachedMessage::row,
+        )
+    }
+
     pub fn message(&self, id: i64) -> StoreResult<Option<CachedMessage>> {
         let db = self.db()?;
         message_by_id(&db, id)
@@ -1160,6 +1192,25 @@ record_crud!(OutboxItem, "outbox", account_id: &str, save_outbox_item, outbox_it
     [account_id, draft_id, mime_path, rfc_message_id, send_after, state, last_error, created_at]);
 
 impl MailStore {
+    pub fn editable_drafts(&self, account: Option<&str>) -> StoreResult<Vec<Draft>> {
+        let db = self.db()?;
+        rows(
+            &db,
+            "SELECT d.* FROM drafts d WHERE (?1 IS NULL OR d.account_id=?1)
+            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft_id=d.id AND o.state<>'sent')",
+            [account],
+            Draft::row,
+        )
+    }
+
+    pub fn visible_outbox(&self, account: Option<&str>) -> StoreResult<Vec<(OutboxItem, String)>> {
+        let db = self.db()?;
+        rows(&db, "SELECT o.*,COALESCE(d.subject,'') AS draft_subject FROM outbox o
+            LEFT JOIN drafts d ON d.id=o.draft_id WHERE o.state<>'sent' AND (?1 IS NULL OR o.account_id=?1)
+            ORDER BY o.created_at DESC,o.id DESC", [account],
+            |row| Ok((OutboxItem::row(row)?,row.get("draft_subject")?)))
+    }
+
     pub fn upsert_contact(&self, c: &Contact) -> StoreResult<()> {
         self.execute("INSERT INTO contacts VALUES (?1,?2,?3,?4,?5,?6,?7)
             ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,has_replied=excluded.has_replied,
@@ -1185,6 +1236,25 @@ impl MailStore {
             &db,
             "SELECT * FROM contacts ORDER BY last_seen_at DESC,email",
             [],
+            Contact::row,
+        )
+    }
+
+    pub fn matching_contacts(&self, query: &str, limit: u32) -> StoreResult<Vec<Contact>> {
+        let db = self.db()?;
+        rows(
+            &db,
+            "WITH known AS (
+                 SELECT * FROM contacts
+                 UNION ALL
+                 SELECT lower(from_addr), max(from_name), 0, NULL, 0, 0, MAX(received_at)
+                 FROM messages WHERE from_addr<>'' AND NOT EXISTS
+                     (SELECT 1 FROM contacts WHERE email=from_addr COLLATE NOCASE)
+                 GROUP BY lower(from_addr)
+             ) SELECT * FROM known WHERE NOT is_blocked AND
+                  (instr(lower(email),lower(?1))>0 OR instr(lower(display_name),lower(?1))>0)
+               ORDER BY last_seen_at DESC,email LIMIT ?2",
+            params![query, limit],
             Contact::row,
         )
     }

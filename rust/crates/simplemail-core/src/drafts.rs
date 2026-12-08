@@ -29,7 +29,7 @@ pub fn save_local_draft(
         "UPDATE drafts SET to_json=?3,cc_json=?4,bcc_json=?5,subject=?6,body_html=?7,
          importance=?8,in_reply_to=?9,references_hdr=?10,attachments_json=?11,
          from_email=?12,from_name=?13,updated_at=?14,edit_version=edit_version+1
-         WHERE id=?1 AND account_id=?2 RETURNING *"
+         WHERE id=?1 AND account_id=?2 AND NOT EXISTS (SELECT 1 FROM outbox WHERE draft_id=?1 AND state<>'sent') RETURNING *"
     } else {
         "INSERT INTO drafts(id,account_id,to_json,cc_json,bcc_json,subject,body_html,importance,
          in_reply_to,references_hdr,attachments_json,from_email,from_name,updated_at,edit_version)
@@ -111,7 +111,8 @@ fn snapshot(
         "SELECT d.*, COALESCE(d.from_email,a.email) AS sender_email,
          COALESCE(d.from_name,a.sender_name) AS sender_name FROM drafts d
          JOIN accounts a ON a.id=d.account_id WHERE d.id=?1 AND d.account_id=?2 AND
-         (?3=0 OR d.edit_version>d.synced_version OR d.remote_synced_at IS NULL OR d.updated_at>d.remote_synced_at)",
+         (?3=0 OR ((d.edit_version>d.synced_version OR d.remote_synced_at IS NULL OR d.updated_at>d.remote_synced_at)
+         AND NOT EXISTS (SELECT 1 FROM outbox WHERE draft_id=d.id AND state<>'sent')))",
         params![id, account, dirty_only],
         |row| Ok(Snapshot {
             draft: Draft::row(row)?,
@@ -187,6 +188,14 @@ impl DraftSyncer {
         Ok(())
     }
 
+    pub async fn stop(&self) {
+        let runtime = self.store.runtime(&self.account_id);
+        let _upload = runtime.drafts.lock().await;
+        for (_, task) in self.pending.lock().unwrap().drain() {
+            task.abort();
+        }
+    }
+
     fn schedule(&self, draft_id: i64) {
         let mut pending = self.pending.lock().unwrap();
         pending.entry(draft_id).or_insert_with(|| {
@@ -254,7 +263,7 @@ impl DraftSyncer {
         let remote_ref = self.store.write(|tx| {
             Ok(one(
                 tx,
-                "DELETE FROM drafts WHERE id=?1 AND account_id=?2 RETURNING remote_ref",
+                "DELETE FROM drafts WHERE id=?1 AND account_id=?2 AND NOT EXISTS (SELECT 1 FROM outbox WHERE draft_id=?1 AND state<>'sent') RETURNING remote_ref",
                 params![draft_id, self.account_id],
                 |row| row.get::<_, Option<String>>(0),
             )?

@@ -372,14 +372,23 @@ impl Gmail {
     }
 
     pub fn with_refresh_token(self, client_id: String, refresh_token: String) -> Self {
+        self.with_refresh_secret(Arc::new(move || Ok(refresh_token.clone())), client_id)
+    }
+
+    pub fn with_refresh_secret(
+        self,
+        secret: Arc<dyn Fn() -> ProviderResult<String> + Send + Sync>,
+        client_id: String,
+    ) -> Self {
         let client = self.client.clone();
         let url = self.token_url.clone();
         self.with_token_refresher(Arc::new(move || {
             let client = client.clone();
             let url = url.clone();
             let client_id = client_id.clone();
-            let refresh_token = refresh_token.clone();
+            let secret = secret.clone();
             Box::pin(async move {
+                let refresh_token = secret()?;
                 let response = client
                     .post(url)
                     .form(&[
@@ -435,7 +444,15 @@ impl Gmail {
     }
 
     async fn send(&self, request: RequestBuilder) -> ProviderResult<reqwest::Response> {
-        let initial_token = self.access_token.lock().await.clone();
+        let initial_token = {
+            let mut token = self.access_token.lock().await;
+            if token.is_empty()
+                && let Some(refresh) = &self.refresher
+            {
+                *token = refresh().await.map_err(refresh_error)?;
+            }
+            token.clone()
+        };
         let retry = self.refresher.as_ref().and_then(|_| request.try_clone());
         let response = request
             .bearer_auth(&initial_token)

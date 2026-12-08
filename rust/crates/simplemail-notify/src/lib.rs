@@ -55,6 +55,7 @@ impl NotificationSettings {
 pub struct SystemNotification {
     pub account_id: String,
     pub message_id: i64,
+    pub is_outbox_failure: bool,
     pub title: String,
     pub body: String,
     pub group: String,
@@ -135,6 +136,7 @@ impl NotificationDispatcher {
                 let notification = SystemNotification {
                     account_id: account_id.into(),
                     message_id: id,
+                    is_outbox_failure: false,
                     title: sender.clone(),
                     body: message.subject.clone(),
                     group: group.clone(),
@@ -187,6 +189,7 @@ impl NotificationDispatcher {
                 .notify(SystemNotification {
                     account_id: account_id.into(),
                     message_id: outbox_id,
+                    is_outbox_failure: true,
                     title: "Message could not be sent".into(),
                     body: error.into(),
                     group: account_id.into(),

@@ -388,6 +388,7 @@ pub enum MailEvent {
     OutboxSent {
         account_id: String,
         outbox_id: i64,
+        rfc_message_id: String,
     },
     OutboxFailed {
         account_id: String,

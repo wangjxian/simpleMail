@@ -231,6 +231,7 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
         &[SystemNotification {
             account_id: "test".into(),
             message_id: recent,
+            is_outbox_failure: false,
             title: "Private sender".into(),
             body: "Confidential subject".into(),
             group: "Example Account".into(),

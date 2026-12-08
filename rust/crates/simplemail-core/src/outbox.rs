@@ -108,7 +108,8 @@ impl OutboxRunner {
                 if db.execute(
                     "INSERT INTO outbox(id,account_id,draft_id,mime_path,rfc_message_id,send_after,created_at,envelope_json)
                      SELECT ?1,?2,?3,?4,?5,?6,?7,?8
-                     WHERE ?3 IS NULL OR EXISTS (SELECT 1 FROM drafts WHERE id=?3 AND account_id=?2)",
+                     WHERE ?3 IS NULL OR (EXISTS (SELECT 1 FROM drafts WHERE id=?3 AND account_id=?2)
+                     AND NOT EXISTS (SELECT 1 FROM outbox WHERE draft_id=?3 AND state<>'sent'))",
                     params![item.id, item.account_id, item.draft_id, item.mime_path, item.rfc_message_id, item.send_after, item.created_at, envelope],
                 )? != 1 {
                     return Err("linked draft no longer exists for this account".into());
@@ -193,7 +194,7 @@ impl OutboxRunner {
                     self.recover_interrupted_sends().await?;
                     recovered = true;
                 }
-                self.tick().await?;
+                self.tick_until(|| *cancel.borrow()).await?;
                 let deadline = self.store.db()?.query_row(
                     "SELECT MIN(send_after) FROM outbox WHERE account_id=?1 AND state='waiting'",
                     [&self.account_id],
@@ -233,25 +234,28 @@ impl OutboxRunner {
     pub async fn recover_interrupted_sends(&self) -> StoreResult<()> {
         let runtime = self.store.runtime(&self.account_id);
         let _runner = runtime.outbox_runner.lock().await;
-        let runner = self.clone();
-        if let Err(error) = spawn_blocking(move || runner.sweep_orphaned_mime()).await? {
+        if let Err(error) = Self::prune_orphans(&self.store, &self.cache).await {
             eprintln!("Outbox file cleanup failed: {error}");
         }
         self.recover().await
     }
 
-    fn sweep_orphaned_mime(&self) -> StoreResult<()> {
-        let _files = self
-            .store
+    pub async fn prune_orphans(store: &MailStore, cache: &LocalCache) -> StoreResult<()> {
+        let (store, cache) = (store.clone(), cache.clone());
+        spawn_blocking(move || Self::sweep_orphaned_mime(&store, &cache)).await?
+    }
+
+    fn sweep_orphaned_mime(store: &MailStore, cache: &LocalCache) -> StoreResult<()> {
+        let _files = store
             .cache_files
             .lock()
             .map_err(|_| "mail cache lock poisoned")?;
-        let dir = self.cache.cache_dir.join("outbox");
-        if !self.cache.check_dirs(&dir, false)? {
+        let dir = cache.cache_dir.join("outbox");
+        if !cache.check_dirs(&dir, false)? {
             return Ok(());
         }
         let retained: HashSet<PathBuf> = {
-            let db = self.store.db()?;
+            let db = store.db()?;
             rows(
                 &db,
                 "SELECT mime_path FROM outbox WHERE state<>'sent'",
@@ -269,7 +273,7 @@ impl OutboxRunner {
                 && entry.file_type()?.is_file()
                 && !retained.contains(&path)
             {
-                self.cache.remove_file(&path)?;
+                cache.remove_file(&path)?;
             }
         }
         Ok(())
@@ -299,12 +303,12 @@ impl OutboxRunner {
     }
 
     pub async fn tick(&self) -> StoreResult<()> {
-        let runtime = self.store.runtime(&self.account_id);
-        let _runner = runtime.outbox_runner.lock().await;
-        self.dispatch_due().await
+        self.tick_until(|| false).await
     }
 
-    async fn dispatch_due(&self) -> StoreResult<()> {
+    async fn tick_until(&self, stopping: impl Fn() -> bool) -> StoreResult<()> {
+        let runtime = self.store.runtime(&self.account_id);
+        let _runner = runtime.outbox_runner.lock().await;
         let due = {
             let db = self.store.db()?;
             rows(
@@ -316,6 +320,9 @@ impl OutboxRunner {
             )?
         };
         for item in due {
+            if stopping() {
+                break;
+            }
             let claimed = self.store.db()?.execute(
                 "UPDATE outbox SET state='sending' WHERE id=?1 AND account_id=?2 AND state='waiting' AND send_after<=?3",
                 params![item.id, self.account_id, now()],
@@ -392,6 +399,7 @@ impl OutboxRunner {
         self.events.emit(MailEvent::OutboxSent {
             account_id: self.account_id.clone(),
             outbox_id: item.id,
+            rfc_message_id: item.rfc_message_id.clone(),
         });
         if let Some(SendOutcome {
             sent_copy: SentCopyStatus::Unconfirmed(message),

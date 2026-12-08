@@ -2,13 +2,7 @@ mod html;
 mod mime;
 mod translation;
 
-pub use html::{PrivacyReport, csp_header};
-
-pub fn sanitize_composed_body(html: &str) -> (String, String) {
-    let (html, _) = html::prepare(html, std::iter::empty());
-    let plain = mail_parser::decoders::html::html_to_text(&html);
-    (plain, html)
-}
+pub use html::{ComposedBody, ComposedImage, PrivacyReport, csp_header, sanitize_composed_body};
 
 pub fn plain_subject(subject: &str) -> String {
     use lol_html::{RewriteStrSettings, element, rewrite_str};

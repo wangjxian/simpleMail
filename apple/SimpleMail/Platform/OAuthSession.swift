@@ -17,7 +17,7 @@ final class OAuthSession: NSObject, ASWebAuthenticationPresentationContextProvid
 
     func authorize(clientID: String, redirectURI: String) async throws -> (code: String, verifier: String) {
         guard let redirect = URLComponents(string: redirectURI), let scheme = redirect.scheme else {
-            throw DebugError("Google 回调地址无效")
+            throw AppError("Google 回调地址无效")
         }
         let verifier = try randomString()
         let state = try randomString()
@@ -37,7 +37,7 @@ final class OAuthSession: NSObject, ASWebAuthenticationPresentationContextProvid
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: state),
         ]
-        guard let authorizationURL = url.url else { throw DebugError("Google 授权地址无效") }
+        guard let authorizationURL = url.url else { throw AppError("Google 授权地址无效") }
 
         var session: ASWebAuthenticationSession?
         defer { session?.cancel() }
@@ -55,30 +55,30 @@ final class OAuthSession: NSObject, ASWebAuthenticationPresentationContextProvid
                 if let callback {
                     finish(.success(callback))
                 } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
-                    finish(.failure(DebugError("Google 授权已取消")))
+                    finish(.failure(AppError("Google 授权已取消")))
                 } else {
-                    finish(.failure(DebugError("系统浏览器会话失败")))
+                    finish(.failure(AppError("系统浏览器会话失败")))
                 }
             }
             browser.presentationContextProvider = self
             session = browser
             if !browser.start() {
-                finish(.failure(DebugError("无法启动系统浏览器会话")))
+                finish(.failure(AppError("无法启动系统浏览器会话")))
             }
         }
         guard let result = URLComponents(url: callback, resolvingAgainstBaseURL: false),
               result.scheme == scheme, result.path == redirect.path, result.host == nil,
               result.fragment == nil else {
-            throw DebugError("Google 回调地址不匹配")
+            throw AppError("Google 回调地址不匹配")
         }
         let query = result.queryItems ?? []
         guard query.filter({ $0.name == "state" }).map(\.value) == [state] else {
-            throw DebugError("Google 回调 state 不匹配")
+            throw AppError("Google 回调 state 不匹配")
         }
-        if query.contains(where: { $0.name == "error" }) { throw DebugError("Google 拒绝了授权") }
+        if query.contains(where: { $0.name == "error" }) { throw AppError("Google 拒绝了授权") }
         let codes = query.filter { $0.name == "code" }
         guard codes.count == 1, let code = codes[0].value, !code.isEmpty else {
-            throw DebugError("Google 回调缺少授权码")
+            throw AppError("Google 回调缺少授权码")
         }
         return (code, verifier)
     }
@@ -88,7 +88,7 @@ final class OAuthSession: NSObject, ASWebAuthenticationPresentationContextProvid
         let status = bytes.withUnsafeMutableBytes { buffer in
             SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
         }
-        guard status == errSecSuccess else { throw DebugError("无法生成 OAuth 安全随机数") }
+        guard status == errSecSuccess else { throw AppError("无法生成 OAuth 安全随机数") }
         return base64URL(Data(bytes))
     }
 

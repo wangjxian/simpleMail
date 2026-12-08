@@ -83,7 +83,8 @@ pub(crate) fn compose(
 ) -> StoreResult<ComposedMessage> {
     validate_header(&payload.subject)?;
     let from = mailbox(&payload.from_email, &payload.from_name)?;
-    let rfc_message_id = format!("<{}@{}>", Uuid::new_v4(), from.email.domain());
+    let message_uuid = Uuid::new_v4().to_string();
+    let rfc_message_id = format!("<{message_uuid}@{}>", from.email.domain());
     let mut builder = Message::builder()
         .from(from.clone())
         .subject(&payload.subject)
@@ -141,15 +142,30 @@ pub(crate) fn compose(
             ));
     }
 
-    let (plain, html) = simplemail_mime::sanitize_composed_body(&payload.body_html);
-    let alternative = MultiPart::alternative()
-        .singlepart(SinglePart::plain(plain))
-        .singlepart(SinglePart::html(html));
+    let composed = simplemail_mime::sanitize_composed_body(
+        &payload.body_html,
+        &message_uuid,
+        MAX_COMPOSE_ATTACHMENTS as usize,
+    )?;
+    let alternative = MultiPart::alternative().singlepart(SinglePart::plain(composed.plain));
+    let mut remaining = MAX_COMPOSE_ATTACHMENTS;
+    let alternative = if composed.inline_images.is_empty() {
+        alternative.singlepart(SinglePart::html(composed.html))
+    } else {
+        let mut related = MultiPart::related().singlepart(SinglePart::html(composed.html));
+        for image in composed.inline_images {
+            remaining -= image.bytes.len() as u64;
+            related = related.singlepart(
+                Attachment::new_inline(image.content_id)
+                    .body(image.bytes, ContentType::parse(&image.mime_type)?),
+            );
+        }
+        alternative.multipart(related)
+    };
     let body = if payload.attachments.is_empty() {
         alternative
     } else {
         let mut mixed = MultiPart::mixed().multipart(alternative);
-        let mut remaining = MAX_COMPOSE_ATTACHMENTS;
         for attachment in &payload.attachments {
             validate_header(&attachment.filename)?;
             validate_header(&attachment.mime_type)?;

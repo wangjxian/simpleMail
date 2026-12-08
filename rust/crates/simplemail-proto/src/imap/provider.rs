@@ -213,7 +213,9 @@ impl ImapProvider {
 }
 
 fn connect_error(error: crate::Error) -> ProviderError {
-    if error.to_string().starts_with("IMAP login rejected") {
+    if let Some(provider) = error.downcast_ref::<ProviderError>() {
+        provider.clone()
+    } else if error.to_string().starts_with("IMAP login rejected") {
         ProviderError::AuthExpired("IMAP login rejected".into())
     } else if let Some(error) = error.downcast_ref::<ImapError>() {
         protocol_error_ref(error)
