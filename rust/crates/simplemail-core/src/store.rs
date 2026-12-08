@@ -1,11 +1,16 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, params, params_from_iter,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Notify, RwLock, watch};
 
@@ -18,9 +23,19 @@ pub type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone)]
 pub struct MailStore {
-    connection: Arc<Mutex<Connection>>,
+    // The final SQLite connection must be writable to clean up the WAL.
+    readers: Arc<ReadConnections>,
+    writer: Arc<Mutex<Connection>>,
     runtimes: Arc<Mutex<HashMap<String, Arc<AccountRuntime>>>>,
     pub(crate) cache_files: Arc<Mutex<()>>,
+}
+
+enum ReadConnections {
+    Pool {
+        conns: Vec<Mutex<Connection>>,
+        next: AtomicUsize,
+    },
+    SharedWriter,
 }
 
 #[derive(Default)]
@@ -121,6 +136,28 @@ pub struct FolderCounts {
     pub total: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessagePageCursor {
+    pub received_at: i64,
+    pub id: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct MessagePageResult {
+    pub items: Vec<CachedMessage>,
+    pub next_cursor: Option<MessagePageCursor>,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnifiedUnreadCounts {
+    pub inbox: i64,
+    pub archive: i64,
+    pub sent: i64,
+    pub trash: i64,
+    pub junk: i64,
+}
+
 impl CachedFolder {
     pub fn cursor(&self) -> ImapCursor {
         ImapCursor {
@@ -161,39 +198,92 @@ pub(crate) fn rows<T>(
         .collect::<Result<_, _>>()?)
 }
 
+fn lock_db(db: &Mutex<Connection>) -> StoreResult<MutexGuard<'_, Connection>> {
+    db.lock().map_err(|_| "mail database lock poisoned".into())
+}
+
 impl MailStore {
     /// Open the account cache and recover interrupted queue operations.
     /// Share the returned store with processors and open it only when no other engine uses the file.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        Self::configure(Connection::open(path)?)
+        let path = path.as_ref();
+        let writer = Self::configure(Connection::open(path)?)?;
+        if path == Path::new(":memory:") || path.as_os_str().is_empty() {
+            return Self::with_connections(writer, ReadConnections::SharedWriter);
+        }
+        let mut conns = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let db = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            db.execute_batch(
+                "PRAGMA query_only=ON;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA cache_size=-2000;
+                 PRAGMA mmap_size=0;",
+            )?;
+            conns.push(Mutex::new(db));
+        }
+        Self::with_connections(
+            writer,
+            ReadConnections::Pool {
+                conns,
+                next: AtomicUsize::new(0),
+            },
+        )
     }
 
     pub fn open_in_memory() -> StoreResult<Self> {
-        Self::configure(Connection::open_in_memory()?)
+        Self::with_connections(
+            Self::configure(Connection::open_in_memory()?)?,
+            ReadConnections::SharedWriter,
+        )
     }
 
-    fn configure(mut db: Connection) -> StoreResult<Self> {
+    fn configure(mut db: Connection) -> StoreResult<Connection> {
         db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "foreign_keys", true)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-4000;
+             PRAGMA mmap_size=0;
+             PRAGMA wal_autocheckpoint=1000;
+             PRAGMA journal_size_limit=8388608;",
+        )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => {
-                tx.execute_batch(include_str!("schema.sql"))?;
-                tx.pragma_update(None, "user_version", 1)?;
-            }
-            1 => {}
-            2 => {}
+            0 => tx.execute_batch(include_str!("schema.sql"))?,
+            1..=3 => {}
             _ => return Err(format!("unsupported mail database schema {version}").into()),
         }
         if version < 2 {
             tx.execute_batch(include_str!("schema_m23.sql"))?;
-            tx.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("schema_m25.sql"))?;
+            // Repair earlier cached totals before using them for unified counts.
+            tx.execute(
+                "UPDATE folders SET (unread_count,total_count)=(
+                     SELECT COUNT(*) FILTER (WHERE m.is_read=0), COUNT(*)
+                     FROM message_folders mf JOIN messages m ON m.id=mf.message_id
+                     WHERE mf.folder_id=folders.id)",
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
         }
         tx.commit()?;
+        Ok(db)
+    }
+
+    fn with_connections(writer: Connection, readers: ReadConnections) -> StoreResult<Self> {
         let store = Self {
-            connection: Arc::new(Mutex::new(db)),
+            readers: Arc::new(readers),
+            writer: Arc::new(Mutex::new(writer)),
             runtimes: Arc::default(),
             cache_files: Arc::default(),
         };
@@ -219,17 +309,42 @@ impl MailStore {
         Ok(())
     }
 
-    pub(crate) fn db(&self) -> StoreResult<MutexGuard<'_, Connection>> {
-        self.connection
-            .lock()
-            .map_err(|_| "mail database lock poisoned".into())
+    pub(crate) fn read_db(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        match &*self.readers {
+            ReadConnections::Pool { conns, next } => {
+                let index = next.fetch_add(1, Ordering::Relaxed) % conns.len();
+                for offset in 0..conns.len() {
+                    if let Ok(db) = conns[(index + offset) % conns.len()].try_lock() {
+                        return Ok(db);
+                    }
+                }
+                lock_db(&conns[index])
+            }
+            ReadConnections::SharedWriter => self.write_db(),
+        }
+    }
+
+    pub(crate) fn write_db(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        lock_db(&self.writer)
+    }
+
+    pub fn shrink_memory(&self) -> StoreResult<()> {
+        self.write_db()?.execute_batch("PRAGMA shrink_memory;")?;
+        if let ReadConnections::Pool { conns, .. } = &*self.readers {
+            for reader in conns {
+                lock_db(reader)?.execute_batch("PRAGMA shrink_memory;")?;
+            }
+        }
+        self.write_db()?
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
     }
 
     pub(crate) fn write<T>(
         &self,
         operation: impl FnOnce(&Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
-        let mut db = self.db()?;
+        let mut db = self.write_db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = operation(&tx)?;
         tx.commit()?;
@@ -237,7 +352,7 @@ impl MailStore {
     }
 
     fn execute(&self, sql: &str, args: impl Params) -> StoreResult<usize> {
-        Ok(self.db()?.execute(sql, args)?)
+        Ok(self.write_db()?.execute(sql, args)?)
     }
 
     pub fn upsert_proxy(&self, p: &ProxyRecord) -> StoreResult<()> {
@@ -259,7 +374,7 @@ impl MailStore {
     }
 
     pub fn proxy(&self, id: &str) -> StoreResult<Option<ProxyRecord>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         one(
             &db,
             "SELECT * FROM proxies WHERE id=?1",
@@ -269,7 +384,7 @@ impl MailStore {
     }
 
     pub fn proxies(&self) -> StoreResult<Vec<ProxyRecord>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT * FROM proxies ORDER BY name,id",
@@ -355,7 +470,7 @@ impl MailStore {
     }
 
     pub fn account(&self, id: &str) -> StoreResult<Option<Account>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         one(
             &db,
             "SELECT * FROM accounts WHERE id=?1",
@@ -365,7 +480,7 @@ impl MailStore {
     }
 
     pub fn accounts(&self) -> StoreResult<Vec<Account>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT * FROM accounts ORDER BY sort_order,id",
@@ -412,12 +527,12 @@ impl MailStore {
     }
 
     pub fn upsert_folder(&self, account: &str, folder: &RemoteFolder) -> StoreResult<i64> {
-        let db = self.db()?;
+        let db = self.write_db()?;
         upsert_folder(&db, account, folder)
     }
 
     pub fn folders(&self, account: &str) -> StoreResult<Vec<CachedFolder>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT * FROM folders WHERE account_id=?1 ORDER BY remote_name,id",
@@ -427,7 +542,7 @@ impl MailStore {
     }
 
     pub fn folder(&self, id: i64) -> StoreResult<Option<CachedFolder>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         folder_by_id(&db, id)
     }
 
@@ -436,7 +551,7 @@ impl MailStore {
         account: &str,
         role: FolderRole,
     ) -> StoreResult<Option<CachedFolder>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         one(
             &db,
             "SELECT * FROM folders WHERE account_id=?1 AND role=?2 ORDER BY id LIMIT 1",
@@ -450,7 +565,7 @@ impl MailStore {
         account: &str,
         remote: &str,
     ) -> StoreResult<Option<CachedFolder>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         folder_by_remote(&db, account, remote)
     }
 
@@ -486,7 +601,7 @@ impl MailStore {
     }
 
     pub fn update_imap_cursor(&self, id: i64, cursor: ImapCursor) -> StoreResult<()> {
-        let db = self.db()?;
+        let db = self.write_db()?;
         set_cursor(&db, id, cursor)
     }
 
@@ -499,20 +614,73 @@ impl MailStore {
     }
 
     pub fn recompute_folder_counts(&self, id: i64) -> StoreResult<()> {
-        let db = self.db()?;
+        let db = self.write_db()?;
         recount_folder(&db, id)
     }
 
     pub fn unified_counts(&self, role: FolderRole) -> StoreResult<FolderCounts> {
-        Ok(self.db()?.query_row(
+        Ok(self.read_db()?.query_row(
             "SELECT COUNT(DISTINCT CASE WHEN NOT m.is_read THEN m.id END), COUNT(DISTINCT m.id)
              FROM messages m JOIN message_folders mf ON m.id=mf.message_id JOIN folders f ON f.id=mf.folder_id WHERE f.role=?1",
             [role.as_str()], |r| Ok(FolderCounts { unread: r.get(0)?, total: r.get(1)? }),
         )?)
     }
 
+    pub fn draft_count(&self) -> StoreResult<i64> {
+        Ok(self
+            .read_db()?
+            .query_row("SELECT COUNT(*) FROM drafts", [], |r| r.get(0))?)
+    }
+
+    pub fn editable_draft_count(&self) -> StoreResult<i64> {
+        Ok(self.read_db()?.query_row(
+            "SELECT COUNT(*) FROM drafts d WHERE NOT EXISTS
+             (SELECT 1 FROM outbox o WHERE o.draft_id=d.id AND o.state != 'sent')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn active_outbox_count(&self) -> StoreResult<i64> {
+        Ok(self.read_db()?.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state != 'sent'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn unified_unread_counts(&self) -> StoreResult<UnifiedUnreadCounts> {
+        let db = self.read_db()?;
+        // CASE evaluates the membership query only for duplicate role groups.
+        let sql = "WITH role_groups AS (
+                       SELECT account_id, role, COUNT(*) AS folder_count, SUM(unread_count) AS unread
+                       FROM folders WHERE role IN ('inbox','archive','sent','trash','junk')
+                       GROUP BY account_id, role
+                   )
+                   SELECT g.role, SUM(CASE WHEN g.folder_count=1 THEN g.unread ELSE (
+                       SELECT COUNT(DISTINCT m.id) FROM folders f
+                       CROSS JOIN message_folders mf INDEXED BY idx_mf_folder_msg ON mf.folder_id=f.id
+                       CROSS JOIN messages m ON m.id=mf.message_id
+                       WHERE f.account_id=g.account_id AND f.role=g.role AND m.is_read=0
+                   ) END) FROM role_groups g GROUP BY g.role";
+        let mut counts = UnifiedUnreadCounts::default();
+        for (role, unread) in rows(&db, sql, [], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?))
+        })? {
+            match role.as_str() {
+                "inbox" => counts.inbox = unread,
+                "archive" => counts.archive = unread,
+                "sent" => counts.sent = unread,
+                "trash" => counts.trash = unread,
+                "junk" => counts.junk = unread,
+                _ => unreachable!("query restricts folder roles"),
+            }
+        }
+        Ok(counts)
+    }
+
     pub fn favorite_folders(&self) -> StoreResult<Vec<CachedFolder>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT * FROM folders WHERE is_favorite=1",
@@ -529,22 +697,85 @@ impl MailStore {
         limit: u32,
         offset: u32,
     ) -> StoreResult<Vec<CachedMessage>> {
-        let db = self.db()?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.read_db()?;
+        let snapshot = db.unchecked_transaction()?;
+        let items = match message_list_query(
+            &snapshot,
+            folder,
+            role,
+            filter,
+            None,
+            limit.into(),
+            offset,
+        )? {
+            Some((sql, args)) => rows(&snapshot, &sql, params_from_iter(args), CachedMessage::row)?,
+            None => Vec::new(),
+        };
+        snapshot.commit()?;
+        Ok(items)
+    }
+
+    pub fn list_messages_page(
+        &self,
+        folder: Option<i64>,
+        role: Option<FolderRole>,
+        filter: u8,
+        cursor: Option<MessagePageCursor>,
+        limit: u32,
+    ) -> StoreResult<MessagePageResult> {
+        if limit == 0 {
+            return Ok(MessagePageResult::default());
+        }
+        let db = self.read_db()?;
+        let snapshot = db.unchecked_transaction()?;
+        let Some((sql, args)) = message_list_query(
+            &snapshot,
+            folder,
+            role,
+            filter,
+            cursor,
+            i64::from(limit) + 1,
+            0,
+        )?
+        else {
+            return Ok(MessagePageResult::default());
+        };
+        let mut items = rows(&snapshot, &sql, params_from_iter(args), CachedMessage::row)?;
+        snapshot.commit()?;
+        let has_more = items.len() > limit as usize;
+        let next_cursor = if has_more {
+            items.truncate(limit as usize);
+            items.last().map(|message| MessagePageCursor {
+                received_at: message.received_at,
+                id: message.id,
+            })
+        } else {
+            None
+        };
+        Ok(MessagePageResult {
+            items,
+            next_cursor,
+            has_more,
+        })
+    }
+
+    pub fn unread_message_ids_in_folder(&self, folder: i64) -> StoreResult<Vec<i64>> {
+        let db = self.read_db()?;
         rows(
             &db,
-            "SELECT m.* FROM messages m WHERE EXISTS (
-                SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
-                WHERE mf.message_id=m.id AND (f.id=?1 OR f.role=?2))
-             AND CASE ?3 WHEN 1 THEN NOT m.is_read WHEN 2 THEN m.is_starred
-                         WHEN 3 THEN m.has_attachments ELSE 1 END
-             ORDER BY m.received_at DESC,m.id DESC LIMIT ?4 OFFSET ?5",
-            params![folder, role.map(FolderRole::as_str), filter, limit, offset],
-            CachedMessage::row,
+            "SELECT m.id FROM message_folders mf INDEXED BY idx_mf_folder_msg
+             JOIN messages m ON m.id=mf.message_id
+             WHERE mf.folder_id=?1 AND m.is_read=0",
+            [folder],
+            |row| row.get(0),
         )
     }
 
     pub fn message(&self, id: i64) -> StoreResult<Option<CachedMessage>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         message_by_id(&db, id)
     }
 
@@ -552,10 +783,15 @@ impl MailStore {
         &self,
         id: i64,
     ) -> StoreResult<Option<(CachedMessage, Vec<RemoteLocation>)>> {
-        let db = self.db()?;
-        message_by_id(&db, id)?
-            .map(|message| Ok((message, locations(&db, id)?)))
-            .transpose()
+        let db = self.read_db()?;
+        let snapshot = db.unchecked_transaction()?;
+        let detail = if let Some(message) = message_by_id(&snapshot, id)? {
+            Some((message, locations(&snapshot, id)?))
+        } else {
+            None
+        };
+        snapshot.commit()?;
+        Ok(detail)
     }
 
     pub fn messages_in_folder(
@@ -564,14 +800,7 @@ impl MailStore {
         limit: u32,
         offset: u32,
     ) -> StoreResult<Vec<CachedMessage>> {
-        let db = self.db()?;
-        rows(
-            &db,
-            "SELECT m.* FROM messages m JOIN message_folders mf ON m.id=mf.message_id
-                   WHERE mf.folder_id=?1 ORDER BY m.received_at DESC,m.id DESC LIMIT ?2 OFFSET ?3",
-            params![folder, limit, offset],
-            CachedMessage::row,
-        )
+        self.filtered_messages(Some(folder), None, 0, limit, offset)
     }
 
     pub fn unified_messages(
@@ -580,16 +809,7 @@ impl MailStore {
         limit: u32,
         offset: u32,
     ) -> StoreResult<Vec<CachedMessage>> {
-        let db = self.db()?;
-        rows(
-            &db,
-            "SELECT m.* FROM messages m WHERE EXISTS (
-                     SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
-                     WHERE mf.message_id=m.id AND f.role=?1)
-                   ORDER BY m.received_at DESC,m.id DESC LIMIT ?2 OFFSET ?3",
-            params![role.as_str(), limit, offset],
-            CachedMessage::row,
-        )
+        self.filtered_messages(None, Some(role), 0, limit, offset)
     }
 
     pub fn upsert_imap_message(
@@ -677,7 +897,7 @@ impl MailStore {
     }
 
     pub fn recent_unnotified_messages(&self) -> StoreResult<Vec<(String, i64)>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT m.account_id,m.id FROM messages m JOIN accounts a ON a.id=m.account_id
@@ -721,7 +941,7 @@ impl MailStore {
     }
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> StoreResult<Option<T>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         one(
             &db,
             "SELECT value_json FROM settings WHERE key=?1",
@@ -742,6 +962,106 @@ impl MailStore {
         self.execute("DELETE FROM settings WHERE key=?1", [key])?;
         Ok(())
     }
+}
+
+fn message_list_query(
+    db: &Connection,
+    folder: Option<i64>,
+    role: Option<FolderRole>,
+    filter: u8,
+    cursor: Option<MessagePageCursor>,
+    limit: i64,
+    offset: u32,
+) -> StoreResult<Option<(String, Vec<i64>)>> {
+    const SMALL_SCOPE: i64 = 2_000;
+    let folder_counts = |r: &Row<'_>| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    };
+    let mut folders = if let Some(role) = role {
+        rows(
+            db,
+            "SELECT id,total_count,unread_count FROM folders WHERE role=?1",
+            [role.as_str()],
+            folder_counts,
+        )?
+    } else {
+        Vec::new()
+    };
+    if let Some(folder) = folder.filter(|id| !folders.iter().any(|(folder, _, _)| folder == id))
+        && let Some(counts) = one(
+            db,
+            "SELECT id,total_count,unread_count FROM folders WHERE id=?1",
+            [folder],
+            folder_counts,
+        )?
+    {
+        folders.push(counts);
+    }
+    if folders.is_empty() {
+        return Ok(None);
+    }
+
+    let total_count: i64 = folders.iter().map(|(_, total, _)| total).sum();
+    let candidate_count = if filter == 1 {
+        folders.iter().map(|(_, _, unread)| unread).sum()
+    } else {
+        total_count
+    };
+    // Probe memberships by unread ID only when the partial index has a bounded set of IDs.
+    let probe_unread = candidate_count <= SMALL_SCOPE
+        && total_count > SMALL_SCOPE
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE is_read=0 LIMIT 1 OFFSET ?1)",
+            [SMALL_SCOPE],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let by_membership =
+        candidate_count <= SMALL_SCOPE && (total_count <= SMALL_SCOPE || probe_unread);
+    let mut args: Vec<_> = folders.iter().map(|(id, _, _)| *id).collect();
+    let membership = if args.len() == 1 {
+        String::from("mf.folder_id=?")
+    } else {
+        let placeholders = vec!["?"; args.len()].join(",");
+        format!("mf.folder_id IN ({placeholders})")
+    };
+    let mut sql = if by_membership {
+        format!(
+            "SELECT m.* FROM message_folders mf INDEXED BY idx_mf_folder_msg
+                 CROSS JOIN messages m ON m.id=mf.message_id WHERE {membership}"
+        )
+    } else {
+        format!(
+            "SELECT m.* FROM messages m WHERE EXISTS (
+                 SELECT 1 FROM message_folders mf WHERE mf.message_id=m.id AND {membership})"
+        )
+    };
+    if probe_unread {
+        sql.push_str(" AND mf.message_id IN (SELECT id FROM messages WHERE is_read=0)");
+    }
+    if let Some(cursor) = cursor {
+        sql.push_str(" AND (m.received_at,m.id) < (?,?)");
+        args.extend([cursor.received_at, cursor.id]);
+    }
+    sql.push_str(match filter {
+        1 => " AND m.is_read=0",
+        2 => " AND m.is_starred=1",
+        3 => " AND m.has_attachments=1",
+        _ => "",
+    });
+    if by_membership && folders.len() > 1 {
+        sql.push_str(" GROUP BY m.id");
+    }
+    sql.push_str(" ORDER BY m.received_at DESC,m.id DESC LIMIT ?");
+    args.push(limit);
+    if offset != 0 {
+        sql.push_str(" OFFSET ?");
+        args.push(offset.into());
+    }
+    Ok(Some((sql, args)))
 }
 
 pub(crate) fn folder_by_id(db: &Connection, id: i64) -> StoreResult<Option<CachedFolder>> {
@@ -883,6 +1203,7 @@ pub(crate) fn merge_imap_uid(db: &Connection, id: i64, folder: i64, uid: u32) ->
             SELECT 1 FROM message_folders WHERE message_id=?1)",
             [duplicate],
         )?;
+        recount_folder(db, folder)?;
     }
     Ok(())
 }
@@ -1161,16 +1482,16 @@ macro_rules! record_crud {
                     "INSERT INTO {} ({columns}) VALUES ({placeholders})
                      ON CONFLICT(id) DO UPDATE SET {updates} RETURNING id", $table
                 );
-                Ok(self.db()?.query_row(&sql, params![(record.id != 0).then_some(record.id), $(record.$field),+], |r| r.get(0))?)
+                Ok(self.write_db()?.query_row(&sql, params![(record.id != 0).then_some(record.id), $(record.$field),+], |r| r.get(0))?)
             }
 
             pub fn $get(&self, id: i64) -> StoreResult<Option<$type>> {
-                let db = self.db()?;
+                let db = self.read_db()?;
                 one(&db, concat!("SELECT * FROM ", $table, " WHERE id=?1"), [id], $type::row)
             }
 
             pub fn $list(&self, parent: $parent_ty) -> StoreResult<Vec<$type>> {
-                let db = self.db()?;
+                let db = self.read_db()?;
                 rows(&db, concat!("SELECT * FROM ", $table, " WHERE ", stringify!($parent), "=?1 ORDER BY id"),
                     [parent], $type::row)
             }
@@ -1193,7 +1514,7 @@ record_crud!(OutboxItem, "outbox", account_id: &str, save_outbox_item, outbox_it
 
 impl MailStore {
     pub fn editable_drafts(&self, account: Option<&str>) -> StoreResult<Vec<Draft>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT d.* FROM drafts d WHERE (?1 IS NULL OR d.account_id=?1)
@@ -1204,7 +1525,7 @@ impl MailStore {
     }
 
     pub fn visible_outbox(&self, account: Option<&str>) -> StoreResult<Vec<(OutboxItem, String)>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(&db, "SELECT o.*,COALESCE(d.subject,'') AS draft_subject FROM outbox o
             LEFT JOIN drafts d ON d.id=o.draft_id WHERE o.state<>'sent' AND (?1 IS NULL OR o.account_id=?1)
             ORDER BY o.created_at DESC,o.id DESC", [account],
@@ -1221,7 +1542,7 @@ impl MailStore {
     }
 
     pub fn contact(&self, email: &str) -> StoreResult<Option<Contact>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         one(
             &db,
             "SELECT * FROM contacts WHERE email=?1",
@@ -1231,7 +1552,7 @@ impl MailStore {
     }
 
     pub fn contacts(&self) -> StoreResult<Vec<Contact>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "SELECT * FROM contacts ORDER BY last_seen_at DESC,email",
@@ -1241,7 +1562,7 @@ impl MailStore {
     }
 
     pub fn matching_contacts(&self, query: &str, limit: u32) -> StoreResult<Vec<Contact>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         rows(
             &db,
             "WITH known AS (
@@ -1288,7 +1609,7 @@ impl MailStore {
         lang: &str,
         engine: &str,
     ) -> StoreResult<Option<Translation>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         one(
             &db,
             "SELECT * FROM translation_cache WHERE message_id=?1 AND content_hash=?2 AND target_lang=?3 AND engine_key=?4",
@@ -1314,6 +1635,10 @@ impl MailStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "store_m25_tests.rs"]
+mod m25_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1355,14 +1680,14 @@ pub(crate) mod tests {
         let _remove = Remove(path.clone());
         for _ in 0..2 {
             let store = MailStore::open(&path)?;
-            let db = store.db()?;
+            let db = store.write_db()?;
             assert_eq!(
                 db.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?,
                 "wal"
             );
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
-                2
+                3
             );
             assert_eq!(
                 db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, u32>(0))?,
@@ -1402,7 +1727,7 @@ pub(crate) mod tests {
                 [],
                 |r| r.get::<_, String>(0),
             )?;
-            assert_eq!(indexes.len(), 6);
+            assert_eq!(indexes.len(), 12);
             db.execute(
                 "INSERT INTO messages_fts(rowid,subject,sender,body) VALUES (1,'café','','')",
                 [],

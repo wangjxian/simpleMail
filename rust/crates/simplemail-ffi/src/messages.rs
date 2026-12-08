@@ -2,7 +2,7 @@ use crate::{
     core::{
         provider::{FolderRole, MailAddress, MailEvent},
         queue::Operation,
-        store::{CachedFolder, CachedMessage, Contact},
+        store::{CachedFolder, CachedMessage, Contact, MessagePageCursor as StorePageCursor},
     },
     *,
 };
@@ -58,6 +58,39 @@ pub enum MessageFilter {
     Unread,
     Starred,
     WithAttachments,
+}
+
+impl MessageFilter {
+    fn store_value(self) -> u8 {
+        match self {
+            Self::All => 0,
+            Self::Unread => 1,
+            Self::Starred => 2,
+            Self::WithAttachments => 3,
+        }
+    }
+}
+
+impl MessageListScope {
+    fn store_scope(self) -> Result<(Option<i64>, Option<FolderRole>), MailError> {
+        match self {
+            Self::Folder { folder_id } => Ok((Some(folder_id), None)),
+            Self::Unified { role: name } => Ok((None, Some(role(&name)?))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct MessagePageCursor {
+    pub received_at: i64,
+    pub id: i64,
+}
+
+#[derive(uniffi::Record)]
+pub struct MessagePage {
+    pub items: Vec<FfiMessageSummary>,
+    pub next_cursor: Option<MessagePageCursor>,
+    pub has_more: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -296,15 +329,15 @@ impl SimpleMailEngine {
 
     pub fn unified_counts(&self) -> Result<FfiUnifiedCounts, MailError> {
         let store = &self.state()?.store;
-        let counts = |role| store.unified_counts(role).map_err(failure);
+        let counts = store.unified_unread_counts().map_err(failure)?;
         Ok(FfiUnifiedCounts {
-            inbox: counts(FolderRole::Inbox)?.unread,
-            drafts: self.list_drafts(None)?.len() as i64,
-            outbox: self.list_outbox(None)?.len() as i64,
-            archive: counts(FolderRole::Archive)?.unread,
-            sent: counts(FolderRole::Sent)?.unread,
-            trash: counts(FolderRole::Trash)?.unread,
-            junk: counts(FolderRole::Junk)?.unread,
+            inbox: counts.inbox,
+            drafts: store.editable_draft_count().map_err(failure)?,
+            outbox: store.active_outbox_count().map_err(failure)?,
+            archive: counts.archive,
+            sent: counts.sent,
+            trash: counts.trash,
+            junk: counts.junk,
         })
     }
 
@@ -366,13 +399,12 @@ impl SimpleMailEngine {
     }
 
     pub fn mark_folder_all_read(&self, folder_id: i64) -> Result<(), MailError> {
-        let messages = self.list_messages(
-            MessageListScope::Folder { folder_id },
-            MessageFilter::Unread,
-            u32::MAX,
-            0,
-        )?;
-        self.mark_messages_read(messages.into_iter().map(|m| m.id).collect(), true)
+        let ids = self
+            .state()?
+            .store
+            .unread_message_ids_in_folder(folder_id)
+            .map_err(failure)?;
+        self.mark_messages_read(ids, true)
     }
 
     pub async fn empty_folder(&self, folder_id: i64) -> Result<(), MailError> {
@@ -406,22 +438,37 @@ impl SimpleMailEngine {
         offset: u32,
     ) -> Result<Vec<FfiMessageSummary>, MailError> {
         let store = &self.state()?.store;
-        let filter = match filter {
-            MessageFilter::All => 0,
-            MessageFilter::Unread => 1,
-            MessageFilter::Starred => 2,
-            MessageFilter::WithAttachments => 3,
-        };
-        let found = match scope {
-            MessageListScope::Folder { folder_id } => {
-                store.filtered_messages(Some(folder_id), None, filter, limit, offset)
-            }
-            MessageListScope::Unified { role: name } => {
-                store.filtered_messages(None, Some(role(&name)?), filter, limit, offset)
-            }
-        }
-        .map_err(failure)?;
+        let (folder, role) = scope.store_scope()?;
+        let found = store
+            .filtered_messages(folder, role, filter.store_value(), limit, offset)
+            .map_err(failure)?;
         Ok(found.into_iter().map(Into::into).collect())
+    }
+
+    pub fn list_messages_page(
+        &self,
+        scope: MessageListScope,
+        filter: MessageFilter,
+        cursor: Option<MessagePageCursor>,
+        limit: u32,
+    ) -> Result<MessagePage, MailError> {
+        let store = &self.state()?.store;
+        let (folder, role) = scope.store_scope()?;
+        let cursor = cursor.map(|cursor| StorePageCursor {
+            received_at: cursor.received_at,
+            id: cursor.id,
+        });
+        let page = store
+            .list_messages_page(folder, role, filter.store_value(), cursor, limit)
+            .map_err(failure)?;
+        Ok(MessagePage {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_cursor: page.next_cursor.map(|cursor| MessagePageCursor {
+                received_at: cursor.received_at,
+                id: cursor.id,
+            }),
+            has_more: page.has_more,
+        })
     }
 
     pub fn mark_messages_read(

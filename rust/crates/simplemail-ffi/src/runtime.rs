@@ -441,6 +441,17 @@ impl SimpleMailEngine {
         Ok(engine)
     }
 
+    pub fn release_memory(&self) {
+        if let Ok(state) = self.state() {
+            let store = state.store.clone();
+            state.handle.spawn_blocking(move || {
+                if let Err(error) = store.shrink_memory() {
+                    eprintln!("Could not release SQLite memory: {error}");
+                }
+            });
+        }
+    }
+
     pub async fn shutdown(&self) {
         let Some(state) = &self.state else { return };
         let _changes = state.changes.lock().await;

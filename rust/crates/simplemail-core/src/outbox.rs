@@ -94,7 +94,7 @@ impl OutboxRunner {
             let result = (|| -> StoreResult<_> {
                 File::open(path.parent().unwrap())?.sync_all()?;
                 File::open(&runner.cache.cache_dir)?.sync_all()?;
-                let db = runner.store.db()?;
+                let db = runner.store.write_db()?;
                 let created_at = now();
                 let item = OutboxItem {
                     id, draft_id,
@@ -161,7 +161,7 @@ impl OutboxRunner {
     }
 
     fn remove(&self, id: i64, state: &str) -> StoreResult<Option<Option<i64>>> {
-        let db = self.store.db()?;
+        let db = self.store.write_db()?;
         one(
             &db,
             "DELETE FROM outbox WHERE id=?1 AND account_id=?2 AND state=?3 RETURNING draft_id",
@@ -171,7 +171,7 @@ impl OutboxRunner {
     }
 
     fn reschedule(&self, id: i64, state: &str) -> StoreResult<()> {
-        let changed = self.store.db()?.execute(
+        let changed = self.store.write_db()?.execute(
             "UPDATE outbox SET state='waiting',send_after=?4,last_error=NULL WHERE id=?1 AND account_id=?2 AND state=?3",
             params![id, self.account_id, state, now()],
         )?;
@@ -195,7 +195,7 @@ impl OutboxRunner {
                     recovered = true;
                 }
                 self.tick_until(|| *cancel.borrow()).await?;
-                let deadline = self.store.db()?.query_row(
+                let deadline = self.store.read_db()?.query_row(
                     "SELECT MIN(send_after) FROM outbox WHERE account_id=?1 AND state='waiting'",
                     [&self.account_id],
                     |row| row.get::<_, Option<i64>>(0),
@@ -255,7 +255,7 @@ impl OutboxRunner {
             return Ok(());
         }
         let retained: HashSet<PathBuf> = {
-            let db = store.db()?;
+            let db = store.read_db()?;
             rows(
                 &db,
                 "SELECT mime_path FROM outbox WHERE state<>'sent'",
@@ -281,7 +281,7 @@ impl OutboxRunner {
 
     async fn recover(&self) -> StoreResult<()> {
         let sending = {
-            let db = self.store.db()?;
+            let db = self.store.read_db()?;
             rows(
                 &db,
                 "SELECT * FROM outbox WHERE account_id=?1 AND state='sending' ORDER BY id",
@@ -310,7 +310,7 @@ impl OutboxRunner {
         let runtime = self.store.runtime(&self.account_id);
         let _runner = runtime.outbox_runner.lock().await;
         let due = {
-            let db = self.store.db()?;
+            let db = self.store.read_db()?;
             rows(
                 &db,
                 "SELECT * FROM outbox WHERE account_id=?1 AND state='waiting' AND send_after<=?2
@@ -323,7 +323,7 @@ impl OutboxRunner {
             if stopping() {
                 break;
             }
-            let claimed = self.store.db()?.execute(
+            let claimed = self.store.write_db()?.execute(
                 "UPDATE outbox SET state='sending' WHERE id=?1 AND account_id=?2 AND state='waiting' AND send_after<=?3",
                 params![item.id, self.account_id, now()],
             )?;
@@ -348,7 +348,7 @@ impl OutboxRunner {
         let raw = spawn_blocking(move || cache.read_file(&path))
             .await??
             .ok_or("Staged outbox email is missing")?;
-        let json: Option<String> = self.store.db()?.query_row(
+        let json: Option<String> = self.store.read_db()?.query_row(
             "SELECT envelope_json FROM outbox WHERE id=?1",
             [item.id],
             |row| row.get(0),
@@ -424,7 +424,7 @@ impl OutboxRunner {
     }
 
     fn fail(&self, item: &OutboxItem, error: String) -> StoreResult<()> {
-        if self.store.db()?.execute(
+        if self.store.write_db()?.execute(
             "UPDATE outbox SET state='failed',last_error=?2 WHERE id=?1 AND state='sending'",
             params![item.id, error],
         )? == 1

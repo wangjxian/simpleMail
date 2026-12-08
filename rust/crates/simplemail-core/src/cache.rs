@@ -94,9 +94,11 @@ impl LocalCache {
                 .lock()
                 .map_err(|_| "mail cache lock poisoned")?;
             let (message, location) = {
-                let db = worker_store.db()?;
-                let message = owned_message(&db, &account, message_id)?;
-                let location = message.location(locations(&db, message_id)?);
+                let db = worker_store.read_db()?;
+                let snapshot = db.unchecked_transaction()?;
+                let message = owned_message(&snapshot, &account, message_id)?;
+                let location = message.location(locations(&snapshot, message_id)?);
+                snapshot.commit()?;
                 (message, location)
             };
             let body_path = cache
@@ -152,8 +154,11 @@ impl LocalCache {
             .message_dir("bodies", account, message_id)
             .join("body.json");
         let message = {
-            let db = store.db()?;
-            check_location(&db, account, message_id, location)?
+            let db = store.read_db()?;
+            let snapshot = db.unchecked_transaction()?;
+            let message = check_location(&snapshot, account, message_id, location)?;
+            snapshot.commit()?;
+            message
         };
         if let Some(body) = self.cached_body(&message, &body_path)? {
             return Ok(LoadedMessageBody {
@@ -278,15 +283,17 @@ impl LocalCache {
                 .lock()
                 .map_err(|_| "mail cache lock poisoned")?;
             let (attachment, location) = {
-                let db = worker_store.db()?;
-                let attachment = attachment(&db, attachment_id)?;
-                let message = owned_message(&db, &account, attachment.message_id)?;
-                let location = message.location(locations(&db, message.id)?);
+                let db = worker_store.read_db()?;
+                let snapshot = db.unchecked_transaction()?;
+                let attachment = attachment(&snapshot, attachment_id)?;
+                let message = owned_message(&snapshot, &account, attachment.message_id)?;
+                let location = message.location(locations(&snapshot, message.id)?);
+                snapshot.commit()?;
                 (attachment, location)
             };
             let path = cache.attachment_path(&account, &attachment);
             if cache.is_cached(&attachment, &path)? {
-                let db = worker_store.db()?;
+                let db = worker_store.write_db()?;
                 touch(&db, attachment_id)?;
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(CacheLookup::Hit(path));
             }
@@ -294,7 +301,7 @@ impl LocalCache {
                 check_size(size)?;
             }
             if attachment.local_path.as_deref().map(Path::new) == Some(&path) {
-                let db = worker_store.db()?;
+                let db = worker_store.write_db()?;
                 clear_path(&db, attachment_id)?;
             }
             Ok(CacheLookup::Miss((attachment, location, path)))
@@ -384,9 +391,10 @@ impl LocalCache {
             .lock()
             .map_err(|_| "mail cache lock poisoned")?;
         let (messages, attachments) = {
-            let db = store.db()?;
+            let db = store.read_db()?;
+            let snapshot = db.unchecked_transaction()?;
             let messages = rows(
-                &db,
+                &snapshot,
                 "SELECT account_id,id,body_path FROM messages WHERE body_path IS NOT NULL",
                 [],
                 |row| {
@@ -397,7 +405,9 @@ impl LocalCache {
                     ))
                 },
             )?;
-            (messages, cached_attachments(&db)?)
+            let attachments = cached_attachments(&snapshot)?;
+            snapshot.commit()?;
+            (messages, attachments)
         };
         let mut keep = HashSet::new();
         for (account, id, stored) in messages {
@@ -480,7 +490,7 @@ impl LocalCache {
         let mut cached = Vec::new();
         let mut total = 0u64;
         let entries = {
-            let db = store.db()?;
+            let db = store.read_db()?;
             cached_attachments(&db)?
         };
         for (account, attachment) in entries {
@@ -494,11 +504,11 @@ impl LocalCache {
                     cached.push((attachment.id, path, metadata.len()));
                 }
                 Ok(None) => {
-                    let db = store.db()?;
+                    let db = store.write_db()?;
                     clear_path(&db, attachment.id)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    let db = store.db()?;
+                    let db = store.write_db()?;
                     clear_path(&db, attachment.id)?;
                 }
                 Err(error) => return Err(error.into()),
@@ -510,7 +520,7 @@ impl LocalCache {
             }
             if Some(id) != pinned {
                 ignore_missing(fs::remove_file(&path))?;
-                let db = store.db()?;
+                let db = store.write_db()?;
                 clear_path(&db, id)?;
                 total -= size;
             }

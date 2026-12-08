@@ -19,6 +19,8 @@ pub struct DirectAccountInput {
     pub proxy_id: Option<String>,
     pub imap: Option<Endpoint>,
     pub smtp: Option<Endpoint>,
+    #[uniffi(default = None)]
+    pub color_hex: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -28,6 +30,8 @@ pub struct GmailAccountInput {
     pub sender_name: String,
     pub client_id: String,
     pub proxy_id: Option<String>,
+    #[uniffi(default = None)]
+    pub color_hex: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -39,6 +43,8 @@ pub struct UpdateAccountInput {
     pub signature_html: String,
     pub imap: Option<Endpoint>,
     pub smtp: Option<Endpoint>,
+    #[uniffi(default = None)]
+    pub color_hex: Option<String>,
 }
 
 #[derive(uniffi::Record)]
@@ -55,6 +61,7 @@ pub struct FfiAccount {
     pub client_id: Option<String>,
     pub signature_html: String,
     pub sync_paused: bool,
+    pub color_hex: String,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -103,8 +110,56 @@ fn endpoints(account: &mut Account, imap: Option<Endpoint>, smtp: Option<Endpoin
     }
 }
 
+const ACCOUNT_PALETTE: [&str; 8] = [
+    "#2563EB", "#DC2626", "#D97706", "#059669", "#7C3AED", "#DB2777", "#0891B2", "#4F46E5",
+];
+
+fn default_color(seed: &str) -> &'static str {
+    // FNV-1a keeps legacy account colors stable across launches and Rust versions.
+    let hash = seed.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    ACCOUNT_PALETTE[(hash % ACCOUNT_PALETTE.len() as u64) as usize]
+}
+
+fn account_color(a: &Account) -> &str {
+    if a.color_hex.is_empty() {
+        default_color(&a.id)
+    } else {
+        &a.color_hex
+    }
+}
+
+fn validate_color_hex(raw: &str) -> Result<String, MailError> {
+    let hex = raw.as_bytes();
+    if hex.len() != 7 || hex[0] != b'#' || !hex[1..].iter().all(u8::is_ascii_hexdigit) {
+        return Err(failure("Account color must use #RRGGBB"));
+    }
+    Ok(raw.to_ascii_uppercase())
+}
+
+fn normalize_color_hex(
+    input: Option<&str>,
+    used_colors: &[String],
+    fallback_seed: &str,
+) -> Result<String, MailError> {
+    if let Some(raw) = input {
+        return validate_color_hex(raw);
+    }
+    Ok(ACCOUNT_PALETTE
+        .into_iter()
+        .find(|color| {
+            !used_colors
+                .iter()
+                .any(|used| used.eq_ignore_ascii_case(color))
+        })
+        .unwrap_or_else(|| default_color(fallback_seed))
+        .into())
+}
+
 impl From<Account> for FfiAccount {
     fn from(a: Account) -> Self {
+        let color_hex = account_color(&a).into();
         Self {
             id: a.id,
             email: a.email,
@@ -118,6 +173,7 @@ impl From<Account> for FfiAccount {
             client_id: a.oauth_client_id,
             signature_html: a.signature_html,
             sync_paused: a.sync_paused,
+            color_hex,
         }
     }
 }
@@ -155,18 +211,25 @@ impl State {
             .ok_or_else(|| failure("Credential is missing from Keychain"))
     }
 
-    fn unique_email(&self, email: &str) -> Result<String, MailError> {
+    fn new_account_fields(
+        &self,
+        email: &str,
+        color_hex: Option<&str>,
+        id: &str,
+    ) -> Result<(String, String), MailError> {
         let email = validate_email(email)?;
-        if self
-            .store
-            .accounts()
-            .map_err(failure)?
+        let accounts = self.store.accounts().map_err(failure)?;
+        if accounts
             .iter()
             .any(|a| a.email.eq_ignore_ascii_case(&email))
         {
             return Err(failure("This email account already exists"));
         }
-        Ok(email)
+        let used_colors = accounts
+            .iter()
+            .map(|a| account_color(a).to_owned())
+            .collect::<Vec<_>>();
+        Ok((email, normalize_color_hex(color_hex, &used_colors, id)?))
     }
 
     pub(crate) fn proxy_options(&self, id: Option<&str>) -> Result<ProxyOptions, MailError> {
@@ -324,10 +387,13 @@ impl SimpleMailEngine {
         let state = self.state()?;
         let _changes = state.changes.lock().await;
         let id = Uuid::new_v4().to_string();
+        let (email, color_hex) =
+            state.new_account_fields(&input.email, input.color_hex.as_deref(), &id)?;
         let mut a = Account {
             keychain_ref: format!("account:{id}:password"),
             id,
-            email: state.unique_email(&input.email)?,
+            email,
+            color_hex,
             display_name: input.display_name,
             sender_name: input.sender_name,
             provider_id: input.profile_id,
@@ -351,17 +417,19 @@ impl SimpleMailEngine {
     ) -> Result<FfiAccount, MailError> {
         let state = self.state()?;
         let _changes = state.changes.lock().await;
-        let email = state.unique_email(&input.email)?;
+        let id = Uuid::new_v4().to_string();
+        let (email, color_hex) =
+            state.new_account_fields(&input.email, input.color_hex.as_deref(), &id)?;
         gmail::redirect_uri(&input.client_id).map_err(failure)?;
         state.proxy_options(input.proxy_id.as_deref())?;
         if access_token.is_empty() {
             return Err(failure("Google access token is missing"));
         }
-        let id = Uuid::new_v4().to_string();
         let a = Account {
             keychain_ref: format!("account:{id}:oauth_refresh"),
             id,
             email,
+            color_hex,
             display_name: input.display_name,
             sender_name: input.sender_name,
             oauth_client_id: Some(input.client_id),
@@ -386,6 +454,9 @@ impl SimpleMailEngine {
         a.sender_name = input.sender_name;
         a.signature_html = input.signature_html;
         a.proxy_id = input.proxy_id;
+        if let Some(color_hex) = input.color_hex.as_deref() {
+            a.color_hex = validate_color_hex(color_hex)?;
+        }
         endpoints(&mut a, input.imap, input.smtp);
         let options = state.proxy_options(a.proxy_id.as_deref())?;
         if a.transport == "imap_smtp" {

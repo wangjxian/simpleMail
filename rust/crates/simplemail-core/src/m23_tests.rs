@@ -179,7 +179,7 @@ async fn draft_restart_honors_last_attempt_and_retries_with_backoff() -> StoreRe
     let store = MailStore::open(&db)?;
     assert_eq!(
         store
-            .db()?
+            .read_db()?
             .query_row("SELECT last_upload_at FROM drafts WHERE id=?1", [id], |r| r
                 .get::<_, i64>(0))?,
         30_000
@@ -486,7 +486,7 @@ async fn outbox_recall_claim_recovery_and_failed_actions_are_guarded() -> StoreR
 
     let item = runner.enqueue_send(Some(draft), payload(), 5).await?;
     store
-        .db()?
+        .write_db()?
         .execute("UPDATE outbox SET state='sending' WHERE id=?1", [item.id])?;
     assert!(
         runner
@@ -506,7 +506,7 @@ async fn outbox_recall_claim_recovery_and_failed_actions_are_guarded() -> StoreR
 
     let item = runner.enqueue_send(None, payload(), 5).await?;
     store
-        .db()?
+        .write_db()?
         .execute("UPDATE outbox SET state='sending' WHERE id=?1", [item.id])?;
     server.already_sent.store(false, Ordering::SeqCst);
     runner.recover_interrupted_sends().await?;

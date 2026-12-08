@@ -20,7 +20,7 @@ pub fn save_local_draft(
     account_id: &str,
     payload: &ComposePayload,
 ) -> StoreResult<Draft> {
-    let db = store.db()?;
+    let db = store.write_db()?;
     let to = serde_json::to_string(&payload.to)?;
     let cc = serde_json::to_string(&payload.cc)?;
     let bcc = serde_json::to_string(&payload.bcc)?;
@@ -106,7 +106,7 @@ fn snapshot(
     id: i64,
     dirty_only: bool,
 ) -> StoreResult<Option<Snapshot>> {
-    let db = store.db()?;
+    let db = store.read_db()?;
     one(&db,
         "SELECT d.*, COALESCE(d.from_email,a.email) AS sender_email,
          COALESCE(d.from_name,a.sender_name) AS sender_name FROM drafts d
@@ -305,7 +305,7 @@ impl DraftSyncer {
             tokio::task::spawn_blocking(move || compose(&payload, true, Some(draft_id))).await??;
         let attempted_at = (self.clock)();
         // Reserve the attempt before calling the server, including failed or interrupted uploads.
-        let claimed = self.store.db()?.execute(
+        let claimed = self.store.write_db()?.execute(
             "UPDATE drafts SET last_upload_at=?3 WHERE id=?1 AND account_id=?2 AND
              (last_upload_at IS NULL OR last_upload_at<=?4 OR ?5)",
             params![
@@ -327,7 +327,7 @@ impl DraftSyncer {
                 &mail.rfc_message_id,
             )
             .await?;
-        self.store.db()?.execute(
+        self.store.write_db()?.execute(
             "UPDATE drafts SET remote_ref=?3,remote_synced_at=?4,synced_version=?5
              WHERE id=?1 AND account_id=?2",
             params![

@@ -94,6 +94,7 @@ fn account(email: &str) -> DirectAccountInput {
         proxy_id: None,
         imap: Some(endpoint.clone()),
         smtp: Some(endpoint),
+        color_hex: None,
     }
 }
 
@@ -277,5 +278,262 @@ async fn inbox_is_protected_and_subjects_preserve_literal_markup() {
         .unwrap();
     assert_eq!(rows[0].id, id);
     assert_eq!(rows[0].subject, subject);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_colors_are_validated_assigned_and_persisted() {
+    let bridge = Bridge::default();
+    let fixture = Fixture::new();
+    let engine = fixture.open(&bridge).await;
+    let invalid_colors = [
+        "#fff",
+        "blue",
+        "#12345z",
+        "#1234567",
+        "javascript:alert(1)",
+        "",
+        " ",
+        " #2563eb",
+        "#2563eb ",
+        "#2563eb\n",
+        "\t#2563eb",
+        "#2563eb\0",
+        "\u{00a0}#2563eb",
+        "#2563eb\u{3000}",
+    ];
+    for invalid in invalid_colors {
+        let mut input = account("invalid-color@example.test");
+        input.color_hex = Some(invalid.into());
+        assert!(matches!(
+            engine.add_direct_account(input, "fixture-key".into()).await,
+            Err(MailError::Failed { message }) if message == "Account color must use #RRGGBB"
+        ));
+    }
+    assert!(matches!(
+        engine.add_gmail_account(GmailAccountInput {
+            email: "gmail-color@example.test".into(),
+            display_name: "Gmail test".into(),
+            sender_name: String::new(),
+            client_id: "fixture.apps.googleusercontent.com".into(),
+            proxy_id: None,
+            color_hex: Some("blue".into()),
+        }, "fixture-key".into(), "fixture-token".into()).await,
+        Err(MailError::Failed { message }) if message == "Account color must use #RRGGBB"
+    ));
+    assert!(bridge.0.lock().unwrap().is_empty());
+
+    let mut added = Vec::new();
+    for (index, expected) in [
+        "#2563EB", "#DC2626", "#D97706", "#059669", "#7C3AED", "#DB2777", "#0891B2", "#4F46E5",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = account(&format!("color-{index}@example.test"));
+        input.color_hex = (index == 0).then(|| "#2563eb".into());
+        let account = engine
+            .add_direct_account(input, "fixture-key".into())
+            .await
+            .unwrap();
+        assert_eq!(account.color_hex, expected);
+        engine
+            .set_account_sync_paused(account.id.clone(), true)
+            .await
+            .unwrap();
+        added.push(account);
+    }
+    let exhausted = engine
+        .add_direct_account(account("color-8@example.test"), "fixture-key".into())
+        .await
+        .unwrap();
+    assert!(
+        added
+            .iter()
+            .any(|account| account.color_hex == exhausted.color_hex)
+    );
+    engine
+        .set_account_sync_paused(exhausted.id, true)
+        .await
+        .unwrap();
+    let update = |color_hex| UpdateAccountInput {
+        id: added[0].id.clone(),
+        display_name: "Updated".into(),
+        sender_name: String::new(),
+        proxy_id: None,
+        signature_html: String::new(),
+        imap: None,
+        smtp: None,
+        color_hex,
+    };
+    for invalid in invalid_colors {
+        assert!(matches!(
+            engine.update_account(update(Some(invalid.into())), None).await,
+            Err(MailError::Failed { message }) if message == "Account color must use #RRGGBB"
+        ));
+    }
+    assert_eq!(
+        engine
+            .update_account(update(None), None)
+            .await
+            .unwrap()
+            .color_hex,
+        "#2563EB"
+    );
+    assert_eq!(
+        engine
+            .update_account(update(Some("#ab123f".into())), None)
+            .await
+            .unwrap()
+            .color_hex,
+        "#AB123F",
+    );
+
+    engine.release_memory();
+    engine.shutdown().await;
+    drop(engine);
+    let engine = fixture.open(&bridge).await;
+    let find =
+        |accounts: Vec<FfiAccount>| accounts.into_iter().find(|a| a.id == added[0].id).unwrap();
+    assert_eq!(find(engine.list_accounts().unwrap()).color_hex, "#AB123F");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_account_color_is_stable_without_rewriting_the_database() {
+    let fixture = Fixture::new();
+    let bridge = Bridge::default();
+    core::store::MailStore::open(fixture.0.join("mail.db"))
+        .unwrap()
+        .insert_account(&core::store::Account {
+            id: "legacy".into(),
+            email: "legacy@example.test".into(),
+            keychain_ref: "fixture:legacy".into(),
+            provider_id: "custom".into(),
+            transport: "imap_smtp".into(),
+            sync_paused: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut color = None;
+    for _ in 0..2 {
+        let engine = fixture.open(&bridge).await;
+        let accounts = engine.list_accounts().unwrap();
+        let hex = &accounts[0].color_hex;
+        assert_eq!(hex.len(), 7);
+        assert!(hex.starts_with('#'));
+        assert!(
+            hex.as_bytes()[1..]
+                .iter()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_lowercase())
+        );
+        assert_eq!(color.get_or_insert_with(|| hex.clone()), hex);
+        let endpoints = account("legacy@example.test");
+        let updated = engine
+            .update_account(
+                UpdateAccountInput {
+                    id: "legacy".into(),
+                    display_name: "Legacy account".into(),
+                    sender_name: String::new(),
+                    signature_html: String::new(),
+                    proxy_id: None,
+                    imap: endpoints.imap,
+                    smtp: endpoints.smtp,
+                    color_hex: None,
+                },
+                Some("fixture-key".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&updated.color_hex, hex);
+        let stored = engine
+            .state()
+            .unwrap()
+            .store
+            .account("legacy")
+            .unwrap()
+            .unwrap();
+        assert!(stored.color_hex.is_empty());
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn keyset_ffi_filters_and_marks_folder_read() {
+    use crate::core::provider::{FolderRole, MessageMetadata, RemoteFolder};
+
+    let bridge = Bridge::default();
+    let fixture = Fixture::new();
+    let engine = fixture.open(&bridge).await;
+    let account = engine
+        .add_direct_account(account("reader@example.test"), "fixture-key".into())
+        .await
+        .unwrap();
+    engine
+        .set_account_sync_paused(account.id.clone(), true)
+        .await
+        .unwrap();
+    let store = &engine.state().unwrap().store;
+    let inbox = store
+        .upsert_folder(
+            &account.id,
+            &RemoteFolder {
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                role: Some(FolderRole::Inbox),
+                delimiter: None,
+            },
+        )
+        .unwrap();
+    let first = store
+        .upsert_imap_message(inbox, 1, &MessageMetadata::default())
+        .unwrap();
+    let second = store
+        .upsert_imap_message(
+            inbox,
+            2,
+            &MessageMetadata {
+                is_starred: true,
+                has_attachments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for filter in [MessageFilter::Starred, MessageFilter::WithAttachments] {
+        let page = engine
+            .list_messages_page(
+                MessageListScope::Folder { folder_id: inbox },
+                filter,
+                None,
+                2,
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, second);
+        assert!(!page.has_more);
+    }
+    let scope = || MessageListScope::Unified {
+        role: "inbox".into(),
+    };
+    let page = engine
+        .list_messages_page(scope(), MessageFilter::Unread, None, 1)
+        .unwrap();
+    assert_eq!(page.items[0].id, second);
+    assert!(page.has_more);
+    let page = engine
+        .list_messages_page(scope(), MessageFilter::Unread, page.next_cursor, 1)
+        .unwrap();
+    assert_eq!(page.items[0].id, first);
+    assert!(page.next_cursor.is_none());
+    assert!(!page.has_more);
+    engine.mark_folder_all_read(inbox).unwrap();
+    assert_eq!(engine.unified_counts().unwrap().inbox, 0);
+    assert!(
+        engine
+            .list_messages_page(scope(), MessageFilter::Unread, None, 1)
+            .unwrap()
+            .items
+            .is_empty()
+    );
     engine.shutdown().await;
 }

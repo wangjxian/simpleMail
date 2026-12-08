@@ -312,7 +312,7 @@ pub(crate) fn record_synced_state(
 
 impl MailStore {
     pub fn pending_ops(&self, account: &str) -> StoreResult<Vec<PendingOp>> {
-        let db = self.db()?;
+        let db = self.read_db()?;
         Ok(rows(
             &db,
             "SELECT * FROM pending_ops WHERE account_id=?1 ORDER BY id",
@@ -326,7 +326,7 @@ impl MailStore {
 
     /// Recover claims from a stopped engine. No queue processor may be running.
     pub fn recover_inflight_ops(&self) -> StoreResult<usize> {
-        Ok(self.db()?.execute(
+        Ok(self.write_db()?.execute(
             "UPDATE pending_ops SET state='queued' WHERE state='running'",
             [],
         )?)
@@ -428,7 +428,7 @@ struct RunningClaim<'a> {
 impl Drop for RunningClaim<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id
-            && let Err(error) = self.store.db().and_then(|db| {
+            && let Err(error) = self.store.write_db().and_then(|db| {
                 Ok(db.execute(
                     "UPDATE pending_ops SET state='queued',retry_count=MAX(retry_count,1)
                      WHERE id=?1 AND state='running'",
@@ -514,7 +514,7 @@ impl QueueProcessor {
                 result = self.drain() => result?,
             }
             let retry = {
-                let db = self.store.db()?;
+                let db = self.store.read_db()?;
                 db.query_row("SELECT MIN(COALESCE(p.next_retry_at,0)) FROM pending_ops p
                       JOIN accounts a ON a.id=p.account_id WHERE p.account_id=?1 AND NOT a.sync_paused
                       AND p.state='queued' AND NOT EXISTS (
@@ -617,7 +617,7 @@ impl QueueProcessor {
                 },
             );
             // Record the outcome before reconciliation so a failed refresh or local commit cannot replay the mutation.
-            let db = self.store.db()?;
+            let db = self.store.write_db()?;
             save_payload(&db, entry.op.id, &payload)?;
         }
         match payload.completion {
@@ -738,7 +738,7 @@ impl QueueProcessor {
             Duration::from_secs(300),
             op.retry_count.saturating_add(1),
         );
-        self.store.db()?.execute(
+        self.store.write_db()?.execute(
             "UPDATE pending_ops SET state='queued',retry_count=retry_count+1,next_retry_at=?2,last_error=?3 WHERE id=?1",
             params![op.id,now()+delay.as_secs() as i64,error.to_string()],
         )?;
@@ -1468,7 +1468,7 @@ mod tests {
         let f = Fixture::new()?;
         let id = f.message(5, false)?;
         f.queue.enqueue_op(id, Operation::MarkRead)?;
-        f.store.db()?.execute_batch(
+        f.store.write_db()?.execute_batch(
             "CREATE TEMP TRIGGER fail_finish BEFORE DELETE ON pending_ops
             BEGIN SELECT RAISE(ABORT, 'fixture unable to finish'); END;",
         )?;
@@ -1484,7 +1484,9 @@ mod tests {
                 .contains("fixture unable to finish")
         );
         assert!(pending[0].next_retry_at.unwrap() > now());
-        f.store.db()?.execute_batch("DROP TRIGGER fail_finish")?;
+        f.store
+            .write_db()?
+            .execute_batch("DROP TRIGGER fail_finish")?;
         f.queue.on_network_online()?;
         f.queue.drain().await?;
         assert!(f.store.pending_ops("a")?.is_empty());

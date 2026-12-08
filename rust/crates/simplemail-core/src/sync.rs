@@ -305,7 +305,7 @@ impl SyncCoordinator {
         let mut folder = folder.clone();
         folder.uid_validity = delta.cursor.uid_validity;
         let unresolved = storage((|| {
-            let db = self.store.db()?;
+            let db = self.store.read_db()?;
             confirmed_relocations(&db, &folder)
         })())?;
         if account.initial_sync_done_at.is_none() {
