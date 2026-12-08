@@ -1,0 +1,18 @@
+[package]
+name = "simplemail-proto"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+simplemail-core = { path = "../simplemail-core" }
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-socks.workspace = true
+lettre.workspace = true
+reqwest.workspace = true
+async-imap.workspace = true
+mail-parser.workspace = true
+serde.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+webpki-roots.workspace = true

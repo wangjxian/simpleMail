@@ -11,3 +11,9 @@ DerivedData/
 
 # Build outputs
 *.xcframework/
+
+# Local mail credentials
+.env.local
+
+# Regenerate UniFFI Swift bindings with cargo xtask build-apple
+/apple/Packages/SimpleMailCore/Sources/SimpleMailCore/SimpleMailCore.swift
