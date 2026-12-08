@@ -1,0 +1,93 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        A00000000000000000000001 = {
+            isa = PBXProject;
+            attributes = {
+                LastSwiftUpdateCheck = 2700;
+                LastUpgradeCheck = 2700;
+            };
+            buildConfigurationList = A00000000000000000000010;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            hasScannedForEncodings = 0;
+            knownRegions = (en, Base);
+            mainGroup = A00000000000000000000002;
+            packageReferences = (A00000000000000000000020);
+            productRefGroup = A00000000000000000000003;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (A00000000000000000000004);
+        };
+        A00000000000000000000002 = {
+            isa = PBXGroup;
+            children = (
+                A00000000000000000000030, A00000000000000000000031, A00000000000000000000032,
+                A00000000000000000000033, A00000000000000000000034, A00000000000000000000035,
+                A00000000000000000000036, A00000000000000000000037, A00000000000000000000003
+            );
+            sourceTree = "<group>";
+        };
+        A00000000000000000000003 = {
+            isa = PBXGroup;
+            children = (A00000000000000000000005);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        A00000000000000000000004 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A00000000000000000000011;
+            buildPhases = (A00000000000000000000006, A00000000000000000000007);
+            buildRules = ();
+            dependencies = ();
+            name = SimpleMail;
+            packageProductDependencies = (A00000000000000000000021);
+            productName = SimpleMail;
+            productReference = A00000000000000000000005;
+            productType = "com.apple.product-type.application";
+        };
+        A00000000000000000000005 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = SimpleMail.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        A00000000000000000000006 = {
+            isa = PBXSourcesBuildPhase;
+            files = (A00000000000000000000040, A00000000000000000000041, A00000000000000000000042, A00000000000000000000043, A00000000000000000000044, A00000000000000000000045);
+        };
+        A00000000000000000000007 = { isa = PBXFrameworksBuildPhase; files = (A00000000000000000000022); };
+        A00000000000000000000010 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000012, A00000000000000000000013); defaultConfigurationName = Release; };
+        A00000000000000000000011 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000014, A00000000000000000000015); defaultConfigurationName = Release; };
+        A00000000000000000000012 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = macosx; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
+        A00000000000000000000013 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = macosx; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
+        A00000000000000000000014 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = A00000000000000000000036;
+            buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; };
+            name = Debug;
+        };
+        A00000000000000000000015 = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = A00000000000000000000036;
+            buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; };
+            name = Release;
+        };
+        A00000000000000000000020 = { isa = XCLocalSwiftPackageReference; relativePath = ../Packages/SimpleMailCore; };
+        A00000000000000000000021 = { isa = XCSwiftPackageProductDependency; package = A00000000000000000000020; productName = SimpleMailCore; };
+        A00000000000000000000022 = { isa = PBXBuildFile; productRef = A00000000000000000000021; };
+        A00000000000000000000030 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/SimpleMailApp.swift; sourceTree = "<group>"; };
+        A00000000000000000000031 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/KeychainStore.swift; sourceTree = "<group>"; };
+        A00000000000000000000032 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/SystemProxyBridge.swift; sourceTree = "<group>"; };
+        A00000000000000000000033 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/OAuthSession.swift; sourceTree = "<group>"; };
+        A00000000000000000000034 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/DebugView.swift; sourceTree = "<group>"; };
+        A00000000000000000000035 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/DebugSession.swift; sourceTree = "<group>"; };
+        A00000000000000000000036 = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App/Build.xcconfig; sourceTree = "<group>"; };
+        A00000000000000000000037 = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App/SimpleMail.entitlements; sourceTree = "<group>"; };
+        A00000000000000000000040 = { isa = PBXBuildFile; fileRef = A00000000000000000000030; };
+        A00000000000000000000041 = { isa = PBXBuildFile; fileRef = A00000000000000000000031; };
+        A00000000000000000000042 = { isa = PBXBuildFile; fileRef = A00000000000000000000032; };
+        A00000000000000000000043 = { isa = PBXBuildFile; fileRef = A00000000000000000000033; };
+        A00000000000000000000044 = { isa = PBXBuildFile; fileRef = A00000000000000000000034; };
+        A00000000000000000000045 = { isa = PBXBuildFile; fileRef = A00000000000000000000035; };
+    };
+    rootObject = A00000000000000000000001;
+}
