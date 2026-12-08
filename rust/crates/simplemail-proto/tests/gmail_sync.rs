@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::URL_SAFE};
 use serde_json::{Value, json};
 use simplemail_core::{
     provider::{FolderRole, MailEvent, MailProvider, MessageLocation, ProviderError, SyncStatus},
@@ -39,6 +40,7 @@ struct Data {
     modify_calls: usize,
     deleted_label: bool,
     reject_profile: bool,
+    download_calls: Vec<String>,
 }
 
 struct Mock {
@@ -250,6 +252,9 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
         .path()
         .strip_prefix("/gmail/v1/users/me/")
         .unwrap_or_default();
+    if path.starts_with("messages/with-attachment") {
+        data.download_calls.push(target.into());
+    }
     match (method, path) {
         ("GET", "profile") => {
             data.profiles += 1;
@@ -330,6 +335,39 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             (Some("200"), _) if data.phase >= 2 => reply(404, json!({"error":"expired history"})),
             _ => reply(200, json!({"historyId":"400"})),
         },
+        ("GET", "messages/with-attachment/attachments/native") => {
+            reply(200, json!({"size":2,"data":" _-A=\r\n"}))
+        }
+        ("GET", "messages/with-attachment/attachments/logo") => {
+            reply(200, json!({"size":8,"data":"iVBORw0KGgo="}))
+        }
+        ("GET", "messages/with-attachment/attachments/throttled") => {
+            reply(429, json!({"error":"rate limited"}))
+        }
+        ("GET", "messages/with-attachment/attachments/unavailable") => {
+            reply(503, json!({"error":"temporarily unavailable"}))
+        }
+        ("GET", "messages/with-attachment")
+            if query.get("format").is_some_and(|format| format == "raw") =>
+        {
+            reply(200, json!({"raw":URL_SAFE.encode(ATTACHMENT_RAW)}))
+        }
+        ("GET", "messages/with-attachment")
+            if query.get("format").is_some_and(|format| format == "full") =>
+        {
+            reply(
+                200,
+                json!({"id":"with-attachment","payload":{
+                    "mimeType":"multipart/mixed", "headers":[{"name":"Subject","value":"Gmail fixture"}],
+                    "parts":[
+                    {"mimeType":"text/html","body":{"data":URL_SAFE.encode(b"<p>Hello<img src='cid:logo@example.test'></p>")}},
+                    {"mimeType":"image/png","headers":[{"name":"Content-ID","value":"<logo@example.test>"}],"body":{"attachmentId":"logo","size":8}},
+                    {"mimeType":"multipart/mixed","parts":[{"mimeType":"application/octet-stream",
+                    "filename":"fixture.bin","body":{"attachmentId":"native","size":2},
+                    "headers":[{"name":"Content-ID","value":"<Native@example.test>"}]}]}]
+                }}),
+            )
+        }
         ("GET", path) if path.starts_with("messages/") => {
             if query.get("format").is_some_and(|format| format == "raw") {
                 return reply(200, json!({"raw":"bWVzc2FnZQ"}));
@@ -357,6 +395,105 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
         }
         _ => reply(404, json!({"error":"unmapped fixture request"})),
     }
+}
+
+const ATTACHMENT_RAW: &[u8] = b"Subject: Gmail M2.2\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n\
+    --A\r\nContent-Type: text/plain\r\n\r\nbody\r\n\
+    --A\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.bin\r\n\
+    Content-Transfer-Encoding: base64\r\n\r\n/+A=\r\n--A--\r\n";
+
+#[tokio::test]
+async fn raw_and_native_attachment_downloads_refresh_and_classify_errors() -> Result<()> {
+    let mock = Mock::new(Data {
+        require_auth: true,
+        ..Default::default()
+    })
+    .await?;
+    let gmail = mock
+        .gmail("fixture-expired")?
+        .with_refresh_token("fixture-client".into(), "fixture-refresh".into());
+    let location = MessageLocation {
+        gmail_id: Some("with-attachment".into()),
+        rfc_message_id: None,
+        locations: Vec::new(),
+    };
+    let provider: &dyn MailProvider = &gmail;
+    assert_eq!(
+        provider.fetch_attachment(&location, "native").await?,
+        [255, 224]
+    );
+    assert_eq!(mock.data.lock().unwrap().refresh_calls, 1);
+    assert_eq!(provider.fetch_raw_message(&location).await?, ATTACHMENT_RAW);
+    let raw = simplemail_mime::parse_and_sanitize(ATTACHMENT_RAW);
+    assert_eq!(raw.attachments.len(), 1);
+    let raw_attachment = &raw.attachments[0];
+    assert_eq!(
+        provider
+            .fetch_attachment(&location, &raw_attachment.part_id)
+            .await?,
+        [255, 224]
+    );
+    let native = gmail
+        .fetch_message_attachment_descriptors("with-attachment")
+        .await?;
+    let native = native.iter().find(|a| a.part_id == "native").unwrap();
+    assert_eq!(native.filename, raw_attachment.filename);
+    assert_eq!(native.size, 2);
+    assert_eq!(native.content_id.as_deref(), Some("native@example.test"));
+    for id in ["missing", "part:99"] {
+        assert!(matches!(
+            provider.fetch_attachment(&location, id).await,
+            Err(ProviderError::Permanent(_))
+        ));
+    }
+    for id in ["throttled", "unavailable"] {
+        assert!(matches!(
+            provider.fetch_attachment(&location, id).await,
+            Err(ProviderError::Transient(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_loads_body_and_inline_cid_before_requesting_a_native_attachment() -> Result<()> {
+    let mock = Mock::new(Data::default()).await?;
+    let gmail = mock.gmail("fixture")?;
+    let location = MessageLocation {
+        gmail_id: Some("with-attachment".into()),
+        rfc_message_id: None,
+        locations: Vec::new(),
+    };
+    let provider: &dyn MailProvider = &gmail;
+    assert!(matches!(
+        provider.fetch_attachment(&location, "part:broken").await,
+        Err(ProviderError::Permanent(_))
+    ));
+    let body = simplemail_mime::parse_body(provider.fetch_body(&location).await?);
+    assert_eq!(body.subject, "Gmail fixture");
+    assert!(body.html.contains("sm-cid://"));
+    assert_eq!(body.inline_resources[0].bytes, b"\x89PNG\r\n\x1a\n");
+    assert_eq!(body.attachments.len(), 1);
+    assert_eq!(body.attachments[0].part_id, "native");
+    let prefix = "/gmail/v1/users/me/messages/with-attachment";
+    assert_eq!(
+        mock.data.lock().unwrap().download_calls,
+        [
+            format!("{prefix}?format=full"),
+            format!("{prefix}/attachments/logo"),
+        ]
+    );
+    assert_eq!(
+        provider
+            .fetch_attachment(&location, &body.attachments[0].part_id)
+            .await?,
+        [255, 224]
+    );
+    assert_eq!(
+        mock.data.lock().unwrap().download_calls.last().unwrap(),
+        &format!("{prefix}/attachments/native")
+    );
+    Ok(())
 }
 
 fn store() -> Result<Arc<MailStore>> {

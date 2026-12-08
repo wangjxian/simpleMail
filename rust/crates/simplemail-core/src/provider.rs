@@ -278,6 +278,23 @@ pub trait MailProvider: Send + Sync {
     fn fetch_raw_message<'a>(&'a self, _loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
         unsupported()
     }
+    fn fetch_body<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+    ) -> ProviderFuture<'a, simplemail_mime::BodySource> {
+        Box::pin(async move {
+            self.fetch_raw_message(loc)
+                .await
+                .map(simplemail_mime::BodySource::Raw)
+        })
+    }
+    fn fetch_attachment<'a>(
+        &'a self,
+        _loc: &'a MessageLocation,
+        _part_id: &'a str,
+    ) -> ProviderFuture<'a, Vec<u8>> {
+        unsupported()
+    }
 }
 
 pub const GMAIL_ARCHIVE: &str = "simplemail:archive";

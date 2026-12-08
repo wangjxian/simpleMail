@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 simplemail-core = { path = "../simplemail-core" }
+simplemail-mime = { path = "../simplemail-mime" }
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-socks.workspace = true

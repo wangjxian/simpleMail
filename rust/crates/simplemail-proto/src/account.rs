@@ -455,6 +455,89 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "run rust/test-greenmail.sh"]
+    async fn greenmail_m22_on_demand_body_cid_and_attachment() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use simplemail_core::{
+            cache::LocalCache,
+            provider::FolderRole,
+            store::{Account, MailStore},
+            sync::SyncCoordinator,
+        };
+
+        let account = Arc::new(greenmail_account("m22@example.test")?);
+        let provider = imap::ImapProvider::from_account(account.clone());
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMQVDL+DwACFAFmBODefwAAAABJRU5ErkJggg==";
+        let raw = format!(
+            "From: m22@example.test\r\nTo: m22@example.test\r\nSubject: M2.2 MIME fixture\r\n\
+            Message-ID: <m22@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n\
+            --M\r\nContent-Type: multipart/related; boundary=R\r\n\r\n\
+            --R\r\nContent-Type: text/html; charset=GB18030\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+            PHA+xPq6w6Os08q8/tX9zsQ8aW1nIHNyYz0iY2lkOlByZXZpZXdAZml4dHVyZS50ZXN0Ij48c2NyaXB0PnVuc2FmZSgpPC9zY3JpcHQ+PC9wPg==\r\n\
+            --R\r\nContent-Type: image/png\r\nContent-ID: <preview@fixture.test>\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+            {png}\r\n--R--\r\n\
+            --M\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=fixture.pdf\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjcKAP8B\r\n--M--\r\n"
+        );
+        let mut remote = account.imap().await?;
+        remote.append("INBOX", None, None, raw.as_bytes()).await?;
+        drop(remote);
+
+        let store = Arc::new(MailStore::open_in_memory()?);
+        store.insert_account(&Account {
+            id: "mime".into(),
+            email: "m22@example.test".into(),
+            transport: "imap".into(),
+            provider_id: "greenmail".into(),
+            keychain_ref: "test:greenmail".into(),
+            ..Default::default()
+        })?;
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let sync = SyncCoordinator::new(store.clone(), Arc::new(events));
+        sync.sync_account("mime", &provider).await?;
+        let inbox = store.folder_by_role("mime", FolderRole::Inbox)?.unwrap();
+        let messages = store.messages_in_folder(inbox.id, 10, 0)?;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].body_path.is_none() && !messages[0].is_read);
+        assert!(store.attachments(messages[0].id)?.is_empty());
+
+        // The script's per-run TLS directory is already cleaned on exit.
+        let fixture = std::path::PathBuf::from(std::env::var("SM_TEST_CA")?);
+        let cache = LocalCache::new(fixture.parent().unwrap().join("mime-cache")).await?;
+        let loaded = cache
+            .load_or_fetch_message_body(&store, &provider, "mime", messages[0].id)
+            .await?;
+        assert!(loaded.body.html.contains("您好，邮件正文"));
+        assert!(loaded.body.html.contains("sm-cid://") && loaded.body.html.contains("data-sm-blk"));
+        assert!(!loaded.body.html.contains("unsafe()"));
+        let cid = cache
+            .read_inline_cid("mime", messages[0].id, "preview@fixture.test")
+            .await
+            .unwrap();
+        assert_eq!(cid.mime_type, "image/png");
+        assert_eq!(cid.bytes, STANDARD.decode(png)?);
+        assert_eq!(loaded.attachments.len(), 1);
+        let attachment = &loaded.attachments[0];
+        assert_eq!(attachment.filename, "fixture.pdf");
+        assert_eq!(attachment.part_id, "imap:2");
+        assert!(attachment.local_path.is_none());
+        let path = cache
+            .ensure_attachment(&store, &provider, "mime", attachment.id, 1024)
+            .await?;
+        assert_eq!(std::fs::read(path)?, b"%PDF-1.7\n\x00\xff\x01");
+        assert!(
+            store
+                .attachment(attachment.id)?
+                .unwrap()
+                .local_path
+                .is_some()
+        );
+        sync.sync_account("mime", &provider).await?;
+        assert!(!store.message(messages[0].id)?.unwrap().is_read);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "run rust/test-greenmail.sh"]
     async fn greenmail_m2_queue_incremental_idle_and_relocation() -> Result<()> {
         use simplemail_core::{
             provider::{FolderRole, IdleEvent, MailEvent, MailProvider},

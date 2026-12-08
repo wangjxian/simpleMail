@@ -30,13 +30,16 @@ use tokio_rustls::client::TlsStream;
 use crate::{
     account::{AccountBudget, DirectAccount, DirectConfig},
     metadata::header_metadata,
-    transport::TIMEOUT,
+    transport::{BULK_TIMEOUT, TIMEOUT},
 };
+
+mod body;
 
 type ImapSession = Session<TlsStream<TcpStream>>;
 
 const WORKER_IDLE: Duration = Duration::from_secs(15);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(1);
+const COMMAND_REJECTED: &str = "IMAP server rejected the command or mailbox";
 
 struct Worker {
     session: ImapSession,
@@ -163,8 +166,16 @@ impl ImapProvider {
         &self,
         operation: impl for<'a> FnOnce(&'a mut ImapSession) -> ProviderFuture<'a, T>,
     ) -> ProviderResult<T> {
+        self.with_session_timeout(TIMEOUT, operation).await
+    }
+
+    async fn with_session_timeout<T>(
+        &self,
+        limit: Duration,
+        operation: impl for<'a> FnOnce(&'a mut ImapSession) -> ProviderFuture<'a, T>,
+    ) -> ProviderResult<T> {
         let mut worker = self.account.imap_workers.checkout(&self.account).await?;
-        let result = timeout(TIMEOUT, operation(&mut worker.session))
+        let result = timeout(limit, operation(&mut worker.session))
             .await
             .map_err(|_| timed_out())?;
         if result.is_ok() {
@@ -335,7 +346,7 @@ async fn list_mailboxes(
     command: &str,
 ) -> ProviderResult<Vec<RemoteFolder>> {
     let mut folders = Vec::new();
-    read_command(session, command, |response| {
+    read_command(session, command, None, |response| {
         if let Response::MailboxData(MailboxDatum::List(data)) = response
             && !data.name_attributes.contains(&NameAttribute::NoSelect)
         {
@@ -356,10 +367,19 @@ const RICH_FETCH: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER
 async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     command: &str,
+    parse_error: Option<&'static str>,
     mut response: impl FnMut(&Response<'_>) + Send,
 ) -> ProviderResult<()> {
     let tag = session.run_command(command).await.map_err(protocol_error)?;
-    while let Some(data) = session.read_response().await.map_err(|_| disconnected())? {
+    while let Some(data) = session.read_response().await.map_err(|error| {
+        if let Some(reason) = parse_error
+            && error.kind() == std::io::ErrorKind::Other
+        {
+            ProviderError::Other(reason.into())
+        } else {
+            disconnected()
+        }
+    })? {
         let parsed = data.parsed();
         response(parsed);
         match parsed {
@@ -380,9 +400,9 @@ async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                             "IMAP server temporarily unavailable".into(),
                         ))
                     }
-                    Status::No | Status::Bad => Err(ProviderError::Permanent(
-                        "IMAP server rejected the command or mailbox".into(),
-                    )),
+                    Status::No | Status::Bad => {
+                        Err(ProviderError::Permanent(COMMAND_REJECTED.into()))
+                    }
                     _ => Err(disconnected()),
                 };
             }
@@ -399,10 +419,22 @@ async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 async fn checked_fetch<T: AsyncRead + AsyncWrite + Unpin + Debug + Send, R: Send>(
     session: &mut Session<T>,
     command: &str,
+    map: impl FnMut(u32, &[AttributeValue<'_>]) -> Option<R> + Send,
+) -> ProviderResult<Vec<R>> {
+    checked_fetch_with_parse_error(session, command, None, map).await
+}
+
+async fn checked_fetch_with_parse_error<
+    T: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+    R: Send,
+>(
+    session: &mut Session<T>,
+    command: &str,
+    parse_error: Option<&'static str>,
     mut map: impl FnMut(u32, &[AttributeValue<'_>]) -> Option<R> + Send,
 ) -> ProviderResult<Vec<R>> {
     let mut result = Vec::new();
-    read_command(session, command, |response| {
+    read_command(session, command, parse_error, |response| {
         if let Response::Fetch(_, attrs) = response
             && let Some(uid) = attrs.iter().find_map(|attr| match attr {
                 AttributeValue::Uid(uid) => Some(*uid),
@@ -617,7 +649,7 @@ async fn search_uids<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     query: &str,
 ) -> ProviderResult<Vec<u32>> {
     let mut found = Vec::new();
-    read_command(session, &format!("UID SEARCH {query}"), |response| {
+    read_command(session, &format!("UID SEARCH {query}"), None, |response| {
         if let Response::MailboxData(MailboxDatum::Search(uids)) = response {
             found.extend_from_slice(uids);
         }
@@ -757,7 +789,7 @@ async fn copy_or_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         needs_relocate: true,
         ..Default::default()
     };
-    read_command(session, &command, |response| {
+    read_command(session, &command, None, |response| {
         let code = match response {
             Response::Data {
                 outcome,
@@ -1105,34 +1137,74 @@ impl MailProvider for ImapProvider {
 
     fn fetch_raw_message<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
         let loc = loc.clone();
-        Box::pin(self.with_session(|session| {
+        Box::pin(self.with_session_timeout(BULK_TIMEOUT, |session| {
             Box::pin(async move {
                 let uid = select_location(session, &loc, false)
                     .await?
                     .ok_or_else(missing)?
                     .uid;
-                let mut fetched = checked_fetch(
-                    session,
-                    &format!("UID FETCH {uid} (UID BODY.PEEK[])"),
-                    |found, attrs| {
-                        if found != uid {
-                            return None;
-                        }
-                        attrs.iter().find_map(|attr| match attr {
-                            AttributeValue::BodySection {
-                                section: None,
-                                data: Some(data),
-                                ..
-                            }
-                            | AttributeValue::Rfc822(Some(data)) => Some(data.to_vec()),
-                            _ => None,
-                        })
-                    },
-                )
-                .await?;
-                fetched.pop().ok_or_else(missing)
+                body::raw(session, uid).await
             })
         }))
+    }
+
+    fn fetch_body<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+    ) -> ProviderFuture<'a, simplemail_mime::BodySource> {
+        Box::pin(async move {
+            let location = loc.clone();
+            let result = self
+                .with_session_timeout(BULK_TIMEOUT, |session| {
+                    Box::pin(async move {
+                        let uid = select_location(session, &location, false)
+                            .await?
+                            .ok_or_else(missing)?
+                            .uid;
+                        body::fetch(session, uid).await
+                    })
+                })
+                .await;
+            match result {
+                Err(ProviderError::Other(reason)) if reason == body::UNPARSEABLE_STRUCTURE => self
+                    .fetch_raw_message(loc)
+                    .await
+                    .map(simplemail_mime::BodySource::Raw),
+                result => result,
+            }
+        })
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        part_id: &'a str,
+    ) -> ProviderFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            if let Some(section) = part_id.strip_prefix("imap:") {
+                let section = body::section_path(section).ok_or_else(body::invalid_part)?;
+                let loc = loc.clone();
+                return self
+                    .with_session_timeout(BULK_TIMEOUT, |session| {
+                        Box::pin(async move {
+                            let uid = select_location(session, &loc, false)
+                                .await?
+                                .ok_or_else(missing)?
+                                .uid;
+                            body::attachment(session, uid, &section).await
+                        })
+                    })
+                    .await;
+            }
+            simplemail_mime::raw_part_index(part_id).ok_or_else(body::invalid_part)?;
+            let raw = self.fetch_raw_message(loc).await?;
+            let part_id = part_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                simplemail_mime::attachment_bytes(&raw, &part_id).ok_or_else(body::invalid_part)
+            })
+            .await
+            .map_err(|_| ProviderError::Other("IMAP attachment task interrupted".into()))?
+        })
     }
 
     fn idle_once(
@@ -1181,10 +1253,12 @@ mod tests {
                 );
                 let (tag, command) = line.trim_end().split_once(' ').unwrap();
                 assert_eq!(command, expected);
-                server
-                    .write_all(format!("{replies}{tag} OK complete\r\n").as_bytes())
-                    .await
-                    .unwrap();
+                let reply = if let Some(status) = replies.strip_prefix("tagged: ") {
+                    format!("{tag} {status}\r\n")
+                } else {
+                    format!("{replies}{tag} OK complete\r\n")
+                };
+                server.write_all(reply.as_bytes()).await.unwrap();
             }
         });
         let session = Client::new(client).login("user", "pass").await.unwrap();
@@ -1196,6 +1270,156 @@ mod tests {
             "CAPABILITY".into(),
             "* CAPABILITY IMAP4rev1 CONDSTORE\r\n".into(),
         )
+    }
+
+    #[tokio::test]
+    async fn fetches_only_selected_mime_sections_and_preflights_size() -> crate::Result<()> {
+        let headers = "Subject: Section fixture\r\n\r\n";
+        let mime = "Content-Type: text/plain; charset=utf-8\r\n\r\n";
+        let attachment_headers = "Content-Transfer-Encoding: base64\r\n\r\n";
+        let large_base64 = (99_u32 * 1024 * 1024).div_ceil(3) * 4;
+        let wrapped_base64 = large_base64.div_ceil(76) * 78;
+        let structure = format!(
+            "* 1 FETCH (UID 9 BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 5 1)(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 4 NIL (\"ATTACHMENT\" (\"FILENAME\" \"fixture.bin\")) NIL NIL)(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"7BIT\" 104857601)(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" {wrapped_base64})(\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 150000000) \"MIXED\") BODY[HEADER] {{{}}}\r\n{headers})\r\n",
+            headers.len(),
+        );
+        let structure_command = "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])";
+        let (mut client, server) = scripted(vec![
+            ("UID FETCH 9 (UID RFC822.SIZE)".into(), "* 1 FETCH (UID 9 RFC822.SIZE 104857999)\r\n".into()),
+            (structure_command.into(), structure.clone()),
+            ("UID FETCH 9 (UID BODY.PEEK[1.MIME] BODY.PEEK[1])".into(),
+                format!("* 1 FETCH (UID 9 BODY[1.MIME] {{{}}}\r\n{mime} BODY[1] {{5}}\r\nhello)\r\n", mime.len())),
+            (structure_command.into(), structure.clone()),
+            ("UID FETCH 9 (UID BODY.PEEK[2.MIME] BODY.PEEK[2])".into(),
+                format!("* 1 FETCH (UID 9 BODY[2.MIME] {{{}}}\r\n{attachment_headers} BODY[2] {{4}}\r\n/+A=)\r\n", attachment_headers.len())),
+            (structure_command.into(), structure.clone()),
+            (structure_command.into(), structure.clone()),
+            ("UID FETCH 9 (UID BODY.PEEK[4.MIME] BODY.PEEK[4])".into(),
+                format!("* 1 FETCH (UID 9 BODY[4.MIME] {{{}}}\r\n{attachment_headers} BODY[4] {{4}}\r\n/+A=)\r\n", attachment_headers.len())),
+            (structure_command.into(), structure),
+        ]).await;
+        let parsed = simplemail_mime::parse_body(body::fetch(&mut client, 9).await?);
+        assert_eq!(parsed.plain_text, "hello");
+        assert_eq!(parsed.attachments[0].part_id, "imap:2");
+        assert_eq!(parsed.attachments[0].filename, "fixture.bin");
+        assert_eq!(parsed.attachments[0].size, 3);
+        assert_eq!(parsed.attachments[2].size, 100 * 1024 * 1024);
+        assert_eq!(body::attachment(&mut client, 9, &[2]).await?, [255, 224]);
+        assert!(matches!(
+            body::attachment(&mut client, 9, &[3]).await,
+            Err(ProviderError::Permanent(_))
+        ));
+        // A large declared size exercises preflight without allocating a large fixture.
+        assert_eq!(body::attachment(&mut client, 9, &[4]).await?, [255, 224]);
+        assert!(matches!(
+            body::attachment(&mut client, 9, &[5]).await,
+            Err(ProviderError::Permanent(_))
+        ));
+        assert!(body::section_path("1] BODY[]").is_none());
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_bodystructure_uses_raw_only_at_a_safe_size() -> crate::Result<()> {
+        let raw = "Subject: Fallback\r\n\r\nhello";
+        let structure_command = "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])";
+        let (mut client, server) = scripted(vec![
+            (
+                "UID FETCH 9 (UID RFC822.SIZE)".into(),
+                format!("* 1 FETCH (UID 9 RFC822.SIZE {})\r\n", raw.len()),
+            ),
+            (
+                structure_command.into(),
+                "* 1 FETCH (UID 9 BODYSTRUCTURE (INVALID))\r\n".into(),
+            ),
+            (
+                "UID FETCH 9 (UID BODY.PEEK[])".into(),
+                format!("* 1 FETCH (UID 9 BODY[] {{{}}}\r\n{raw})\r\n", raw.len()),
+            ),
+            (
+                "UID FETCH 9 (UID RFC822.SIZE)".into(),
+                "* 1 FETCH (UID 9 RFC822.SIZE 104857601)\r\n".into(),
+            ),
+            (structure_command.into(), String::new()),
+        ])
+        .await;
+        assert!(
+            matches!(body::fetch(&mut client, 9).await?, simplemail_mime::BodySource::Raw(bytes) if bytes == raw.as_bytes())
+        );
+        assert!(matches!(
+            body::fetch(&mut client, 9).await,
+            Err(ProviderError::Permanent(_))
+        ));
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_mime_section_falls_back_to_raw_only_at_a_safe_size() -> crate::Result<()> {
+        let raw = "Subject: Fallback\r\n\r\nhello";
+        for (status, size) in [("BAD", raw.len()), ("NO", raw.len()), ("NO", 104857601)] {
+            let mut script = vec![
+                ("UID FETCH 9 (UID RFC822.SIZE)".into(), format!("* 1 FETCH (UID 9 RFC822.SIZE {size})\r\n")),
+                ("UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])".into(),
+                 "* 1 FETCH (UID 9 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 5 1))\r\n".into()),
+                ("UID FETCH 9 (UID BODY.PEEK[1.MIME] BODY.PEEK[1])".into(),
+                 format!("tagged: {status} MIME section unsupported")),
+            ];
+            if size == raw.len() {
+                script.push((
+                    "UID FETCH 9 (UID BODY.PEEK[])".into(),
+                    format!("* 1 FETCH (UID 9 BODY[] {{{}}}\r\n{raw})\r\n", raw.len()),
+                ));
+            }
+            let (mut client, server) = scripted(script).await;
+            let fetched = body::fetch(&mut client, 9).await;
+            if size == raw.len() {
+                assert!(
+                    matches!(fetched?, simplemail_mime::BodySource::Raw(bytes) if bytes == raw.as_bytes())
+                );
+            } else {
+                let error = fetched.err();
+                assert!(
+                    matches!(error, Some(ProviderError::Permanent(_))),
+                    "{error:?}"
+                );
+            }
+            server.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_unparseable_responses_only_during_bodystructure_fetch() -> crate::Result<()> {
+        let malformed = "* nonsense\r\n";
+        let (mut client, server) = scripted(vec![
+            (
+                "UID FETCH 9 (UID RFC822.SIZE)".into(),
+                "* 1 FETCH (UID 9 RFC822.SIZE 200)\r\n".into(),
+            ),
+            (
+                "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])".into(),
+                malformed.into(),
+            ),
+        ])
+        .await;
+        let error = body::fetch(&mut client, 9).await.err();
+        assert!(
+            matches!(&error,
+            Some(ProviderError::Other(reason)) if reason == body::UNPARSEABLE_STRUCTURE),
+            "{error:?}"
+        );
+        server.await?;
+
+        let command = "UID FETCH 9 (UID FLAGS)";
+        let (mut client, server) = scripted(vec![(command.into(), malformed.into())]).await;
+        assert!(matches!(
+            checked_fetch(&mut client, command, |_, _| Some(())).await,
+            Err(ProviderError::Transient(_))
+        ));
+        server.await?;
+        Ok(())
     }
 
     fn select_modseq(validity: u32) -> (std::borrow::Cow<'static, str>, String) {

@@ -16,9 +16,11 @@ use crate::provider::{
 
 pub type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Clone)]
 pub struct MailStore {
-    connection: Mutex<Connection>,
-    runtimes: Mutex<HashMap<String, Arc<AccountRuntime>>>,
+    connection: Arc<Mutex<Connection>>,
+    runtimes: Arc<Mutex<HashMap<String, Arc<AccountRuntime>>>>,
+    pub(crate) cache_files: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -47,7 +49,7 @@ macro_rules! model {
         }
 
         impl $name {
-            fn row(row: &Row<'_>) -> rusqlite::Result<Self> {
+            pub(crate) fn row(row: &Row<'_>) -> rusqlite::Result<Self> {
                 Ok(Self { $($field: row.get(stringify!($field))?),+ })
             }
         }
@@ -183,8 +185,9 @@ impl MailStore {
         }
         tx.commit()?;
         let store = Self {
-            connection: Mutex::new(db),
-            runtimes: Mutex::default(),
+            connection: Arc::new(Mutex::new(db)),
+            runtimes: Arc::default(),
+            cache_files: Arc::default(),
         };
         store.recover_inflight_ops()?;
         Ok(store)
@@ -882,7 +885,9 @@ fn save_metadata(
          ON CONFLICT(id) DO UPDATE SET rfc_message_id=excluded.rfc_message_id,thread_key=excluded.thread_key,
              subject=excluded.subject,from_addr=excluded.from_addr,from_name=excluded.from_name,
              to_json=excluded.to_json,cc_json=excluded.cc_json,snippet=excluded.snippet,received_at=excluded.received_at,
-             is_read=excluded.is_read,is_starred=excluded.is_starred,has_attachments=excluded.has_attachments RETURNING id",
+             is_read=excluded.is_read,is_starred=excluded.is_starred,
+             has_attachments=CASE WHEN messages.body_path IS NULL THEN excluded.has_attachments
+                                  ELSE messages.has_attachments END RETURNING id",
         params![id,account,gmail_id,m.rfc_message_id,m.thread_key,m.subject,m.from_addr,m.from_name,
             serde_json::to_string(&m.to)?,serde_json::to_string(&m.cc)?,m.snippet,m.received_at,m.is_read,m.is_starred,m.has_attachments],
         |r| r.get(0),

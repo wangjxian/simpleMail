@@ -21,6 +21,7 @@ use tokio_socks::tcp::Socks5Stream;
 use crate::Result;
 
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const BULK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Default)]
 pub enum Proxy {
@@ -187,6 +188,8 @@ impl Proxy {
         let builder = reqwest::Client::builder()
             .no_proxy()
             .timeout(TIMEOUT)
+            .connect_timeout(TIMEOUT)
+            .read_timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
         let (scheme, host, port, credentials) = match self {
             Self::Direct => return Ok(builder.build()?),

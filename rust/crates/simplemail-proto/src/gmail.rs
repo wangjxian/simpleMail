@@ -10,6 +10,7 @@ use reqwest::{Client, Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use simplemail_core::{
     Folder, HEADER_LIMIT, Header, SentReceipt,
+    cache::MAX_ATTACHMENT_BYTES,
     provider::{
         FolderRole, GMAIL_ARCHIVE, GmailMessage, GmailProfile, HistoryResult, MailProvider,
         MessageLocation, MetadataResults, MoveOutcome, ProviderError, ProviderFuture,
@@ -17,8 +18,12 @@ use simplemail_core::{
         gmail_move_source,
     },
 };
+use simplemail_mime::{BodyPart, BodySource, ParsedAttachment, normalize_cid, raw_part_index};
 
-use crate::{Result, account, transport::Proxy};
+use crate::{
+    Result, account,
+    transport::{BULK_TIMEOUT, Proxy},
+};
 
 const ENDPOINT: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -169,17 +174,23 @@ struct Metadata {
 }
 #[derive(Deserialize)]
 struct Payload {
+    #[serde(rename = "partId")]
+    part_id: Option<String>,
     #[serde(default)]
     headers: Vec<Field>,
     #[serde(default)]
     parts: Vec<Payload>,
     filename: Option<String>,
+    #[serde(rename = "mimeType")]
+    mime_type: Option<String>,
     body: Option<PartBody>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PartBody {
     attachment_id: Option<String>,
+    size: Option<u64>,
+    data: Option<String>,
 }
 #[derive(Deserialize)]
 struct Field {
@@ -191,7 +202,48 @@ struct RawMessage {
     raw: String,
 }
 
+#[derive(Deserialize)]
+struct AttachmentData {
+    data: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GmailAttachmentDescriptor {
+    pub part_id: String,
+    pub content_id: Option<String>,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: u64,
+}
+
 impl Payload {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case(name))
+            .map(|field| field.value.as_str())
+    }
+
+    fn raw_headers(&self, names: &[&str]) -> Vec<u8> {
+        use std::fmt::Write;
+        let mut headers = String::new();
+        for name in names {
+            if let Some(value) = self.field(name) {
+                write!(headers, "{name}: {}\r\n", value.replace(['\r', '\n'], " ")).unwrap();
+            }
+        }
+        headers.push_str("\r\n");
+        headers.into_bytes()
+    }
+
+    fn find_part(&self, id: &str) -> Option<&Self> {
+        if self.part_id.as_deref().unwrap_or_default() == id {
+            Some(self)
+        } else {
+            self.parts.iter().find_map(|part| part.find_part(id))
+        }
+    }
+
     fn has_attachments(&self) -> bool {
         self.filename.as_ref().is_some_and(|name| !name.is_empty())
             || self
@@ -199,6 +251,40 @@ impl Payload {
                 .as_ref()
                 .is_some_and(|body| body.attachment_id.is_some())
             || self.parts.iter().any(Self::has_attachments)
+    }
+
+    fn attachment_descriptors(&self, target: &mut Vec<GmailAttachmentDescriptor>) {
+        if let Some(body) = &self.body
+            && let Some(id) = &body.attachment_id
+        {
+            target.push(GmailAttachmentDescriptor {
+                part_id: id.clone(),
+                content_id: self
+                    .headers
+                    .iter()
+                    .find(|header| header.name.eq_ignore_ascii_case("Content-ID"))
+                    .map(|header| {
+                        header
+                            .value
+                            .trim()
+                            .trim_matches(['<', '>'])
+                            .to_ascii_lowercase()
+                    }),
+                filename: self
+                    .filename
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "attachment".into()),
+                mime_type: self
+                    .mime_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                size: body.size.unwrap_or_default(),
+            });
+        }
+        for part in &self.parts {
+            part.attachment_descriptors(target);
+        }
     }
 }
 
@@ -376,6 +462,28 @@ impl Gmail {
         let response = self.send(request).await?;
         check_status(response.status())?;
         response.json().await.map_err(http_error)
+    }
+
+    async fn bulk_json<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        request: RequestBuilder,
+    ) -> ProviderResult<T> {
+        const MAX_JSON: usize = (MAX_ATTACHMENT_BYTES as usize).div_ceil(3) * 4 + 1024 * 1024;
+        let mut response = self.send(request.timeout(BULK_TIMEOUT)).await?;
+        check_status(response.status())?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
+            if bytes.len() + chunk.len() > MAX_JSON {
+                return Err(attachment_too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        tokio::task::spawn_blocking(move || {
+            serde_json::from_slice(&bytes)
+                .map_err(|_| ProviderError::Other("invalid Gmail download response".into()))
+        })
+        .await
+        .map_err(|_| ProviderError::Other("Gmail download task interrupted".into()))?
     }
 
     pub async fn email(&self) -> Result<String> {
@@ -892,15 +1000,179 @@ impl Gmail {
 
     pub async fn fetch_raw_message(&self, id: &str) -> ProviderResult<Vec<u8>> {
         let response: RawMessage = self
-            .json(
+            .bulk_json(
                 self.request(Method::GET, &["messages", id])
                     .query(&[("format", "raw")]),
             )
             .await?;
-        URL_SAFE_NO_PAD
-            .decode(response.raw.trim_end_matches('='))
-            .map_err(|_| ProviderError::Other("invalid Gmail raw message encoding".into()))
+        decode_message_data(response.raw).await
     }
+
+    pub async fn fetch_message_attachment_descriptors(
+        &self,
+        id: &str,
+    ) -> ProviderResult<Vec<GmailAttachmentDescriptor>> {
+        let response: Metadata = self
+            .json(
+                self.request(Method::GET, &["messages", id])
+                    .query(&[("format", "full")]),
+            )
+            .await?;
+        let mut attachments = Vec::new();
+        if let Some(payload) = response.payload {
+            payload.attachment_descriptors(&mut attachments);
+        }
+        Ok(attachments)
+    }
+
+    pub async fn fetch_attachment(&self, id: &str, part_id: &str) -> ProviderResult<Vec<u8>> {
+        if part_id.starts_with("part:") {
+            raw_part_index(part_id).ok_or_else(invalid_attachment_id)?;
+            let raw = self.fetch_raw_message(id).await?;
+            let part_id = part_id.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                simplemail_mime::attachment_bytes(&raw, &part_id)
+                    .ok_or_else(|| ProviderError::Permanent("MIME attachment part missing".into()))
+            })
+            .await
+            .map_err(|_| ProviderError::Other("Gmail attachment task interrupted".into()))?;
+        }
+        if let Some(section) = part_id.strip_prefix("gmail:") {
+            if !section.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                return Err(invalid_attachment_id());
+            }
+            let payload = self.full_payload(id).await?;
+            let data = payload
+                .find_part(section)
+                .and_then(|part| part.body.as_ref())
+                .and_then(|body| body.data.clone())
+                .ok_or_else(invalid_attachment_id)?;
+            return decode_message_data(data).await;
+        }
+        if part_id.is_empty() || matches!(part_id, "." | "..") {
+            return Err(invalid_attachment_id());
+        }
+        let response: AttachmentData = self
+            .bulk_json(self.request(Method::GET, &["messages", id, "attachments", part_id]))
+            .await?;
+        decode_message_data(response.data).await
+    }
+
+    async fn full_payload(&self, id: &str) -> ProviderResult<Payload> {
+        let metadata: Metadata = self
+            .bulk_json(
+                self.request(Method::GET, &["messages", id])
+                    .query(&[("format", "full")]),
+            )
+            .await?;
+        metadata
+            .payload
+            .ok_or_else(|| ProviderError::Other("Gmail message has no payload".into()))
+    }
+
+    fn body_part<'a>(
+        &'a self,
+        id: &'a str,
+        mut part: Payload,
+        attachments: &'a mut Vec<ParsedAttachment>,
+    ) -> ProviderFuture<'a, BodyPart> {
+        Box::pin(async move {
+            let mime_type = part
+                .mime_type
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into())
+                .to_ascii_lowercase();
+            if mime_type.starts_with("multipart/") || !part.parts.is_empty() {
+                let mut children = Vec::new();
+                for child in part.parts {
+                    children.push(self.body_part(id, child, attachments).await?);
+                }
+                return Ok(BodyPart::Multipart {
+                    alternative: mime_type == "multipart/alternative",
+                    children,
+                });
+            }
+            let content_id = part.field("Content-ID").and_then(normalize_cid);
+            let explicit = part.field("Content-Disposition").is_some_and(|d| {
+                d.split(';')
+                    .next()
+                    .is_some_and(|d| d.trim().eq_ignore_ascii_case("attachment"))
+            });
+            let filename = part.filename.as_deref().filter(|name| !name.is_empty());
+            let headers = part.raw_headers(&["Content-Type"]);
+            let body = part.body.take().unwrap_or(PartBody {
+                attachment_id: None,
+                size: None,
+                data: None,
+            });
+            let text = !explicit
+                && filename.is_none()
+                && matches!(mime_type.as_str(), "text/plain" | "text/html");
+            let inline = content_id.is_some()
+                && matches!(
+                    mime_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                );
+            if explicit || !text && !inline {
+                let part_id = body.attachment_id.clone().unwrap_or_else(|| {
+                    format!("gmail:{}", part.part_id.as_deref().unwrap_or_default())
+                });
+                attachments.push(ParsedAttachment {
+                    part_id,
+                    content_id: content_id.clone(),
+                    filename: filename.unwrap_or("attachment").into(),
+                    mime_type: mime_type.clone(),
+                    size: body
+                        .size
+                        .unwrap_or_default()
+                        .try_into()
+                        .unwrap_or(usize::MAX),
+                });
+            }
+            if !(text || inline) {
+                return Ok(BodyPart::Empty);
+            }
+            if body.size.is_some_and(|size| size > MAX_ATTACHMENT_BYTES) {
+                return Err(attachment_too_large());
+            }
+            let bytes = if let Some(data) = body.data {
+                decode_message_data(data).await?
+            } else if let Some(part_id) = body.attachment_id {
+                self.fetch_attachment(id, &part_id).await?
+            } else {
+                Vec::new()
+            };
+            Ok(BodyPart::Content {
+                mime_type,
+                headers,
+                content_id,
+                bytes,
+            })
+        })
+    }
+}
+
+fn attachment_too_large() -> ProviderError {
+    ProviderError::Permanent("Gmail download exceeds the 100 MiB limit".into())
+}
+
+fn invalid_attachment_id() -> ProviderError {
+    ProviderError::Permanent("invalid Gmail attachment ID".into())
+}
+
+async fn decode_message_data(mut data: String) -> ProviderResult<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        data.retain(|c| !c.is_ascii_whitespace());
+        let data = data.trim_end_matches('=');
+        if data.len().saturating_mul(6) / 8 > MAX_ATTACHMENT_BYTES as usize {
+            return Err(attachment_too_large());
+        }
+        URL_SAFE_NO_PAD.decode(data).map_err(|_| {
+            ProviderError::Other("invalid Gmail message or attachment encoding".into())
+        })
+    })
+    .await
+    .map_err(|_| ProviderError::Other("Gmail decoding task interrupted".into()))?
 }
 
 fn batch_parts(body: &str, boundary: &str) -> HashMap<usize, ProviderResult<Metadata>> {
@@ -1088,5 +1360,28 @@ impl MailProvider for Gmail {
 
     fn fetch_raw_message<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
         Box::pin(async move { self.fetch_raw_message(gmail_id(loc)?).await })
+    }
+
+    fn fetch_body<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, BodySource> {
+        Box::pin(async move {
+            let id = gmail_id(loc)?;
+            let payload = self.full_payload(id).await?;
+            let headers = payload.raw_headers(&["Subject", "From"]);
+            let mut attachments = Vec::new();
+            let content = self.body_part(id, payload, &mut attachments).await?;
+            Ok(BodySource::Parts {
+                headers,
+                content,
+                attachments,
+            })
+        })
+    }
+
+    fn fetch_attachment<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        part_id: &'a str,
+    ) -> ProviderFuture<'a, Vec<u8>> {
+        Box::pin(async move { self.fetch_attachment(gmail_id(loc)?, part_id).await })
     }
 }

@@ -34,6 +34,7 @@ pub struct SentReceipt {
 
 pub const HEADER_LIMIT: u32 = 50;
 
+pub mod cache;
 pub mod provider;
 pub mod queue;
 pub mod store;
