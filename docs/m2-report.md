@@ -1,7 +1,7 @@
 # SimpleMail M2（macOS MVP）验收报告
 
 - **目标分支**：`m2-mvp`（自 `m1-skeleton` `0734298` 切出；`main` `a050f8b` 与 `m1-skeleton` `0734298` 未改动）
-- **实现提交**：M2.1 `65be835` → M2.2 `82d410f` → M2.3 `134875a` → M2.4 `4e3d454`
+- **实现提交**：M2.1 `65be835` → M2.2 `82d410f` → M2.3 `134875a` → M2.4 `4e3d454` → 真机签名验证与沙箱修复（见 [m2-macos-real-device-verification.md](m2-macos-real-device-verification.md)）
 - **本地验证环境**：macOS 27.2.1（Build `26B131`）、Xcode 27.2（`27B52`）、Rust 1.94.0、Docker 29.8.2（GreenMail `2.1.17`）
 - **交付边界说明**：
   - **本地测试结果**：下表与各验收项均在当前 `m2-mvp` 工作树实跑通过；
@@ -24,10 +24,15 @@
 | `xcodebuild ... -configuration Debug ... ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build` | **PASS**（exit 0） | `** BUILD SUCCEEDED **`；Swift 6 严格并发零报错零警告；产物含 `x86_64 arm64`，部署目标 macOS 26.0 |
 | `xcodebuild ... -configuration Release ... ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build` | **PASS**（exit 0） | `** BUILD SUCCEEDED **`；Swift 6 严格并发零报错零警告；产物含 `x86_64 arm64` |
 
-补充专项安全与原生探针验证（评审期间由 Codex / Claude 独立运行）：
-- **HTML 净化与译文防注入 Fuzz**：Claude 独立运行 50,000 份随机 HTML 文档 / 39,448 语义块及全套 XSS/mXSS/CSS 逃逸探针，确认零 `<script>` / `<iframe>` / `<svg>` / `on*` 逃逸、零新增链接或图片、`data-sm-blk` 零嵌套且数量严格一致。
-- **App Sandbox + `LSFileQuarantineEnabled` 探针**：带真实 Entitlements 与 Info.plist 的沙箱探针验证 `QuarantineHelper` 保留内核 `0086;...` 隔离属性且不报 `EPERM`。
-- **UniFFI / WebKit 原生 Swift 6 探针**：验证 10 个预置服务商、草稿关联与 Recall、Apple 语言包缺失类型化错误、翻译代理路由解析、以及 `WKWebView` 本地 CSP 与 DOM 原位译文切换/原文还原。
+补充本机真机签名与专项探针验证（详见 [m2-macos-real-device-verification.md](m2-macos-real-device-verification.md)）：
+- **Personal Team 双架构签名与权限校验（PASS）**：使用本机 `Apple Development`（Team `JVPSV9AASN`）完成 Debug/Release 双架构签名构建，`codesign --verify --deep --strict` 全通过；`Build.xcconfig` 已配置 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS[config=Release] = NO`，经 `apple/test-signed-entitlements.py` 确认 Debug 仅含三项沙箱权限 + `get-task-allow`（支持 LLDB），Release 严格仅含三项沙箱权限。
+- **真实签名 App 启动与零崩溃日志（PASS；锁屏限制项见第 3 节）**：真实签名 Debug / Release `SimpleMail.app` 均拉起 `SimpleMail` 主窗（`942 × 784`）并正常退出，`DiagnosticReports` 零崩溃；因当前 Mac 处于锁屏态（`CGSSessionScreenIsLocked=1`），关闭主窗退入菜单栏常驻待解锁前台实测。
+- **Debug → Release 跨重编钥匙串无弹框（PASS）**：在 `SecKeychainSetUserInteractionAllowed(false)` 下完成 Debug 写入 → Release 读取删除 → Debug 核空，全程 0 授权弹窗。
+- **App Sandbox 附件隔离属性（PASS，实机发现并修复）**：实机复现 App Sandbox 下对未打标附件直接调用 `setxattr` 亦报 `EPERM`，已将 `QuarantineHelper.swift` 切换为 Foundation 官方 `URLResourceValues.quarantineProperties`（`kLSQuarantineTypeEmailAttachment`），经签名沙箱探针 `apple/tests/QuarantineProbe.swift` 验证：已带内核 `0086;...` 隔离属性的文件原样保留，未打标文件成功写入 `0081;...` 且零 `EPERM`；`QuickLookPreview` 正常装载预览项并在离窗时清理 `dataSource`/`delegate`（前台面板隐藏待解锁前台复测）。
+- **macOS 26 `Translation.framework` 实测（PARTIAL）**：真实查询 `en → zh-Hans` 与 `zh-Hans → en` 均返回 `.supported`（本机未预装语言包），经 UniFFI 准确透传 `MailError.LanguagePackMissing` 至设置页 `.translationTask` 入口；`.installed` 离线端侧翻译输出待下载语言包后复验。
+- **真实子进程 `SIGKILL` (`kill -9`) Recall 崩溃恢复（PASS）**：在 5 秒 Recall 倒计时内对真实子进程发 `SIGKILL`，到点后拉起新进程对接同一 SQLite 与本地 GreenMail，独立 IMAP 核对收件箱 1 封、Sent 1 份、`state='sent'` 且已清理 `.eml`。
+- **真实 `WKWebView` 引擎级 CSP / `sm-cid://` / 原位译文切换（PASS）**：实测默认 `csp_blocked` 下本地回环追踪服务端收到 **0 次**额外请求/连接（并触发 WebKit `img-src` `securitypolicyviolation`），`sm-cid://` 加载 3×2 真实 PNG，原位译文切换零新增链接/图片且恢复精确原 DOM；`RichComposeWebView` 阻断远程图片、粘贴降为纯文本并拒绝 `javascript:` 链接。
+- **HTML 净化与译文防注入 Fuzz（PASS）**：Claude 独立运行 50,000 份随机 HTML 文档 / 39,448 语义块及全套 XSS/mXSS/CSS 逃逸探针，确认零逃逸、零新增链接或图片。
 
 ---
 
@@ -87,15 +92,14 @@
 
 ## 3. 其余需人工真机复验的 macOS 交互清单
 
-下列项受限于沙箱签名、系统 GUI 与真实第三方服务，未纳入无人值守自动化脚本，请人工走查：
+本机签名、钥匙串跨重编、沙箱附件隔离、`SIGKILL` Recall 恢复与 `WKWebView` CSP/CID/译文切换已完成真机实测（见 [m2-macos-real-device-verification.md](m2-macos-real-device-verification.md)）；下列依赖解锁前台 GUI、系统语言包下载或真实外部账号/手机的项留待人工走查：
 
-1. **Personal Team 签名与本机钥匙串**：使用 `DEVELOPMENT_TEAM="$TEAM_ID"` 签名运行 `SimpleMail.app`，验证添加直连 / Gmail 账户、设置 DeepL/LLM API Key 与 Bark 密钥后重编启动不反复弹钥匙串授权框。
-2. **真实服务商收发冒烟（§2.5）**：QQ、163（含 RFC 2971 `ID`）、iCloud（SMTP 587 STARTTLS）、Gmail（OAuth2 `ASWebAuthenticationSession` + SOCKS5 代理 + 第 7 天 refresh token 续签验证）的文件夹同步、移动、删除、草稿与发信。
-3. **Apple 端侧翻译语言包下载**：在「设置 → 翻译」选择 Apple 本地引擎点击「测试翻译」，确认未安装语言包时弹出系统 `.translationTask` 下载面板，安装后阅读区端侧离线翻译正常。
-4. **macOS 桌面交互细节**：
-   - 菜单栏常驻（关闭主窗口后退入菜单栏图标继续收信与通知、最小化窗口点击菜单栏还原不重复开窗）；
+1. **真实服务商收发冒烟（§2.5）**：QQ、163（含 RFC 2971 `ID`）、iCloud（SMTP 587 STARTTLS）、Gmail（OAuth2 `ASWebAuthenticationSession` + SOCKS5 代理 + 第 7 天 refresh token 续签验证）的文件夹同步、移动、删除、草稿与发信，以及真实自建 Bark 推到 iPhone 实机接收。
+2. **Apple 端侧翻译语言包下载（`.installed` 分支）**：在「设置 → 翻译」选择 Apple 本地引擎点击「测试翻译」，确认系统 `.translationTask` 弹出语言包下载面板，安装后阅读区端侧离线翻译与断网切原文正常。
+3. **解锁前台的 macOS 桌面交互细节**（本次自动化实测期间本机锁屏 `CGSSessionScreenIsLocked=1`）：
+   - 关闭主窗口退入菜单栏图标常驻、最小化后点击菜单栏还原不重复开窗；
    - 阅读区外链图片/追踪拦截提示条（「显示图片」与「始终信任此发件人」）；
-   - 附件按需下载、`Space` 原生 QuickLook 预览、直接拖拽到 Finder/桌面；
+   - 附件按需下载、`Space` 前台 QuickLook 预览及面板隐藏、直接拖拽到 Finder/桌面；
    - 写信区 `↗` 弹出多窗口、富文本格式栏、`⌘V` 粘贴 Retina 截图内联发送（`multipart/related` `cid:`）、收件人胶囊自动补全；
    - 侧边栏收藏夹拖拽排序、同账户邮件拖拽移动与跨账户拒绝、全套单键快捷键（`J/K/C/R/A/F/E/U/S/T/Space`）在输入焦点时正确禁用。
 

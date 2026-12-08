@@ -40,7 +40,8 @@
 - **Schema 增量迁移（v1 → v2）**：M2.3 在完全保留 Schema v1 所有表与列的前提下，通过 `schema_m23.sql`（`user_version` 事务迁移）增量添加草稿节流元数据列与 `outbox.envelope_json`（持久化 SMTP Bcc 信封以支持崩溃重启安全重发）。
 - **内联 CID URL 格式**：使用 `sm-cid://<sha256(normalized_cid)>`（64 位小写十六进制）替代原始 `Content-ID`，彻底规避大小写折叠与路径/URL 注入；`WKURLSchemeHandler` 严格限定在当前阅读邮件上下文内通过 Rust 读取缓存字节。
 - **草稿上传策略**：持续编辑时按 60 秒节流（每分钟最多上传 1 次，满足验收 #5），离开写信界面时立即 flush 最新版本。
-- **附件沙箱隔离属性**：启用 `LSFileQuarantineEnabled = YES`，`QuarantineHelper` 先通过 `getxattr` 保留内核自动写入的 `0086;...` 沙箱隔离属性，仅在缺失（`ENOATTR`）时调用 `setxattr` 写入，避免 App Sandbox 下覆写 `EPERM`。
+- **附件沙箱隔离属性**：启用 `LSFileQuarantineEnabled = YES`，`QuarantineHelper` 先通过 `getxattr(..., XATTR_NOFOLLOW)` 保留内核自动写入的 `0086;...` 沙箱隔离属性，仅在缺失（`ENOATTR`）时通过 Foundation `URLResourceValues.quarantineProperties`（`kLSQuarantineTypeEmailAttachment`）写入并复检，避免 App Sandbox 下直接 `setxattr` 触发 `EPERM`。
+- **签名权限配置**：`Build.xcconfig` 设置 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS[config=Release] = NO`，保留 Debug 的 `com.apple.security.get-task-allow` 以支持 LLDB 调试，同时确保 Release 严格仅含三项沙箱权限。
 
 ## 切片详细日志
 

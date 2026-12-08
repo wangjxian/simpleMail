@@ -1,3 +1,4 @@
+import CoreServices
 import Darwin
 import Foundation
 
@@ -9,14 +10,16 @@ enum QuarantineHelper {
         let readError = errno
         guard readError == ENOATTR else { throw AppError("无法检查附件隔离属性（\(readError)）") }
 
-        let time = String(Int(Date().timeIntervalSince1970), radix: 16)
-        let attribute = Array("0081;\(time);SimpleMail;".utf8)
-        let status = attribute.withUnsafeBytes {
-            setxattr(path, name, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW | XATTR_CREATE)
+        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw AppError("只能为普通附件文件设置隔离属性")
         }
-        let writeError = errno
+        var file = url
+        var values = URLResourceValues()
+        // App Sandbox can reject direct writes to the quarantine extended attribute.
+        values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeEmailAttachment]
+        try file.setResourceValues(values)
         guard getxattr(path, name, nil, 0, 0, XATTR_NOFOLLOW) >= 0 else {
-            throw AppError("无法为附件设置隔离属性（\(status == 0 ? errno : writeError)）")
+            throw AppError("无法为附件设置隔离属性（\(errno)）")
         }
     }
 }
