@@ -5,7 +5,7 @@ use std::{
 
 use lettre::{
     Address, Message,
-    message::Mailbox,
+    message::{Mailbox, header::Subject},
     transport::smtp::{
         authentication::{Credentials, Mechanism},
         client::AsyncSmtpConnection,
@@ -33,6 +33,7 @@ pub struct DirectConfig {
     pub imap: Endpoint,
     pub smtp: Endpoint,
     pub imap_id: bool,
+    pub sent_subject_fallback: bool,
     pub imap_proxy: Proxy,
     pub smtp_proxy: Proxy,
 }
@@ -52,6 +53,7 @@ impl DirectConfig {
             imap: profile.imap(),
             smtp: profile.smtp(),
             imap_id: profile.imap_id,
+            sent_subject_fallback: profile.id == "qq",
             imap_proxy: proxy.clone(),
             smtp_proxy: proxy,
         }
@@ -183,9 +185,17 @@ impl DirectAccount {
 
     pub async fn send_test(&self) -> Result<SentReceipt> {
         let mut autosave = self.budget.sent_autosave.lock().await;
-        let mail = test_message(&self.config.email, &self.config.sender_name)?;
+        let mut mail = test_message(&self.config.email, &self.config.sender_name)?;
+        let message_id = message_id(&mail)?;
+        // QQ rewrites Message-ID but preserves the subject on its server-generated Sent copy.
+        let subject = self
+            .config
+            .sent_subject_fallback
+            .then(|| format!("SimpleMail M1 test {message_id}"));
+        if let Some(subject) = &subject {
+            mail.headers_mut().set(Subject::from(subject.clone()));
+        }
         let raw = mail.formatted();
-        let message_id = message_id(&raw)?;
 
         // Resolve the Sent mailbox before an irreversible SMTP submission.
         let sent = {
@@ -211,7 +221,7 @@ impl DirectAccount {
                 })?;
         }
         let check = self
-            .confirm_sent(&sent, &raw, &message_id, &mut autosave)
+            .confirm_sent(&sent, &raw, &message_id, subject.as_deref(), &mut autosave)
             .await;
         check.map_err(|error| {
             format!("SMTP accepted {message_id}, but Sent verification failed: {error}").into()
@@ -223,30 +233,36 @@ impl DirectAccount {
         sent: &str,
         raw: &[u8],
         message_id: &str,
+        subject: Option<&str>,
         autosave: &mut Option<bool>,
     ) -> Result<SentReceipt> {
         let _permit = self.budget.connections.acquire().await?;
         let mut session = self.imap().await?;
-        timeout(TIMEOUT, async {
-            session.examine(sent).await?;
-            let mut copies = imap::sent_copies(&mut session, message_id).await?;
+        let (attempts, pause, deadline) = if subject.is_some() {
+            (40, Duration::from_secs(3), Duration::from_secs(150))
+        } else {
+            (5, Duration::from_secs(1), TIMEOUT)
+        };
+        timeout(deadline, async {
+            let mut copies = imap::sent_copies(&mut session, sent, message_id, subject).await?;
             // shortcut: servers saving after five seconds may need a longer observation window once measured.
-            if *autosave != Some(false) {
-                for _ in 0..5 {
+            if subject.is_some() || *autosave != Some(false) {
+                for _ in 0..attempts {
                     if copies > 0 {
                         break;
                     }
-                    sleep(Duration::from_secs(1)).await;
-                    // Reopen the folder so servers with snapshot views see SMTP's new delivery.
-                    session.examine(sent).await?;
-                    copies = imap::sent_copies(&mut session, message_id).await?;
+                    sleep(pause).await;
+                    copies = imap::sent_copies(&mut session, sent, message_id, subject).await?;
                 }
             }
 
+            // QQ can expose the Sent copy well after SMTP acceptance.
+            if copies == 0 && subject.is_some() {
+                return Err("QQ Sent copy is not visible yet; check Sent before retrying".into());
+            }
             if copies == 0 && *autosave != Some(true) {
                 session.append(sent, Some("(\\Seen)"), None, raw).await?;
-                session.examine(sent).await?;
-                copies = imap::sent_copies(&mut session, message_id).await?;
+                copies = imap::sent_copies(&mut session, sent, message_id, subject).await?;
                 if copies == 1 {
                     *autosave = Some(false);
                 }
@@ -283,11 +299,12 @@ pub(crate) fn test_message(email: &str, sender_name: &str) -> Result<Message> {
         .body(String::from("SimpleMail connectivity test."))?)
 }
 
-pub(crate) fn message_id(raw: &[u8]) -> Result<String> {
-    let parsed = mail_parser::MessageParser::default()
-        .parse_headers(raw)
-        .ok_or("missing message headers")?;
-    let id = parsed.message_id().ok_or("missing Message-ID")?;
+pub(crate) fn message_id(mail: &Message) -> Result<String> {
+    let id = mail
+        .headers()
+        .get_raw("Message-ID")
+        .and_then(|value| value.strip_prefix('<')?.strip_suffix('>'))
+        .ok_or("missing Message-ID")?;
     if id.is_empty()
         || !id
             .bytes()
@@ -320,6 +337,7 @@ mod tests {
                 imap: endpoint("SM_TEST_IMAP"),
                 smtp: endpoint("SM_TEST_SMTP"),
                 imap_id: false,
+                sent_subject_fallback: false,
                 imap_proxy: Proxy::Direct,
                 smtp_proxy: Proxy::Direct,
             },
@@ -360,6 +378,61 @@ mod tests {
             2
         );
         assert_eq!(account.headers("Sent").await?.len(), 2);
+
+        let mut submitted = test_message("m1@example.test", "")?;
+        let submitted_id = message_id(&submitted)?;
+        let subject = format!("SimpleMail M1 test {submitted_id}");
+        submitted.headers_mut().set(Subject::from(subject.clone()));
+        let mut saved = submitted.clone();
+        saved
+            .headers_mut()
+            .set(lettre::message::header::MessageId::from(
+                "<rewritten@example.test>".to_owned(),
+            ));
+        let mut reply = saved.clone();
+        reply
+            .headers_mut()
+            .set(Subject::from(format!("Re: {subject}")));
+
+        let mut imap = account.imap().await?;
+        imap.create("QQ Sent").await?;
+        imap.append("QQ Sent", None, None, reply.formatted())
+            .await?;
+
+        let mut autosave = None;
+        let raw = submitted.formatted();
+        let server_saves_later = async {
+            sleep(Duration::from_secs(1)).await;
+            imap.append("QQ Sent", None, None, saved.formatted())
+                .await?;
+            Ok::<(), crate::Error>(())
+        };
+        let (receipt, ()) = tokio::try_join!(
+            account.confirm_sent(
+                "QQ Sent",
+                &raw,
+                &submitted_id,
+                Some(&subject),
+                &mut autosave,
+            ),
+            server_saves_later,
+        )?;
+        assert_eq!(receipt.copies, 1);
+        assert_eq!(autosave, Some(true));
+        assert_eq!(account.headers("QQ Sent").await?.len(), 2);
+
+        imap.append("QQ Sent", None, None, &raw).await?;
+        let error = account
+            .confirm_sent(
+                "QQ Sent",
+                &raw,
+                &submitted_id,
+                Some(&subject),
+                &mut autosave,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "expected 1 Sent copy, found 2");
         Ok(())
     }
 }

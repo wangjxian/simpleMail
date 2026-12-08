@@ -235,6 +235,7 @@ impl SimpleMailEngine {
                     .ok_or_else(|| failure("SMTP host and port are required"))?
                     .into(),
                 imap_id: false,
+                sent_subject_fallback: false,
                 imap_proxy: Proxy::Direct,
                 smtp_proxy: Proxy::Direct,
             };

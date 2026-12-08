@@ -160,15 +160,38 @@ pub async fn sent_folder(session: &mut Session<TlsStream<TcpStream>>) -> Result<
     })
 }
 
-pub async fn sent_copies(
+pub(crate) async fn sent_copies(
     session: &mut Session<TlsStream<TcpStream>>,
+    folder: &str,
     message_id: &str,
+    subject: Option<&str>,
 ) -> Result<u32> {
-    Ok(session
+    let mailbox = session.examine(folder).await?;
+    let mut matches = session
         .uid_search(format!("HEADER Message-ID \"{message_id}\""))
-        .await?
-        .len()
-        .try_into()?)
+        .await?;
+    if let Some(subject) = subject
+        && mailbox.exists > 0
+    {
+        // shortcut: read the newest 50 Sent headers; expand the window if other clients can fill it during one probe.
+        let start = mailbox.exists.saturating_sub(HEADER_LIMIT - 1).max(1);
+        let mut fetched = session
+            .fetch(
+                format!("{start}:{}", mailbox.exists),
+                "(UID BODY.PEEK[HEADER.FIELDS (SUBJECT)])",
+            )
+            .await?;
+        let parser = MessageParser::default();
+        while let Some(item) = fetched.try_next().await? {
+            if let (Some(uid), Some(header)) = (item.uid, item.header())
+                && let Some(message) = parser.parse_headers(header)
+                && message.subject() == Some(subject)
+            {
+                matches.insert(uid);
+            }
+        }
+    }
+    Ok(matches.len().try_into()?)
 }
 
 // Mailboxes retain their wire names for commands; display the decoded RFC 3501 name.

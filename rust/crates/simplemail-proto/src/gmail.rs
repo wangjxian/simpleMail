@@ -287,8 +287,9 @@ impl Gmail {
     }
 
     pub async fn send_test(&self, email: &str) -> Result<SentReceipt> {
-        let raw = account::test_message(email, "")?.formatted();
-        let message_id = account::message_id(&raw)?;
+        let mail = account::test_message(email, "")?;
+        let message_id = account::message_id(&mail)?;
+        let raw = mail.formatted();
         let sent: MessageRef = Self::json(self.request(Method::POST, &["messages", "send"]).json(
             &RawMessage {
                 raw: URL_SAFE_NO_PAD.encode(raw),
