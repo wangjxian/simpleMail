@@ -15,8 +15,8 @@ use simplemail_core::{
         DraftUploadOutcome, FolderRole, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE, GmailMessage,
         GmailProfile, HistoryResult, MAX_GMAIL_RETRY_AFTER, MailProvider, MessageLocation,
         MetadataResults, MoveOutcome, ProviderError, ProviderFuture, ProviderResult, RemoteFolder,
-        RemoteLocation, RemoteMessageState, SendOutcome, SentCopyStatus, gmail_in_archive,
-        gmail_move_source,
+        RemoteLocation, RemoteMessageState, SNOOZED_FOLDER, SendOutcome, SentCopyStatus,
+        gmail_in_archive, gmail_move_source,
     },
 };
 use simplemail_mime::{BodyPart, BodySource, ParsedAttachment, normalize_cid, raw_part_index};
@@ -29,7 +29,18 @@ use crate::{
 const ENDPOINT: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const RATE_LIMIT_DELAY: Duration = Duration::from_secs(30);
-const HEADERS: &[&str] = &["From", "Subject", "Date", "Message-ID", "To", "Cc"];
+const HEADERS: &[&str] = &[
+    "From",
+    "Subject",
+    "Date",
+    "Message-ID",
+    "To",
+    "Cc",
+    "References",
+    "In-Reply-To",
+    "List-Unsubscribe",
+    "Precedence",
+];
 
 #[derive(Deserialize)]
 pub struct Token {
@@ -316,10 +327,15 @@ impl Metadata {
 
     fn into_message(self) -> GmailMessage {
         let mut headers = String::new();
-        for name in HEADERS {
+        for field in self.payload.iter().flat_map(|payload| &payload.headers) {
             use std::fmt::Write;
-            let value = self.header(name).replace(['\r', '\n'], " ");
-            writeln!(&mut headers, "{name}: {value}").expect("writing to String");
+            if let Some(name) = HEADERS
+                .iter()
+                .find(|name| field.name.eq_ignore_ascii_case(name))
+            {
+                let value = field.value.replace(['\r', '\n'], " ");
+                writeln!(&mut headers, "{name}: {value}").expect("writing to String");
+            }
         }
         headers.push('\n');
         let mut metadata = crate::metadata::header_metadata(headers.as_bytes());
@@ -767,6 +783,7 @@ impl From<Label> for RemoteFolder {
             "TRASH" => Some(FolderRole::Trash),
             "STARRED" => Some(FolderRole::Starred),
             "IMPORTANT" => Some(FolderRole::Important),
+            _ if label.name == SNOOZED_FOLDER => Some(FolderRole::Snoozed),
             _ => None,
         };
         Self {
@@ -844,7 +861,10 @@ impl Gmail {
                 .request(Method::GET, &["messages"])
                 .query(&[("maxResults", remaining)]);
             let request = if label == GMAIL_ARCHIVE {
-                request.query(&[("q", "-in:inbox -in:sent -in:drafts -in:spam -in:trash")])
+                request.query(&[(
+                    "q",
+                    "-in:inbox -in:sent -in:drafts -in:spam -in:trash -label:SimpleMail/Snoozed",
+                )])
             } else {
                 request.query(&[("labelIds", label)])
             };
@@ -1538,6 +1558,86 @@ impl MailProvider for Gmail {
 
     fn create_folder<'a>(&'a self, name: &'a str) -> ProviderFuture<'a, RemoteFolder> {
         Box::pin(self.create_label(name))
+    }
+
+    fn ensure_snoozed_folder(&self) -> ProviderFuture<'_, RemoteFolder> {
+        Box::pin(async move {
+            let is_snoozed = |folder: &RemoteFolder| folder.role == Some(FolderRole::Snoozed);
+            if let Some(folder) = self.remote_labels().await?.into_iter().find(is_snoozed) {
+                return Ok(folder);
+            }
+            let response = self
+                .send(
+                    self.request(Method::POST, &["labels"])
+                        .json(&serde_json::json!({
+                            "name": SNOOZED_FOLDER,
+                            "labelListVisibility": "labelShow",
+                            "messageListVisibility": "show"
+                        })),
+                )
+                .await?;
+            if matches!(
+                response.status(),
+                StatusCode::CONFLICT | StatusCode::BAD_REQUEST
+            ) && let Some(folder) = self.remote_labels().await?.into_iter().find(is_snoozed)
+            {
+                return Ok(folder);
+            }
+            check_status(response.status())?;
+            Ok(response.json::<Label>().await.map_err(http_error)?.into())
+        })
+    }
+
+    fn snooze_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        snoozed: &'a str,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        Box::pin(async move {
+            self.modify_labels(gmail_id(loc)?, &[snoozed], &["INBOX"])
+                .await?;
+            Ok(MoveOutcome::default())
+        })
+    }
+
+    fn move_snoozed_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        snoozed: &'a str,
+        destination: &'a str,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        Box::pin(async move {
+            let id = gmail_id(loc)?;
+            match destination {
+                GMAIL_ARCHIVE => self.modify_labels(id, &[], &["INBOX", snoozed]).await?,
+                "TRASH" => {
+                    self.trash_message(id).await?;
+                    self.modify_labels(id, &[], &[snoozed]).await?;
+                }
+                name if name != snoozed => self.modify_labels(id, &[name], &[snoozed]).await?,
+                _ => {}
+            }
+            Ok(MoveOutcome::default())
+        })
+    }
+
+    fn unsnooze_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        inbox: &'a str,
+        snoozed: Option<&'a str>,
+        mark_unread: bool,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        Box::pin(async move {
+            let add = [inbox, "UNREAD"];
+            self.modify_labels(
+                gmail_id(loc)?,
+                &add[..1 + usize::from(mark_unread)],
+                snoozed.as_slice(),
+            )
+            .await?;
+            Ok(MoveOutcome::default())
+        })
     }
 
     fn fetch_raw_message<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {

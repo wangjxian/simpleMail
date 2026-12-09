@@ -248,6 +248,12 @@ impl SimpleMailEngine {
     fn move_to_role(&self, ids: Vec<i64>, role: FolderRole) -> Result<(), MailError> {
         let state = self.state()?;
         self.apply_ops(ids, |message| {
+            if role == FolderRole::Archive {
+                return state
+                    .store
+                    .archive_operation(&message.account_id)
+                    .map_err(failure);
+            }
             let a = state.account(&message.account_id)?;
             let target = if a.transport == "gmail_api" {
                 None
@@ -261,34 +267,10 @@ impl SimpleMailEngine {
                         .id,
                 )
             };
-            Ok(if role == FolderRole::Archive {
-                Operation::Archive {
-                    to_folder_id: target,
-                }
-            } else {
-                Operation::Trash {
-                    to_folder_id: target,
-                }
+            Ok(Operation::Trash {
+                to_folder_id: target,
             })
         })
-    }
-
-    fn update_contact(
-        &self,
-        email: String,
-        update: impl FnOnce(&mut Contact),
-    ) -> Result<(), MailError> {
-        let store = &self.state()?.store;
-        let email = email.trim().to_lowercase();
-        if email.is_empty() {
-            return Err(failure("Email is required"));
-        }
-        let mut contact = store.contact(&email).map_err(failure)?.unwrap_or(Contact {
-            email,
-            ..Default::default()
-        });
-        update(&mut contact);
-        store.upsert_contact(&contact).map_err(failure)
     }
 
     pub(crate) async fn load_body(
@@ -636,11 +618,17 @@ impl SimpleMailEngine {
         email: String,
         trusted: bool,
     ) -> Result<(), MailError> {
-        self.update_contact(email, |contact| contact.trust_remote_images = trusted)
+        self.state()?
+            .store
+            .set_sender_trusted(&email, trusted)
+            .map_err(failure)
     }
 
     pub fn set_sender_blocked(&self, email: String, blocked: bool) -> Result<(), MailError> {
-        self.update_contact(email, |contact| contact.is_blocked = blocked)
+        self.state()?
+            .store
+            .set_sender_blocked(&email, blocked)
+            .map_err(failure)
     }
 
     pub fn list_contacts(&self) -> Result<Vec<FfiContact>, MailError> {

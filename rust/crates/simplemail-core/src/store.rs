@@ -10,6 +10,7 @@ use std::{
 
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, params, params_from_iter,
+    types::Value,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Notify, RwLock, watch};
@@ -28,6 +29,7 @@ pub struct MailStore {
     writer: Arc<Mutex<Connection>>,
     runtimes: Arc<Mutex<HashMap<String, Arc<AccountRuntime>>>>,
     pub(crate) cache_files: Arc<Mutex<()>>,
+    pub(crate) snooze_wakeup: Arc<Notify>,
 }
 
 enum ReadConnections {
@@ -43,6 +45,7 @@ pub(crate) struct AccountRuntime {
     pub gate: RwLock<()>,
     pub network: watch::Sender<()>,
     pub queue_auth_paused: AtomicBool,
+    pub queue_wakeup: Notify,
     pub drafts: tokio::sync::Mutex<()>,
     pub outbox_runner: tokio::sync::Mutex<()>,
     pub outbox_wakeup: Notify,
@@ -149,6 +152,26 @@ pub struct MessagePageResult {
     pub has_more: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MessageListFilters<'a> {
+    pub focused: Option<bool>,
+    pub unread_only: bool,
+    pub starred_only: bool,
+    pub has_attachments: bool,
+    pub sender_addr: Option<&'a str>,
+}
+
+impl From<u8> for MessageListFilters<'_> {
+    fn from(filter: u8) -> Self {
+        Self {
+            unread_only: filter == 1,
+            starred_only: filter == 2,
+            has_attachments: filter == 3,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnifiedUnreadCounts {
     pub inbox: i64,
@@ -156,6 +179,7 @@ pub struct UnifiedUnreadCounts {
     pub sent: i64,
     pub trash: i64,
     pub junk: i64,
+    pub snoozed: i64,
 }
 
 impl CachedFolder {
@@ -258,7 +282,7 @@ impl MailStore {
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=3 => {}
+            1..=4 => {}
             _ => return Err(format!("unsupported mail database schema {version}").into()),
         }
         if version < 2 {
@@ -274,7 +298,14 @@ impl MailStore {
                      WHERE mf.folder_id=folders.id)",
                 [],
             )?;
-            tx.pragma_update(None, "user_version", 3)?;
+        }
+        if version < 4 {
+            tx.execute_batch(include_str!("schema_m31.sql"))?;
+            tx.execute(
+                &format!("UPDATE messages AS m SET is_focused={FOCUS_RULE}"),
+                [],
+            )?;
+            tx.pragma_update(None, "user_version", 4)?;
         }
         tx.commit()?;
         Ok(db)
@@ -286,6 +317,7 @@ impl MailStore {
             writer: Arc::new(Mutex::new(writer)),
             runtimes: Arc::default(),
             cache_files: Arc::default(),
+            snooze_wakeup: Arc::default(),
         };
         store.recover_inflight_ops()?;
         Ok(store)
@@ -558,12 +590,7 @@ impl MailStore {
         role: FolderRole,
     ) -> StoreResult<Option<CachedFolder>> {
         let db = self.read_db()?;
-        one(
-            &db,
-            "SELECT * FROM folders WHERE account_id=?1 AND role=?2 ORDER BY id LIMIT 1",
-            params![account, role.as_str()],
-            CachedFolder::row,
-        )
+        folder_by_role(&db, account, role)
     }
 
     pub fn folder_by_remote(
@@ -625,10 +652,33 @@ impl MailStore {
     }
 
     pub fn unified_counts(&self, role: FolderRole) -> StoreResult<FolderCounts> {
-        Ok(self.read_db()?.query_row(
-            "SELECT COUNT(DISTINCT CASE WHEN NOT m.is_read THEN m.id END), COUNT(DISTINCT m.id)
-             FROM messages m JOIN message_folders mf ON m.id=mf.message_id JOIN folders f ON f.id=mf.folder_id WHERE f.role=?1",
-            [role.as_str()], |r| Ok(FolderCounts { unread: r.get(0)?, total: r.get(1)? }),
+        let db = self.read_db()?;
+        let parse = |r: &Row<'_>| {
+            Ok(FolderCounts {
+                unread: r.get(0)?,
+                total: r.get(1)?,
+            })
+        };
+        if role == FolderRole::Snoozed {
+            return Ok(db.query_row("SELECT unread,total FROM snooze_counts", [], parse)?);
+        }
+        Ok(db.query_row(
+            "WITH groups AS (
+                 SELECT f.account_id, COUNT(*) AS folders, SUM(unread_count) AS unread,
+                        SUM(total_count) AS total
+                 FROM folders f JOIN accounts a ON a.id=f.account_id WHERE role=?1
+                   AND (?1<>'archive' OR a.transport='gmail_api' OR a.archive_mode<>'disabled')
+                 GROUP BY f.account_id
+             ), counts AS (
+                 SELECT unread,total FROM groups WHERE folders=1
+                 UNION ALL
+                 SELECT COUNT(DISTINCT m.id) FILTER (WHERE m.is_read=0), COUNT(DISTINCT m.id)
+                 FROM groups g JOIN folders f ON f.account_id=g.account_id AND f.role=?1
+                 JOIN message_folders mf ON mf.folder_id=f.id JOIN messages m ON m.id=mf.message_id
+                 WHERE g.folders>1 GROUP BY g.account_id
+             ) SELECT COALESCE(SUM(unread),0),COALESCE(SUM(total),0) FROM counts",
+            [role.as_str()],
+            parse,
         )?)
     }
 
@@ -660,7 +710,9 @@ impl MailStore {
         // CASE evaluates the membership query only for duplicate role groups.
         let sql = "WITH role_groups AS (
                        SELECT account_id, role, COUNT(*) AS folder_count, SUM(unread_count) AS unread
-                       FROM folders WHERE role IN ('inbox','archive','sent','trash','junk')
+                       FROM folders f JOIN accounts a ON a.id=f.account_id
+                       WHERE role IN ('inbox','archive','sent','trash','junk')
+                       AND (role<>'archive' OR a.transport='gmail_api' OR a.archive_mode<>'disabled')
                        GROUP BY account_id, role
                    )
                    SELECT g.role, SUM(CASE WHEN g.folder_count=1 THEN g.unread ELSE (
@@ -668,17 +720,19 @@ impl MailStore {
                        CROSS JOIN message_folders mf INDEXED BY idx_mf_folder_msg ON mf.folder_id=f.id
                        CROSS JOIN messages m ON m.id=mf.message_id
                        WHERE f.account_id=g.account_id AND f.role=g.role AND m.is_read=0
-                   ) END) FROM role_groups g GROUP BY g.role";
+                   ) END) FROM role_groups g GROUP BY g.role
+                   UNION ALL SELECT 'snoozed',unread FROM snooze_counts";
         let mut counts = UnifiedUnreadCounts::default();
-        for (role, unread) in rows(&db, sql, [], |row| {
-            Ok((row.get::<_, String>(0)?, row.get(1)?))
-        })? {
+        let mut statement = db.prepare_cached(sql)?;
+        for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+            let (role, unread) = row?;
             match role.as_str() {
                 "inbox" => counts.inbox = unread,
                 "archive" => counts.archive = unread,
                 "sent" => counts.sent = unread,
                 "trash" => counts.trash = unread,
                 "junk" => counts.junk = unread,
+                "snoozed" => counts.snoozed = unread,
                 _ => unreachable!("query restricts folder roles"),
             }
         }
@@ -695,11 +749,11 @@ impl MailStore {
         )
     }
 
-    pub fn filtered_messages(
+    pub fn filtered_messages<'a>(
         &self,
         folder: Option<i64>,
         role: Option<FolderRole>,
-        filter: u8,
+        filter: impl Into<MessageListFilters<'a>>,
         limit: u32,
         offset: u32,
     ) -> StoreResult<Vec<CachedMessage>> {
@@ -724,11 +778,11 @@ impl MailStore {
         Ok(items)
     }
 
-    pub fn list_messages_page(
+    pub fn list_messages_page<'a>(
         &self,
         folder: Option<i64>,
         role: Option<FolderRole>,
-        filter: u8,
+        filter: impl Into<MessageListFilters<'a>>,
         cursor: Option<MessagePageCursor>,
         limit: u32,
     ) -> StoreResult<MessagePageResult> {
@@ -749,20 +803,25 @@ impl MailStore {
         else {
             return Ok(MessagePageResult::default());
         };
-        let mut items = rows(&snapshot, &sql, params_from_iter(args), CachedMessage::row)?;
+        let mut items = snapshot
+            .prepare_cached(&sql)?
+            .query_map(params_from_iter(args), |r| {
+                Ok((CachedMessage::row(r)?, r.get::<_, i64>("list_sort_at")?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         snapshot.commit()?;
         let has_more = items.len() > limit as usize;
         let next_cursor = if has_more {
             items.truncate(limit as usize);
-            items.last().map(|message| MessagePageCursor {
-                received_at: message.received_at,
+            items.last().map(|(message, sort_at)| MessagePageCursor {
+                received_at: *sort_at,
                 id: message.id,
             })
         } else {
             None
         };
         Ok(MessagePageResult {
-            items,
+            items: items.into_iter().map(|(message, _)| message).collect(),
             next_cursor,
             has_more,
         })
@@ -896,7 +955,9 @@ impl MailStore {
         Ok(self.execute(
             "UPDATE messages SET notified_at=?3 WHERE id=?1 AND account_id=?2
              AND notified_at IS NULL AND is_read=0 AND (?4=0 OR is_focused=1)
-             AND EXISTS (SELECT 1 FROM accounts WHERE id=?2 AND initial_sync_done_at IS NOT NULL)
+             AND (snooze_woke_at IS NOT NULL OR EXISTS (
+                 SELECT 1 FROM accounts WHERE id=?2 AND initial_sync_done_at IS NOT NULL))
+             AND NOT EXISTS (SELECT 1 FROM snoozes WHERE message_id=messages.id)
              AND NOT EXISTS (SELECT 1 FROM contacts WHERE email=messages.from_addr COLLATE NOCASE AND is_blocked=1)",
             params![id, account, now(), only_focused],
         )? == 1)
@@ -906,13 +967,33 @@ impl MailStore {
         let db = self.read_db()?;
         rows(
             &db,
-            "SELECT m.account_id,m.id FROM messages m JOIN accounts a ON a.id=m.account_id
-             WHERE a.initial_sync_done_at IS NOT NULL AND m.received_at>=?1
-               AND m.received_at>=a.initial_sync_done_at
-               AND m.notified_at IS NULL AND m.is_read=0
+            "WITH candidates AS (
+                 SELECT m.id,m.account_id,m.received_at AS arrived_at
+                 FROM messages m JOIN accounts a ON a.id=m.account_id
+                 WHERE m.received_at>=?1 AND m.received_at>=a.initial_sync_done_at
+                   AND (m.snooze_woke_at IS NULL OR m.snooze_woke_at<?1)
+                   AND m.notified_at IS NULL AND m.is_read=0
+                 UNION ALL
+                 SELECT id,account_id,snooze_woke_at FROM messages
+                 WHERE snooze_woke_at>=?1 AND notified_at IS NULL AND is_read=0
+             ) SELECT account_id,id FROM candidates c
+             WHERE EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
+                           WHERE mf.message_id=c.id AND f.role='inbox')
+               AND NOT EXISTS (SELECT 1 FROM snoozes WHERE message_id=c.id)
+             ORDER BY account_id,arrived_at",
+            [now() - 15 * 60],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    pub fn unnotified_snooze_wakeups(&self) -> StoreResult<Vec<(String, i64)>> {
+        rows(
+            &*self.read_db()?,
+            "SELECT account_id,id FROM messages m
+             WHERE snooze_woke_at>=?1 AND notified_at IS NULL AND is_read=0
                AND EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
                            WHERE mf.message_id=m.id AND f.role='inbox')
-             ORDER BY m.account_id,m.received_at",
+               AND NOT EXISTS (SELECT 1 FROM snoozes WHERE message_id=m.id)",
             [now() - 15 * 60],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -982,104 +1063,182 @@ pub(crate) fn write_setting<T: Serialize>(
     Ok(())
 }
 
-fn message_list_query(
+fn message_list_query<'a>(
     db: &Connection,
     folder: Option<i64>,
     role: Option<FolderRole>,
-    filter: u8,
+    filter: impl Into<MessageListFilters<'a>>,
     cursor: Option<MessagePageCursor>,
     limit: i64,
     offset: u32,
-) -> StoreResult<Option<(String, Vec<i64>)>> {
+) -> StoreResult<Option<(String, Vec<Value>)>> {
     const SMALL_SCOPE: i64 = 2_000;
+    let filter = filter.into();
+    let snoozed = role == Some(FolderRole::Snoozed);
     let folder_counts = |r: &Row<'_>| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
         ))
     };
-    let mut folders = if let Some(role) = role {
+    let mut folders = if let Some(role) = role.filter(|_| !snoozed) {
         rows(
             db,
-            "SELECT id,total_count,unread_count FROM folders WHERE role=?1",
+            "SELECT f.id,total_count,unread_count,role FROM folders f
+             JOIN accounts a ON a.id=f.account_id WHERE role=?1
+             AND (?1<>'archive' OR a.transport='gmail_api' OR a.archive_mode<>'disabled')",
             [role.as_str()],
             folder_counts,
         )?
     } else {
         Vec::new()
     };
-    if let Some(folder) = folder.filter(|id| !folders.iter().any(|(folder, _, _)| folder == id))
+    if let Some(folder) = folder.filter(|id| !folders.iter().any(|(folder, ..)| folder == id))
         && let Some(counts) = one(
             db,
-            "SELECT id,total_count,unread_count FROM folders WHERE id=?1",
+            "SELECT id,total_count,unread_count,role FROM folders WHERE id=?1",
             [folder],
             folder_counts,
         )?
     {
         folders.push(counts);
     }
-    if folders.is_empty() {
+    let all_senders_scope = folder.is_none() && role.is_none() && filter.sender_addr.is_some();
+    if folders.is_empty() && !snoozed && !all_senders_scope {
         return Ok(None);
     }
 
-    let total_count: i64 = folders.iter().map(|(_, total, _)| total).sum();
-    let candidate_count = if filter == 1 {
-        folders.iter().map(|(_, _, unread)| unread).sum()
+    let inbox = folders
+        .iter()
+        .all(|(_, _, _, role)| role.as_deref() == Some("inbox"))
+        && !folders.is_empty()
+        && !snoozed;
+    let use_wake_order = inbox
+        && db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE snooze_woke_at IS NOT NULL)",
+            )?
+            .query_row([], |r| r.get::<_, bool>(0))?;
+    let total_count: i64 = folders.iter().map(|(_, total, ..)| total).sum();
+    let candidate_count = if filter.unread_only {
+        folders.iter().map(|(_, _, unread, _)| unread).sum()
     } else {
         total_count
     };
     // Probe memberships by unread ID only when the partial index has a bounded set of IDs.
-    let probe_unread = candidate_count <= SMALL_SCOPE
+    let probe_unread = filter.unread_only
+        && candidate_count <= SMALL_SCOPE
         && total_count > SMALL_SCOPE
         && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE is_read=0 LIMIT 1 OFFSET ?1)",
             [SMALL_SCOPE],
             |row| row.get::<_, bool>(0),
         )?;
-    let by_membership =
-        candidate_count <= SMALL_SCOPE && (total_count <= SMALL_SCOPE || probe_unread);
-    let mut args: Vec<_> = folders.iter().map(|(id, _, _)| *id).collect();
+    let by_membership = !folders.is_empty()
+        && !snoozed
+        && filter.sender_addr.is_none()
+        && candidate_count <= SMALL_SCOPE
+        && (total_count <= SMALL_SCOPE || probe_unread);
+    let mut args: Vec<_> = folders.iter().map(|(id, ..)| Value::Integer(*id)).collect();
     let membership = if args.len() == 1 {
         String::from("mf.folder_id=?")
     } else {
         let placeholders = vec!["?"; args.len()].join(",");
         format!("mf.folder_id IN ({placeholders})")
     };
-    let mut sql = if by_membership {
+    let mut from_where = if snoozed {
+        args.clear();
+        let total: i64 = db.query_row("SELECT total FROM snooze_counts", [], |r| r.get(0))?;
+        if total <= SMALL_SCOPE {
+            "FROM snoozes s CROSS JOIN messages m ON m.id=s.message_id WHERE 1".to_owned()
+        } else {
+            "FROM messages m WHERE EXISTS (SELECT 1 FROM snoozes s WHERE s.message_id=m.id)"
+                .to_owned()
+        }
+    } else if all_senders_scope {
+        "FROM messages m WHERE 1".to_owned()
+    } else if by_membership {
         format!(
-            "SELECT m.* FROM message_folders mf INDEXED BY idx_mf_folder_msg
+            "FROM message_folders mf INDEXED BY idx_mf_folder_msg
                  CROSS JOIN messages m ON m.id=mf.message_id WHERE {membership}"
         )
     } else {
         format!(
-            "SELECT m.* FROM messages m WHERE EXISTS (
+            "FROM messages m WHERE EXISTS (
                  SELECT 1 FROM message_folders mf WHERE mf.message_id=m.id AND {membership})"
         )
     };
-    if probe_unread {
-        sql.push_str(" AND mf.message_id IN (SELECT id FROM messages WHERE is_read=0)");
+    if probe_unread && by_membership {
+        from_where.push_str(" AND mf.message_id IN (SELECT id FROM messages WHERE is_read=0)");
+    }
+    for (enabled, condition) in [
+        (filter.unread_only, " AND m.is_read=0"),
+        (filter.starred_only, " AND m.is_starred=1"),
+        (filter.has_attachments, " AND m.has_attachments=1"),
+    ] {
+        if enabled {
+            from_where.push_str(condition);
+        }
+    }
+    if let Some(sender) = filter.sender_addr {
+        from_where.push_str(" AND m.from_addr=? COLLATE NOCASE");
+        args.push(Value::Text(sender.trim().to_owned()));
     }
     if let Some(cursor) = cursor {
-        sql.push_str(" AND (m.received_at,m.id) < (?,?)");
-        args.extend([cursor.received_at, cursor.id]);
+        args.extend([cursor.received_at.into(), cursor.id.into()]);
     }
-    sql.push_str(match filter {
-        1 => " AND m.is_read=0",
-        2 => " AND m.is_starred=1",
-        3 => " AND m.has_attachments=1",
-        _ => "",
-    });
-    if by_membership && folders.len() > 1 {
-        sql.push_str(" GROUP BY m.id");
-    }
-    sql.push_str(" ORDER BY m.received_at DESC,m.id DESC LIMIT ?");
-    args.push(limit);
+    let select = |sort: &str, wake_predicate: &str, woken: bool| {
+        let mut sql = format!("SELECT m.*, {sort} AS list_sort_at {from_where}{wake_predicate}");
+        if let Some(focused) = filter.focused {
+            // The woken branch must stay ordered by the sparse inbox index.
+            let column = if woken {
+                "+m.is_focused"
+            } else {
+                "m.is_focused"
+            };
+            sql.push_str(&format!(" AND {column}={}", i32::from(focused)));
+        }
+        if cursor.is_some() {
+            sql.push_str(&format!(" AND ({sort},m.id) < (?,?)"));
+        }
+        if by_membership && folders.len() > 1 {
+            sql.push_str(" GROUP BY m.id");
+        }
+        sql
+    };
+    let mut sql = if use_wake_order {
+        // Merge two ordered streams so ordinary mail still uses the v3 partial indexes.
+        args.extend_from_within(..);
+        format!(
+            "{} UNION ALL {}",
+            select("m.received_at", " AND m.snooze_woke_at IS NULL", false),
+            select("m.inbox_sort_at", " AND m.snooze_woke_at IS NOT NULL", true)
+        )
+    } else {
+        select("m.received_at", "", false)
+    };
+    sql.push_str(" ORDER BY list_sort_at DESC,id DESC LIMIT ?");
+    args.push(limit.into());
     if offset != 0 {
         sql.push_str(" OFFSET ?");
         args.push(offset.into());
     }
     Ok(Some((sql, args)))
+}
+
+pub(crate) fn folder_by_role(
+    db: &Connection,
+    account: &str,
+    role: FolderRole,
+) -> StoreResult<Option<CachedFolder>> {
+    one(
+        db,
+        "SELECT * FROM folders WHERE account_id=?1 AND role=?2 ORDER BY id LIMIT 1",
+        params![account, role.as_str()],
+        CachedFolder::row,
+    )
 }
 
 pub(crate) fn folder_by_id(db: &Connection, id: i64) -> StoreResult<Option<CachedFolder>> {
@@ -1184,7 +1343,8 @@ pub(crate) fn prune_unlinked_gmail(db: &Connection, account: &str) -> StoreResul
     db.execute(
         "DELETE FROM messages WHERE account_id=?1 AND gmail_id IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM message_folders WHERE message_id=messages.id)
-        AND NOT EXISTS(SELECT 1 FROM pending_ops WHERE message_id=messages.id)",
+        AND NOT EXISTS(SELECT 1 FROM pending_ops WHERE message_id=messages.id)
+        AND NOT EXISTS(SELECT 1 FROM snoozes WHERE message_id=messages.id)",
         [account],
     )?;
     Ok(())
@@ -1194,7 +1354,8 @@ fn prune_unlinked_imap(db: &Connection, account: &str) -> StoreResult<()> {
     db.execute(
         "DELETE FROM messages WHERE account_id=?1 AND gmail_id IS NULL
                 AND id NOT IN (SELECT message_id FROM message_folders)
-                AND id NOT IN (SELECT message_id FROM pending_ops)",
+                AND id NOT IN (SELECT message_id FROM pending_ops)
+                AND id NOT IN (SELECT message_id FROM snoozes)",
         [account],
     )?;
     Ok(())
@@ -1239,9 +1400,15 @@ pub(crate) fn replace_state(
     state: &RemoteMessageState,
 ) -> StoreResult<()> {
     let mut needs_relocate = false;
+    let mut archive = None;
+    let mut snoozed = false;
     db.execute("DELETE FROM message_folders WHERE message_id=?1", [msg.id])?;
     for loc in &state.locations {
         if let Some(folder) = folder_by_remote(db, &msg.account_id, &loc.folder)? {
+            if folder.remote_name == GMAIL_ARCHIVE {
+                archive = Some(folder.id);
+            }
+            snoozed |= folder.role.as_deref() == Some("snoozed");
             let uid = uid_in_epoch(loc, &folder);
             if let Some(uid) = uid {
                 merge_imap_uid(db, msg.id, folder.id, uid)?;
@@ -1252,6 +1419,12 @@ pub(crate) fn replace_state(
                 params![msg.id, folder.id, uid],
             )?;
         }
+    }
+    if let Some(archive) = archive.filter(|_| snoozed) {
+        db.execute(
+            "DELETE FROM message_folders WHERE message_id=?1 AND folder_id=?2",
+            params![msg.id, archive],
+        )?;
     }
     db.execute(
         "UPDATE messages SET is_read=?2,is_starred=?3,needs_relocate=?4 WHERE id=?1",
@@ -1288,18 +1461,24 @@ fn save_metadata(
     gmail_id: Option<&str>,
     m: &MessageMetadata,
 ) -> StoreResult<i64> {
+    let focused: bool = db
+        .prepare_cached(&format!(
+            "SELECT {FOCUS_RULE} FROM (SELECT ?1 AS from_addr, ?2 AS is_bulk) m"
+        ))?
+        .query_row(params![m.from_addr, m.is_bulk], |r| r.get(0))?;
     Ok(db.query_row(
         "INSERT INTO messages (id,account_id,gmail_id,rfc_message_id,thread_key,subject,from_addr,from_name,
-                  to_json,cc_json,snippet,received_at,is_read,is_starred,has_attachments)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                  to_json,cc_json,snippet,received_at,is_read,is_starred,has_attachments,is_bulk,is_focused)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
          ON CONFLICT(id) DO UPDATE SET rfc_message_id=excluded.rfc_message_id,thread_key=excluded.thread_key,
              subject=excluded.subject,from_addr=excluded.from_addr,from_name=excluded.from_name,
              to_json=excluded.to_json,cc_json=excluded.cc_json,snippet=excluded.snippet,received_at=excluded.received_at,
-             is_read=excluded.is_read,is_starred=excluded.is_starred,
+             is_read=excluded.is_read,is_starred=excluded.is_starred,is_bulk=excluded.is_bulk,
+             is_focused=excluded.is_focused,
              has_attachments=CASE WHEN messages.body_path IS NULL THEN excluded.has_attachments
                                   ELSE messages.has_attachments END RETURNING id",
         params![id,account,gmail_id,m.rfc_message_id,m.thread_key,m.subject,m.from_addr,m.from_name,
-            serde_json::to_string(&m.to)?,serde_json::to_string(&m.cc)?,m.snippet,m.received_at,m.is_read,m.is_starred,m.has_attachments],
+            serde_json::to_string(&m.to)?,serde_json::to_string(&m.cc)?,m.snippet,m.received_at,m.is_read,m.is_starred,m.has_attachments,m.is_bulk,focused],
         |r| r.get(0),
     )?)
 }
@@ -1530,6 +1709,36 @@ record_crud!(Draft, "drafts", account_id: &str, save_draft, draft, drafts, delet
 record_crud!(OutboxItem, "outbox", account_id: &str, save_outbox_item, outbox_item, outbox, delete_outbox_item,
     [account_id, draft_id, mime_path, rfc_message_id, send_after, state, last_error, created_at]);
 
+// Domain rules match the exact domain, including for quoted local parts containing an @.
+const FOCUS_RULE: &str = "COALESCE(
+    (SELECT focus_override FROM contacts WHERE email=m.from_addr COLLATE NOCASE
+        AND focus_override IS NOT NULL LIMIT 1),
+    (SELECT is_focused FROM focus_domains
+        WHERE substr(m.from_addr,-length(domain)-1)=('@'||domain) COLLATE NOCASE LIMIT 1),
+    (SELECT 1 FROM contacts WHERE email=m.from_addr COLLATE NOCASE AND has_replied LIMIT 1),
+    NOT m.is_bulk)";
+
+fn refresh_focus(db: &Connection, predicate: &str, address: &str) -> StoreResult<()> {
+    db.prepare_cached(&format!(
+        "UPDATE messages AS m SET is_focused={FOCUS_RULE} WHERE {predicate}"
+    ))?
+    .execute([address])?;
+    Ok(())
+}
+
+const SENDER_MATCH: &str = "m.from_addr=?1 COLLATE NOCASE";
+
+pub(crate) fn record_sent_contact(db: &Connection, email: &str) -> StoreResult<()> {
+    let email = email.trim().to_ascii_lowercase();
+    db.execute(
+        "INSERT INTO contacts(email,has_replied,last_seen_at)
+         VALUES (COALESCE((SELECT email FROM contacts WHERE email=?1 COLLATE NOCASE LIMIT 1),?1),1,?2)
+         ON CONFLICT(email) DO UPDATE SET has_replied=1,last_seen_at=MAX(last_seen_at,excluded.last_seen_at)",
+        params![email, now()],
+    )?;
+    refresh_focus(db, SENDER_MATCH, &email)
+}
+
 impl MailStore {
     pub fn editable_drafts(&self, account: Option<&str>) -> StoreResult<Vec<Draft>> {
         let db = self.read_db()?;
@@ -1551,19 +1760,102 @@ impl MailStore {
     }
 
     pub fn upsert_contact(&self, c: &Contact) -> StoreResult<()> {
-        self.execute("INSERT INTO contacts VALUES (?1,?2,?3,?4,?5,?6,?7)
-            ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,has_replied=excluded.has_replied,
-            focus_override=excluded.focus_override,trust_remote_images=excluded.trust_remote_images,
-            is_blocked=excluded.is_blocked,last_seen_at=excluded.last_seen_at",
-            params![c.email,c.display_name,c.has_replied,c.focus_override,c.trust_remote_images,c.is_blocked,c.last_seen_at])?;
+        let email = c.email.trim().to_ascii_lowercase();
+        self.write(|db| {
+            db.execute("DELETE FROM contacts WHERE email=?1 COLLATE NOCASE AND email<>?1", [&email])?;
+            db.execute("INSERT INTO contacts VALUES (?1,?2,?3,?4,?5,?6,?7)
+                ON CONFLICT(email) DO UPDATE SET display_name=excluded.display_name,has_replied=excluded.has_replied,
+                focus_override=excluded.focus_override,trust_remote_images=excluded.trust_remote_images,
+                is_blocked=excluded.is_blocked,last_seen_at=excluded.last_seen_at",
+                params![email,c.display_name,c.has_replied,c.focus_override,c.trust_remote_images,c.is_blocked,c.last_seen_at])?;
+            refresh_focus(db, SENDER_MATCH, &email)
+        })
+    }
+
+    pub fn set_sender_focus_override(&self, email: &str, focused: Option<bool>) -> StoreResult<()> {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() {
+            return Err("email is required".into());
+        }
+        self.write(|db| {
+            db.execute(
+                "INSERT INTO contacts(email,focus_override,last_seen_at)
+                 VALUES (COALESCE((SELECT email FROM contacts WHERE email=?1 COLLATE NOCASE LIMIT 1),?1),?2,?3)
+                 ON CONFLICT(email) DO UPDATE SET focus_override=excluded.focus_override",
+                params![email, focused, now()],
+            )?;
+            refresh_focus(db, SENDER_MATCH, &email)
+        })
+    }
+
+    pub fn set_domain_focus_override(
+        &self,
+        domain: &str,
+        focused: Option<bool>,
+    ) -> StoreResult<()> {
+        let domain = domain.trim().trim_start_matches('@').to_ascii_lowercase();
+        if domain.is_empty() || domain.contains('@') || domain.contains(char::is_whitespace) {
+            return Err("sender domain is invalid".into());
+        }
+        self.write(|db| {
+            if let Some(focused) = focused {
+                db.execute(
+                    "INSERT INTO focus_domains VALUES (?1,?2)
+                     ON CONFLICT(domain) DO UPDATE SET is_focused=excluded.is_focused",
+                    params![domain, focused],
+                )?;
+            } else {
+                db.execute("DELETE FROM focus_domains WHERE domain=?1", [&domain])?;
+            }
+            refresh_focus(
+                db,
+                "substr(m.from_addr,-length(?1)-1)=('@'||?1) COLLATE NOCASE",
+                &domain,
+            )
+        })
+    }
+
+    pub fn set_sender_blocked(&self, email: &str, blocked: bool) -> StoreResult<()> {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() {
+            return Err("email is required".into());
+        }
+        self.execute(
+            "INSERT INTO contacts(email,is_blocked,last_seen_at)
+             VALUES (COALESCE((SELECT email FROM contacts WHERE email=?1 COLLATE NOCASE LIMIT 1),?1),?2,?3)
+             ON CONFLICT(email) DO UPDATE SET is_blocked=excluded.is_blocked",
+            params![email, blocked, now()],
+        )?;
         Ok(())
+    }
+
+    pub fn set_sender_trusted(&self, email: &str, trusted: bool) -> StoreResult<()> {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty() {
+            return Err("Email is required".into());
+        }
+        self.execute(
+            "INSERT INTO contacts(email,trust_remote_images,last_seen_at)
+             VALUES (COALESCE((SELECT email FROM contacts WHERE email=?1 COLLATE NOCASE LIMIT 1),?1),?2,?3)
+             ON CONFLICT(email) DO UPDATE SET trust_remote_images=excluded.trust_remote_images",
+            params![email, trusted, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_blocked(&self, email: &str) -> StoreResult<bool> {
+        Ok(self.read_db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contacts WHERE email=?1 COLLATE NOCASE AND is_blocked)",
+            [email.trim()],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn contact(&self, email: &str) -> StoreResult<Option<Contact>> {
         let db = self.read_db()?;
         one(
             &db,
-            "SELECT * FROM contacts WHERE email=?1",
+            "SELECT * FROM contacts WHERE email=?1 COLLATE NOCASE LIMIT 1",
             [email],
             Contact::row,
         )
@@ -1599,8 +1891,13 @@ impl MailStore {
     }
 
     pub fn delete_contact(&self, email: &str) -> StoreResult<()> {
-        self.execute("DELETE FROM contacts WHERE email=?1", [email])?;
-        Ok(())
+        self.write(|db| {
+            db.execute(
+                "DELETE FROM contacts WHERE email=?1 COLLATE NOCASE",
+                [email],
+            )?;
+            refresh_focus(db, SENDER_MATCH, email)
+        })
     }
 
     pub fn upsert_translation(&self, t: &Translation) -> StoreResult<()> {
@@ -1659,6 +1956,10 @@ impl MailStore {
 mod m25_tests;
 
 #[cfg(test)]
+#[path = "store_m31_tests.rs"]
+mod m31_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -1705,7 +2006,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
-                3
+                4
             );
             assert_eq!(
                 db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, u32>(0))?,
@@ -1745,7 +2046,7 @@ pub(crate) mod tests {
                 [],
                 |r| r.get::<_, String>(0),
             )?;
-            assert_eq!(indexes.len(), 12);
+            assert_eq!(indexes.len(), 17);
             db.execute(
                 "INSERT INTO messages_fts(rowid,subject,sender,body) VALUES (1,'café','','')",
                 [],

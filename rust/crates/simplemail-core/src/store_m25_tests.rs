@@ -23,14 +23,17 @@ impl Drop for TestDb {
 }
 
 #[test]
-fn v1_and_v2_migrate_indexes_and_repair_legacy_folder_counts() -> StoreResult<()> {
-    for version in [1, 2] {
+fn v1_through_v3_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
+    for version in [1, 2, 3] {
         let file = TestDb::new()?;
         {
             let db = Connection::open(file.path())?;
             db.execute_batch(include_str!("schema.sql"))?;
-            if version == 2 {
+            if version >= 2 {
                 db.execute_batch(include_str!("schema_m23.sql"))?;
+            }
+            if version == 3 {
+                db.execute_batch(include_str!("schema_m25.sql"))?;
             }
             db.pragma_update(None, "user_version", version)?;
             db.execute_batch(
@@ -44,15 +47,33 @@ fn v1_and_v2_migrate_indexes_and_repair_legacy_folder_counts() -> StoreResult<()
                  INSERT INTO drafts(id,account_id,subject,body_html,updated_at)
                  VALUES (1,'legacy','Old draft','<p>Saved draft</p>',0);",
             )?;
-            if version == 2 {
+            if version >= 2 {
                 db.execute("UPDATE drafts SET edit_version=7 WHERE id=1", [])?;
+            }
+            if version == 3 {
+                db.execute_batch(
+                    r#"UPDATE folders SET unread_count=1,total_count=1;
+                     UPDATE messages SET from_addr='History@example.test',is_focused=0,
+                         to_json='[{"email":"inbox-only@example.test"}]' WHERE id=1;
+                     INSERT INTO messages(id,account_id,thread_key,received_at,from_addr)
+                       VALUES (2,'legacy','snoozed',100,'Cc@example.test');
+                     INSERT INTO snoozes VALUES (2,100,1);
+                     INSERT INTO folders(id,account_id,remote_name,display_name,role,total_count)
+                       VALUES (2,'legacy','Sent','Sent','sent',2);
+                     INSERT INTO messages(id,account_id,thread_key,received_at,is_read,to_json,cc_json)
+                       VALUES (3,'legacy','sent',120,1,'[{"email":"History@Example.test"}]',
+                               '[{"email":"CC@example.test"}, "malformed address"]'),
+                              (4,'legacy','old',90,1,'invalid JSON','[]');
+                     INSERT INTO message_folders VALUES (3,2,1),(4,2,2);
+                     INSERT INTO contacts(email,focus_override,last_seen_at) VALUES ('cc@example.test',0,110);"#,
+                )?;
             }
         }
         let store = MailStore::open(file.path())?;
         let db = store.read_db()?;
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
-            3
+            4
         );
         for name in [
             "idx_mf_folder_msg",
@@ -75,12 +96,43 @@ fn v1_and_v2_migrate_indexes_and_repair_legacy_folder_counts() -> StoreResult<()
         }
         let edit_version: i64 =
             db.query_row("SELECT edit_version FROM drafts", [], |r| r.get(0))?;
-        assert_eq!(edit_version, if version == 2 { 7 } else { 0 });
+        assert_eq!(edit_version, if version >= 2 { 7 } else { 0 });
         drop(db);
         assert_eq!(store.message(1)?.unwrap().subject, "Saved message");
         assert_eq!(store.draft(1)?.unwrap().body_html, "<p>Saved draft</p>");
         assert_eq!(store.folder(1)?.unwrap().total_count, 1);
         assert_eq!(store.unified_unread_counts()?.inbox, 1);
+        if version == 3 {
+            let contact = store.contact("history@example.test")?.unwrap();
+            assert_eq!(contact.email, "history@example.test");
+            assert_eq!(contact.last_seen_at, 120);
+            assert!(contact.has_replied);
+            assert!(store.contact("cc@example.test")?.unwrap().has_replied);
+            assert!(store.contact("inbox-only@example.test")?.is_none());
+            assert!(store.message(1)?.unwrap().is_focused);
+            assert!(!store.message(2)?.unwrap().is_focused);
+            assert_eq!(
+                store.unified_counts(FolderRole::Snoozed)?,
+                FolderCounts {
+                    unread: 1,
+                    total: 1
+                }
+            );
+            store.set_flags(2, true, false)?;
+            assert_eq!(
+                store.unified_counts(FolderRole::Snoozed)?,
+                FolderCounts {
+                    unread: 0,
+                    total: 1
+                }
+            );
+            store.set_flags(2, false, false)?;
+            store.delete_account("legacy")?;
+            assert_eq!(
+                store.unified_counts(FolderRole::Snoozed)?,
+                FolderCounts::default()
+            );
+        }
     }
     Ok(())
 }
@@ -99,10 +151,10 @@ fn seventy_thousand_message_keyset_plans_and_latency() -> StoreResult<()> {
     store.write(|db| {
         db.execute_batch(
             "WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM ids WHERE n < 70000)
-             INSERT INTO messages(id,account_id,gmail_id,thread_key,received_at,is_read)
+             INSERT INTO messages(id,account_id,gmail_id,thread_key,received_at,is_read,is_focused)
              SELECT n, CASE WHEN n%7 < 5 THEN 'gmail' ELSE 'imap' END,
                     CASE WHEN n%7 < 5 THEN CAST(n AS TEXT) END, 'thread',
-                    CASE WHEN n=70000 THEN 9223372036854775807 ELSE (n-1)/8 END, n%5 != 0
+                    CASE WHEN n=70000 THEN 9223372036854775807 ELSE (n-1)/8 END, n%5 != 0, n%2
              FROM ids;",
         )?;
         db.execute(
@@ -272,6 +324,54 @@ fn seventy_thousand_message_keyset_plans_and_latency() -> StoreResult<()> {
         counts.archive
     );
     measure_counts(&store, "55k unread with duplicate IMAP Archive", counts)?;
+    store.execute("UPDATE messages SET snooze_woke_at=20000 WHERE id=1", [])?;
+    for (page_no, cursor) in [(1, None), (500, deep_cursor)] {
+        let page = measure_page(
+            &store,
+            "Inbox with woken mail",
+            None,
+            Some(FolderRole::Inbox),
+            0,
+            cursor,
+            page_no,
+        )?;
+        if page_no == 1 {
+            assert_eq!(page.items[1].id, 1);
+            assert_eq!(page.items[1].received_at, 0);
+        }
+    }
+    store.execute(
+        "UPDATE messages SET snooze_woke_at=20001-id WHERE id IN (1,2)",
+        [],
+    )?;
+    for (label, focused, woken_id) in [
+        ("Focused inbox with woken mail", true, 1),
+        ("Other inbox with woken mail", false, 2),
+    ] {
+        let filter = MessageListFilters {
+            focused: Some(focused),
+            ..Default::default()
+        };
+        for (page_no, cursor) in [(1, None), (500, deep_cursor)] {
+            let page = measure_page(
+                &store,
+                label,
+                None,
+                Some(FolderRole::Inbox),
+                filter,
+                cursor,
+                page_no,
+            )?;
+            assert!(
+                page.items
+                    .iter()
+                    .all(|message| message.is_focused == focused)
+            );
+            if page_no == 1 {
+                assert!(page.items.iter().any(|message| message.id == woken_id));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -289,12 +389,12 @@ fn median<T>(mut run: impl FnMut() -> StoreResult<T>) -> StoreResult<(Duration, 
     Ok((times[times.len() / 2], result))
 }
 
-fn measure_page(
+fn measure_page<'a>(
     store: &MailStore,
     label: &str,
     folder: Option<i64>,
     role: Option<FolderRole>,
-    filter: u8,
+    filter: impl Into<MessageListFilters<'a>> + Copy,
     cursor: Option<MessagePageCursor>,
     page_no: usize,
 ) -> StoreResult<MessagePageResult> {
@@ -329,6 +429,10 @@ fn measure_page(
     );
     let (index, step_budget) = match label {
         "Gmail inbox" | "IMAP inbox" | "Unified inbox" => ("idx_messages_received_id", 4_000),
+        "Inbox with woken mail" => ("idx_messages_received_id", 4_000),
+        "Focused inbox with woken mail" | "Other inbox with woken mail" => {
+            ("idx_messages_focus_received_id", 4_000)
+        }
         "Small trash" | "Unified Trash" | "Unified Junk" => ("idx_mf_folder_msg", 1_000),
         "1,500 older messages" => ("idx_mf_folder_msg", 65_000),
         "Gmail Unread" => ("idx_messages_unread_received_id", 1_000),
@@ -344,7 +448,10 @@ fn measure_page(
         "{label} page {page_no}: {steps} VM steps"
     );
     assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
-    if index == "idx_messages_received_id" {
+    if matches!(
+        index,
+        "idx_messages_received_id" | "idx_messages_focus_received_id"
+    ) {
         assert!(
             !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:?}"
@@ -352,10 +459,17 @@ fn measure_page(
         if cursor.is_some() {
             assert!(
                 plan.iter()
-                    .any(|step| step.starts_with("SEARCH m") && step.contains("(received_at<")),
+                    .any(|step| step.starts_with("SEARCH m") && step.contains("received_at<")),
                 "{plan:?}"
             );
         }
+    }
+    if label.ends_with("with woken mail") {
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_messages_inbox_sort")),
+            "{plan:?}"
+        );
     }
     Ok(page)
 }

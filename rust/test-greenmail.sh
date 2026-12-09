@@ -24,7 +24,7 @@ SM_TEST_PASSWORD=$(openssl rand -hex 12)
 export SM_TEST_PASSWORD
 container=$(docker run -d -p 127.0.0.1::3025 -p 127.0.0.1::3143 \
     -v "$fixture/server.p12:/home/greenmail/test.p12:ro" \
-    -e "GREENMAIL_OPTS=-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.setup.starttlsenabled -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.tls.keystore.file=/home/greenmail/test.p12 -Dgreenmail.tls.keystore.password=changeit -Dgreenmail.users.login=email -Dgreenmail.users=m1:$SM_TEST_PASSWORD@example.test,m2:$SM_TEST_PASSWORD@example.test,m22:$SM_TEST_PASSWORD@example.test,m23:$SM_TEST_PASSWORD@example.test,m23bcc:$SM_TEST_PASSWORD@example.test,m23draft:$SM_TEST_PASSWORD@example.test,m23notify:$SM_TEST_PASSWORD@example.test,m23sent:$SM_TEST_PASSWORD@example.test" \
+    -e "GREENMAIL_OPTS=-Dgreenmail.setup.test.smtp -Dgreenmail.setup.test.imap -Dgreenmail.setup.starttlsenabled -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.tls.keystore.file=/home/greenmail/test.p12 -Dgreenmail.tls.keystore.password=changeit -Dgreenmail.users.login=email -Dgreenmail.users=m1:$SM_TEST_PASSWORD@example.test,m2:$SM_TEST_PASSWORD@example.test,m22:$SM_TEST_PASSWORD@example.test,m23:$SM_TEST_PASSWORD@example.test,m23bcc:$SM_TEST_PASSWORD@example.test,m23draft:$SM_TEST_PASSWORD@example.test,m23notify:$SM_TEST_PASSWORD@example.test,m23sent:$SM_TEST_PASSWORD@example.test,m31:$SM_TEST_PASSWORD@example.test" \
     greenmail/standalone:2.1.17)
 SM_TEST_SMTP=$(docker port "$container" 3025/tcp | cut -d: -f2)
 SM_TEST_IMAP=$(docker port "$container" 3143/tcp | cut -d: -f2)

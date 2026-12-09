@@ -14,7 +14,8 @@ use simplemail_core::{
     provider::{
         DraftUploadOutcome, FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags, MailProvider,
         MessageLocation, MessageMetadata, MoveOutcome, ProviderError, ProviderFuture,
-        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, SendOutcome,
+        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, SNOOZED_FOLDER,
+        SendOutcome,
     },
     sync::SYNC_WINDOW,
 };
@@ -293,6 +294,7 @@ fn folder_info(
     let leaf = delimiter
         .and_then(|d| display_name.rsplit_once(d))
         .map_or(display_name.as_str(), |(_, leaf)| leaf);
+    let archive_name = under_inbox(&display_name, delimiter);
     let fallback = match leaf.to_lowercase().as_str() {
         "inbox" | "收件箱" | "受信トレイ" | "posteingang" => Some(FolderRole::Inbox),
         "sent" | "sent mail" | "sent messages" | "sent items" | "已发送" | "已发送邮件"
@@ -305,7 +307,9 @@ fn folder_info(
         "spam" | "junk" | "junk e-mail" | "垃圾邮件" | "垃圾箱" | "迷惑メール" => {
             Some(FolderRole::Junk)
         }
-        "archive" | "archives" | "存档" | "归档" | "アーカイブ" | "archiv" => {
+        "archive" | "archives" | "存档" | "归档"
+            if !delimiter.is_some_and(|d| archive_name.contains(d)) =>
+        {
             Some(FolderRole::Archive)
         }
         "starred" | "flagged" | "星标邮件" => Some(FolderRole::Starred),
@@ -324,12 +328,24 @@ fn folder_info(
         }
         _ => None,
     });
+    let snoozed_name = SNOOZED_FOLDER.replace('/', delimiter.unwrap_or("/"));
     RemoteFolder {
         remote_name: name.into(),
         display_name,
-        role: special.or(fallback),
+        role: if under_inbox(name, delimiter) == snoozed_name {
+            Some(FolderRole::Snoozed)
+        } else {
+            special.or(fallback)
+        },
         delimiter: delimiter.map(str::to_owned),
     }
+}
+
+fn under_inbox<'a>(name: &'a str, delimiter: Option<&str>) -> &'a str {
+    delimiter
+        .and_then(|d| name.split_once(d))
+        .filter(|(parent, _)| parent.eq_ignore_ascii_case("INBOX"))
+        .map_or(name, |(_, child)| child)
 }
 
 async fn list_folders(session: &mut ImapSession) -> ProviderResult<Vec<RemoteFolder>> {
@@ -344,28 +360,50 @@ async fn list_folders(session: &mut ImapSession) -> ProviderResult<Vec<RemoteFol
     list_mailboxes(session, "LIST \"\" \"*\"").await
 }
 
-async fn list_mailboxes(
-    session: &mut ImapSession,
+async fn list_mailboxes<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
     command: &str,
 ) -> ProviderResult<Vec<RemoteFolder>> {
     let mut folders = Vec::new();
+    let mut archive_priority = 0;
     read_command(session, command, None, |response| {
         if let Response::MailboxData(MailboxDatum::List(data)) = response
             && !data.name_attributes.contains(&NameAttribute::NoSelect)
         {
-            folders.push(folder_info(
-                &data.name,
-                data.delimiter.as_deref(),
-                &data.name_attributes,
-            ));
+            let mut folder =
+                folder_info(&data.name, data.delimiter.as_deref(), &data.name_attributes);
+            if folder.role == Some(FolderRole::Archive) {
+                let priority = if data.name_attributes.contains(&NameAttribute::Archive) {
+                    3
+                } else if under_inbox(&data.name, data.delimiter.as_deref()) == data.name {
+                    2
+                } else {
+                    1
+                };
+                if priority > archive_priority {
+                    for prior in &mut folders {
+                        demote_archive(prior);
+                    }
+                    archive_priority = priority;
+                } else if priority < archive_priority {
+                    demote_archive(&mut folder);
+                }
+            }
+            folders.push(folder);
         }
     })
     .await?;
     Ok(folders)
 }
 
-const RICH_FETCH: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)])";
-const HEADER_FETCH: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)])";
+fn demote_archive(folder: &mut RemoteFolder) {
+    if folder.role == Some(FolderRole::Archive) {
+        folder.role = None;
+    }
+}
+
+const RICH_FETCH: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE PRECEDENCE)])";
+const HEADER_FETCH: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE PRECEDENCE)])";
 
 // The async-imap FETCH/SEARCH streams stop at the tag without exposing its status.
 async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -1244,6 +1282,32 @@ impl MailProvider for ImapProvider {
         }))
     }
 
+    fn ensure_snoozed_folder(&self) -> ProviderFuture<'_, RemoteFolder> {
+        Box::pin(self.with_session(|session| {
+            Box::pin(async move {
+                let folders = list_folders(session).await?;
+                let is_snoozed = |folder: &RemoteFolder| folder.role == Some(FolderRole::Snoozed);
+                if let Some(folder) = folders.iter().find(|folder| is_snoozed(folder)) {
+                    return Ok(folder.clone());
+                }
+                let (name, delimiter) =
+                    simplemail_core::provider::imap_personal_folder_name(&folders, SNOOZED_FOLDER);
+                match session.create(&name).await.map_err(protocol_error) {
+                    Ok(()) => Ok(folder_info(&name, Some(delimiter), &[])),
+                    Err(error @ ProviderError::Permanent(_)) => {
+                        // A second client may have created the mailbox after LIST.
+                        list_folders(session)
+                            .await?
+                            .into_iter()
+                            .find(is_snoozed)
+                            .ok_or(error)
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+        }))
+    }
+
     fn fetch_raw_message<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
         let loc = loc.clone();
         Box::pin(self.with_session_timeout(BULK_TIMEOUT, |session| {
@@ -1379,6 +1443,62 @@ mod tests {
             "CAPABILITY".into(),
             "* CAPABILITY IMAP4rev1 CONDSTORE\r\n".into(),
         )
+    }
+
+    #[tokio::test]
+    async fn archive_special_use_takes_priority_over_names_and_snoozed_uses_delimiter()
+    -> crate::Result<()> {
+        for name in [
+            "Archive",
+            "aRCHIVE",
+            "Archives",
+            "存档",
+            "归档",
+            "INBOX/Archive",
+        ] {
+            assert_eq!(
+                folder_info(name, Some("/"), &[]).role,
+                Some(FolderRole::Archive)
+            );
+        }
+        for name in ["Clients/Archive", "INBOX/Clients/Archive"] {
+            assert_eq!(folder_info(name, Some("/"), &[]).role, None);
+        }
+        for (names, snoozed, archive) in [
+            (["INBOX", "Sent"], "SimpleMail.Snoozed", "Archive"),
+            (
+                ["INBOX", "INBOX.Sent"],
+                "INBOX.SimpleMail.Snoozed",
+                "INBOX.Archive",
+            ),
+        ] {
+            let folders = names.map(|name| folder_info(name, Some("."), &[]));
+            let personal = simplemail_core::provider::imap_personal_folder_name;
+            assert_eq!(personal(&folders, SNOOZED_FOLDER), (snoozed.into(), "."));
+            assert_eq!(personal(&folders, "Archive"), (archive.into(), "."));
+            assert_eq!(
+                folder_info(snoozed, Some("."), &[]).role,
+                Some(FolderRole::Snoozed)
+            );
+        }
+        let command = "LIST \"\" \"*\" RETURN (SPECIAL-USE)";
+        let responses = "* LIST () \".\" \"Archive\"\r\n\
+            * LIST (\\Archive) \".\" \"All Old Mail\"\r\n\
+            * LIST () \".\" \"Imported.ARCHIVE\"\r\n\
+            * LIST () \".\" \"SimpleMail.Snoozed\"\r\n";
+        let (mut client, server) = scripted(vec![(command.into(), responses.into())]).await;
+        let folders = list_mailboxes(&mut client, command).await?;
+        assert_eq!(
+            folders
+                .iter()
+                .filter(|f| f.role == Some(FolderRole::Archive))
+                .map(|f| f.remote_name.as_str())
+                .collect::<Vec<_>>(),
+            ["All Old Mail"]
+        );
+        assert_eq!(folders[3].role, Some(FolderRole::Snoozed));
+        server.await?;
+        Ok(())
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ use std::{
 use serde_json::{Value, json};
 use simplemail_core::{
     provider::{FolderRole, GmailMessage, MailEvent, MessageMetadata, RemoteFolder},
+    snooze::SnoozeScheduler,
     store::{Account, Contact, MailStore, StoreResult},
 };
 use simplemail_notify::*;
@@ -61,6 +62,102 @@ impl Drop for Tmp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[tokio::test]
+async fn overdue_snooze_wakes_at_startup_and_notification_is_claimed_once_across_restarts()
+-> StoreResult<()> {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let path = std::env::temp_dir().join(format!(
+        "simplemail-snooze-{}-{}",
+        std::process::id(),
+        time.as_nanos()
+    ));
+    fs::create_dir(&path)?;
+    let work = Tmp(path);
+    let db = work.0.join("snooze.sqlite");
+    let wake_at = time.as_secs() as i64 + 2;
+    let message_id = {
+        let store = MailStore::open(&db)?;
+        store.insert_account(&Account {
+            id: "test".into(),
+            email: "test@example.test".into(),
+            transport: "gmail_api".into(),
+            keychain_ref: "test/key".into(),
+            ..Default::default()
+        })?;
+        store.upsert_folder(
+            "test",
+            &RemoteFolder {
+                remote_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                role: Some(FolderRole::Inbox),
+                delimiter: None,
+            },
+        )?;
+        let id = fixture(&store, "old", "sender@example.test", true)?;
+        store.set_notified_at(id, Some(1))?;
+        store.snooze_message(id, wake_at)?;
+        assert_eq!(store.unified_counts(FolderRole::Inbox)?.total, 0);
+        assert_eq!(store.unified_counts(FolderRole::Snoozed)?.total, 1);
+        store.upsert_gmail_message(
+            "test",
+            &GmailMessage {
+                id: "newer".into(),
+                labels: vec!["INBOX".into()],
+                metadata: MessageMetadata {
+                    received_at: 100,
+                    ..Default::default()
+                },
+            },
+        )?;
+        id
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    {
+        let store = Arc::new(MailStore::open(&db)?);
+        let (events, mut rx) = tokio::sync::broadcast::channel(8);
+        let scheduler = SnoozeScheduler::new(store.clone(), Arc::new(events));
+        let (cancel, stop) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move { scheduler.run_until(stop).await });
+        let event = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await??;
+        assert_eq!(
+            event,
+            MailEvent::NewMessages {
+                account_id: "test".into(),
+                message_ids: vec![message_id]
+            }
+        );
+        let first = store.list_messages_page(None, Some(FolderRole::Inbox), 0, None, 1)?;
+        assert_eq!(first.items[0].id, message_id);
+        assert_eq!(first.items[0].received_at, 0);
+        assert!(!first.items[0].is_read);
+        let second =
+            store.list_messages_page(None, Some(FolderRole::Inbox), 0, first.next_cursor, 1)?;
+        assert_eq!(second.items[0].gmail_id.as_deref(), Some("newer"));
+        assert!(store.list_snoozed_messages(10, 0)?.is_empty());
+        cancel.send(true)?;
+        task.await?;
+    }
+    let system = Arc::new(System::default());
+    let dispatcher = NotificationDispatcher::new(system.clone());
+    let config = NotificationSettings {
+        system_enabled: true,
+        ..Default::default()
+    };
+    for expected in [1, 0] {
+        let store = Arc::new(MailStore::open(&db)?);
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let scheduler = SnoozeScheduler::new(store.clone(), Arc::new(events));
+        assert_eq!(scheduler.process_due_once()?, 0);
+        assert_eq!(store.unnotified_snooze_wakeups()?.len(), expected);
+        let report = dispatcher
+            .handle_new_messages(&store, "test", &[message_id], &config, None, 600)
+            .await?;
+        assert_eq!(report.system_delivered, expected);
+    }
+    assert_eq!(system.delivered.lock().unwrap().len(), 1);
+    Ok(())
 }
 
 #[tokio::test]

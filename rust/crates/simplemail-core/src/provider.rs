@@ -121,6 +121,7 @@ pub struct MessageMetadata {
     pub is_read: bool,
     pub is_starred: bool,
     pub has_attachments: bool,
+    pub is_bulk: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -304,6 +305,45 @@ pub trait MailProvider: Send + Sync {
     fn create_folder<'a>(&'a self, _remote_name: &'a str) -> ProviderFuture<'a, RemoteFolder> {
         unsupported()
     }
+    fn ensure_snoozed_folder(&self) -> ProviderFuture<'_, RemoteFolder> {
+        unsupported()
+    }
+    fn snooze_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        snoozed: &'a str,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        self.move_message(loc, snoozed)
+    }
+    fn move_snoozed_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        _snoozed: &'a str,
+        destination: &'a str,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        self.move_message(loc, destination)
+    }
+    fn unsnooze_message<'a>(
+        &'a self,
+        loc: &'a MessageLocation,
+        inbox: &'a str,
+        _snoozed: Option<&'a str>,
+        mark_unread: bool,
+    ) -> ProviderFuture<'a, MoveOutcome> {
+        Box::pin(async move {
+            if mark_unread {
+                self.set_read(loc, false).await?;
+            }
+            if loc
+                .locations
+                .iter()
+                .any(|location| location.folder == inbox)
+            {
+                return Ok(MoveOutcome::default());
+            }
+            self.move_message(loc, inbox).await
+        })
+    }
     fn fetch_raw_message<'a>(&'a self, _loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
         unsupported()
     }
@@ -352,6 +392,35 @@ pub trait MailProvider: Send + Sync {
 }
 
 pub const GMAIL_ARCHIVE: &str = "simplemail:archive";
+pub const SNOOZED_FOLDER: &str = "SimpleMail/Snoozed";
+
+pub fn imap_personal_folder_name<'a>(folders: &'a [RemoteFolder], name: &str) -> (String, &'a str) {
+    let delimiter = folders
+        .iter()
+        .find(|f| f.remote_name.eq_ignore_ascii_case("INBOX"))
+        .and_then(|f| f.delimiter.as_deref())
+        .or_else(|| folders.iter().find_map(|f| f.delimiter.as_deref()))
+        .unwrap_or("/");
+    let mut folders = folders
+        .iter()
+        .filter(|f| !f.remote_name.eq_ignore_ascii_case("INBOX"))
+        .peekable();
+    let inbox_namespace = folders.peek().is_some()
+        && folders.all(|f| {
+            f.remote_name
+                .split_once(delimiter)
+                .is_some_and(|(parent, _)| parent.eq_ignore_ascii_case("INBOX"))
+        });
+    let path = name.replace('/', delimiter);
+    (
+        if inbox_namespace {
+            format!("INBOX{delimiter}{path}")
+        } else {
+            path
+        },
+        delimiter,
+    )
+}
 
 pub fn gmail_in_archive(labels: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
     !labels.into_iter().any(|label| {

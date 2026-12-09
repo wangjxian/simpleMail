@@ -484,6 +484,8 @@ async fn outbox_sends_new_mail_and_reply_from_a_saved_draft() -> StoreResult<()>
         runner.tick().await?;
         assert_eq!(store.outbox_item(item.id)?.unwrap().state, "sent");
         assert!(store.draft(draft.id)?.is_none());
+        assert!(store.contact("reader@example.test")?.unwrap().has_replied);
+        assert!(store.contact("secret@example.test")?.unwrap().has_replied);
     }
     assert_eq!(server.send_count.load(Ordering::SeqCst), 2);
     let mut invalid = payload();
@@ -492,6 +494,32 @@ async fn outbox_sends_new_mail_and_reply_from_a_saved_draft() -> StoreResult<()>
     invalid.in_reply_to = None;
     invalid.references_hdr = Some("parent@example.test\r\nBcc: injected@example.test".into());
     assert!(compose_message(&invalid, false).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn contact_write_failure_does_not_undo_an_accepted_send() -> StoreResult<()> {
+    let temp = TestDir::new()?;
+    let store = MailStore::open_in_memory()?;
+    store.insert_account(&account("test", "imap"))?;
+    store.write_db()?.execute_batch(
+        "CREATE TRIGGER reject_contact BEFORE INSERT ON contacts BEGIN SELECT RAISE(ROLLBACK,'contact write failure'); END;",
+    )?;
+    let server = Arc::new(Server::default());
+    let (events, _) = broadcast::channel(16);
+    let runner = OutboxRunner::new(
+        store.clone(),
+        LocalCache::new(&temp.0).await?,
+        "test".into(),
+        server.clone(),
+        Arc::new(events),
+    );
+    let item = runner.enqueue_send(None, payload(), 0).await?;
+    runner.tick().await?;
+    runner.tick().await?;
+    assert_eq!(store.outbox_item(item.id)?.unwrap().state, "sent");
+    assert_eq!(server.send_count.load(Ordering::SeqCst), 1);
+    assert!(store.contacts()?.is_empty());
     Ok(())
 }
 

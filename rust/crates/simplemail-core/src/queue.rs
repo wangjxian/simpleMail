@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -6,18 +7,19 @@ use std::{
 use futures_util::{StreamExt, stream};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 
 use crate::{
     provider::{
-        EventSink, GMAIL_ARCHIVE, MAX_GMAIL_RETRY_AFTER, MailEvent, MailProvider, MessageMetadata,
-        MoveOutcome, ProviderError, ProviderResult, RemoteLocation, RemoteMessageState, ToastLevel,
-        backoff, cancelled, gmail_in_archive, gmail_move_source,
+        EventSink, FolderRole, GMAIL_ARCHIVE, MAX_GMAIL_RETRY_AFTER, MailEvent, MailProvider,
+        MessageMetadata, MoveOutcome, ProviderError, ProviderResult, RemoteLocation,
+        RemoteMessageState, ToastLevel, backoff, cancelled, gmail_in_archive, gmail_move_source,
+        imap_personal_folder_name,
     },
     store::{
         CachedFolder, CachedMessage, MailStore, StoreResult, folder_by_id, folder_by_remote,
-        locations, merge_imap_uid, message_by_id, now, one, recount_account, replace_state, rows,
-        uid_in_epoch,
+        folder_by_role, locations, merge_imap_uid, message_by_id, now, one, recount_account,
+        replace_state, rows, uid_in_epoch, upsert_folder,
     },
 };
 
@@ -31,9 +33,18 @@ pub enum Operation {
     Move { to_folder_id: i64 },
     Archive { to_folder_id: Option<i64> },
     Trash { to_folder_id: Option<i64> },
+    Snooze { wake_at: i64, return_folder_id: i64 },
+    Unsnooze { return_folder_id: i64 },
 }
 
 impl Operation {
+    fn changes_folder(self) -> bool {
+        matches!(
+            self,
+            Self::Move { .. } | Self::Trash { .. } | Self::Archive { .. }
+        )
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::MarkRead => "mark_read",
@@ -43,6 +54,8 @@ impl Operation {
             Self::Move { .. } => "move",
             Self::Archive { .. } => "archive",
             Self::Trash { .. } => "trash",
+            Self::Snooze { .. } => "snooze",
+            Self::Unsnooze { .. } => "unsnooze",
         }
     }
 
@@ -65,6 +78,53 @@ impl Operation {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArchiveError {
+    FolderMissing { account_id: String },
+    Disabled { account_id: String },
+}
+
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FolderMissing { account_id } => write!(
+                f,
+                "Create Archive or disable archiving for account {account_id}"
+            ),
+            Self::Disabled { account_id } => {
+                write!(f, "Archiving is disabled for account {account_id}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArchiveError {}
+
+fn archive_operation(db: &Connection, account: &str) -> StoreResult<Operation> {
+    let (transport, mode): (String, String) = db.query_row(
+        "SELECT transport,archive_mode FROM accounts WHERE id=?1",
+        [account],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if transport == "gmail_api" {
+        return Ok(Operation::Archive { to_folder_id: None });
+    }
+    if mode == "disabled" {
+        return Err(ArchiveError::Disabled {
+            account_id: account.into(),
+        }
+        .into());
+    }
+    let archive = folder_by_role(db, account, FolderRole::Archive)?.ok_or_else(|| {
+        ArchiveError::FolderMissing {
+            account_id: account.into(),
+        }
+    })?;
+    Ok(Operation::Archive {
+        to_folder_id: Some(archive.id),
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Payload {
     #[serde(flatten)]
@@ -74,6 +134,8 @@ struct Payload {
     remote: Option<RemoteMessageState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     completion: Option<Completion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wake_unread: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -165,6 +227,8 @@ fn predict(
     gmail: bool,
     op: Operation,
     folder: Option<&CachedFolder>,
+    snoozed: Option<&CachedFolder>,
+    wake_unread: bool,
     outcome: MoveOutcome,
 ) {
     if let Some((read_flag, value)) = op.flag() {
@@ -181,7 +245,23 @@ fn predict(
         }
         return;
     }
+    if matches!(op, Operation::Unsnooze { .. }) && wake_unread {
+        state.is_read = false;
+        if gmail {
+            set_label(state, "UNREAD", true);
+        }
+    }
     if gmail {
+        let was_snoozed = op.changes_folder()
+            && snoozed.is_some_and(|folder| {
+                state
+                    .locations
+                    .iter()
+                    .any(|loc| loc.folder == folder.remote_name)
+            });
+        if let Some(folder) = snoozed.filter(|_| was_snoozed) {
+            set_label(state, &folder.remote_name, false);
+        }
         match op {
             Operation::Archive { .. } => set_label(state, "INBOX", false),
             Operation::Trash { .. } => {
@@ -198,14 +278,15 @@ fn predict(
                             .retain(|loc| !matches!(loc.folder.as_str(), "INBOX" | "SPAM"));
                         set_label(state, "TRASH", true);
                     } else if folder.remote_name != GMAIL_ARCHIVE {
-                        if let Some(source) = gmail_move_source(
-                            state
-                                .locations
-                                .iter()
-                                .map(|loc| loc.folder.as_str())
-                                .filter(|name| *name != folder.remote_name),
-                        )
-                        .map(str::to_owned)
+                        if !was_snoozed
+                            && let Some(source) = gmail_move_source(
+                                state
+                                    .locations
+                                    .iter()
+                                    .map(|loc| loc.folder.as_str())
+                                    .filter(|name| *name != folder.remote_name),
+                            )
+                            .map(str::to_owned)
                         {
                             set_label(state, &source, false);
                         }
@@ -215,9 +296,22 @@ fn predict(
                     }
                 }
             }
+            Operation::Snooze { .. } => {
+                set_label(state, "INBOX", false);
+                if let Some(folder) = snoozed {
+                    set_label(state, &folder.remote_name, true);
+                }
+            }
+            Operation::Unsnooze { .. } => {
+                if let Some(folder) = snoozed {
+                    set_label(state, &folder.remote_name, false);
+                }
+                set_label(state, "INBOX", true);
+            }
             _ => {}
         }
-        let archive = gmail_in_archive(state.locations.iter().map(|loc| &loc.folder));
+        let archive = !matches!(op, Operation::Snooze { .. })
+            && gmail_in_archive(state.locations.iter().map(|loc| &loc.folder));
         set_label(state, GMAIL_ARCHIVE, archive);
     } else if let Some(folder) = folder
         && !state
@@ -236,6 +330,50 @@ fn predict(
                 outcome.new_uid
             },
         );
+    } else if folder.is_none() && matches!(op, Operation::Snooze { .. }) {
+        state.locations.clear();
+    }
+}
+
+pub(crate) fn inbox_target(
+    db: &Connection,
+    account: &str,
+    preferred: Option<i64>,
+) -> StoreResult<Option<CachedFolder>> {
+    if let Some(id) = preferred
+        && let Some(folder) = folder_by_id(db, id)?.filter(|f| f.account_id == account)
+    {
+        return Ok(Some(folder));
+    }
+    folder_by_role(db, account, FolderRole::Inbox)
+}
+
+struct Destinations {
+    target: Option<CachedFolder>,
+    snoozed: Option<CachedFolder>,
+}
+
+impl Destinations {
+    fn resolve(db: &Connection, account: &str, op: Operation) -> StoreResult<Self> {
+        let snoozed = if op.changes_folder()
+            || matches!(op, Operation::Snooze { .. } | Operation::Unsnooze { .. })
+        {
+            folder_by_role(db, account, FolderRole::Snoozed)?
+        } else {
+            None
+        };
+        let target = match op {
+            Operation::Snooze { .. } => snoozed.clone(),
+            Operation::Unsnooze { return_folder_id } => {
+                inbox_target(db, account, Some(return_folder_id))?
+            }
+            _ => op
+                .target()
+                .map(|id| folder_by_id(db, id))
+                .transpose()?
+                .flatten(),
+        };
+        Ok(Self { target, snoozed })
     }
 }
 
@@ -261,18 +399,14 @@ fn project(
         ) {
             continue;
         }
-        let destination = entry
-            .op
-            .operation
-            .target()
-            .map(|id| folder_by_id(db, id))
-            .transpose()?
-            .flatten();
+        let destination = Destinations::resolve(db, &message.account_id, entry.op.operation)?;
         predict(
             &mut remote,
             message.gmail_id.is_some(),
             entry.op.operation,
-            destination.as_ref(),
+            destination.target.as_ref(),
+            destination.snoozed.as_ref(),
+            entry.payload.wake_unread,
             MoveOutcome::default(),
         );
     }
@@ -281,7 +415,7 @@ fn project(
         "UPDATE messages SET needs_relocate=?2 WHERE id=?1",
         params![message.id, needs_relocate],
     )?;
-    recount_account(db, &message.account_id)
+    Ok(())
 }
 
 pub(crate) fn record_synced_state(
@@ -306,6 +440,7 @@ pub(crate) fn record_synced_state(
         let state = remote.clone();
         save_payload(db, head.op.id, &head.payload)?;
         project(db, &msg, state)?;
+        recount_account(db, &msg.account_id)?;
     }
     Ok(())
 }
@@ -332,91 +467,134 @@ impl MailStore {
         )?)
     }
 
+    pub fn archive_operation(&self, account: &str) -> StoreResult<Operation> {
+        archive_operation(&*self.read_db()?, account)
+    }
+
     fn enqueue(&self, account: &str, id: i64, op: Operation) -> StoreResult<()> {
         self.write(|db| {
             let message = message_by_id(db, id)?
                 .filter(|m| m.account_id == account)
                 .ok_or("unknown message for account")?;
-            if let Some(id) = op.target() {
-                folder_by_id(db, id)?
-                    .filter(|f| f.account_id == account)
-                    .ok_or("target folder belongs to a different account or was removed")?;
-            } else if message.gmail_id.is_none() && op.flag().is_none() {
-                return Err("an IMAP move requires a target folder".into());
-            }
-            let existing = entries(db, message.id)?;
-            let remote = match existing.first() {
-                Some(first) => first
-                    .payload
-                    .remote
-                    .clone()
-                    .ok_or("missing confirmed queue location")?,
-                None => RemoteMessageState {
-                    is_read: message.is_read,
-                    is_starred: message.is_starred,
-                    locations: locations(db, id)?,
-                },
-            };
-            let mut insert = true;
-            if let Some((read_flag, value)) = op.flag()
-                && let Some(previous) = existing.iter().rev().find(|e| {
-                    e.op.operation
-                        .flag()
-                        .is_some_and(|(read, _)| read == read_flag)
-                })
-                && previous.op.state == "queued"
-                && previous.op.retry_count == 0
-                && previous.payload.completion.is_none()
-            {
-                insert = false;
-                if previous.op.operation.flag() != Some((read_flag, value)) {
-                    db.execute("DELETE FROM pending_ops WHERE id=?1", [previous.op.id])?;
-                    // Cancellation returns to confirmed state unless an earlier intent is still outstanding.
-                    let effective = entries(db, id)?
-                        .into_iter()
-                        .rev()
-                        .find_map(|e| {
-                            e.op.operation
-                                .flag()
-                                .filter(|(read, _)| *read == read_flag)
-                                .map(|(_, value)| value)
-                        })
-                        .unwrap_or(if read_flag {
-                            remote.is_read
-                        } else {
-                            remote.is_starred
-                        });
-                    insert = effective != value;
-                }
-            }
-            if insert {
-                let payload = Payload {
-                    operation: op,
-                    remote: None,
-                    completion: None,
-                };
-                db.execute(
-                    "INSERT INTO pending_ops(account_id,message_id,op_type,payload_json,created_at)
-                            VALUES (?1,?2,?3,?4,?5)",
-                    params![
-                        account,
-                        id,
-                        op.name(),
-                        serde_json::to_string(&payload)?,
-                        now()
-                    ],
-                )?;
-            }
-            if let Some(mut head) = entries(db, id)?.into_iter().next()
-                && head.payload.remote.is_none()
-            {
-                head.payload.remote = Some(remote.clone());
-                save_payload(db, head.op.id, &head.payload)?;
-            }
-            project(db, &message, remote)?;
-            Ok(())
+            enqueue_operation(db, &message, op, false)?;
+            recount_account(db, account)
         })
     }
+}
+
+pub(crate) fn enqueue_operation(
+    db: &Connection,
+    message: &CachedMessage,
+    op: Operation,
+    wake_unread: bool,
+) -> StoreResult<()> {
+    let id = message.id;
+    let account = message.account_id.as_str();
+    let op = if matches!(op, Operation::Archive { .. }) {
+        archive_operation(db, account)?
+    } else {
+        op
+    };
+    if let Some(id) = op.target() {
+        folder_by_id(db, id)?
+            .filter(|f| f.account_id == account)
+            .ok_or("target folder belongs to a different account or was removed")?;
+    } else if message.gmail_id.is_none()
+        && matches!(op, Operation::Archive { .. } | Operation::Trash { .. })
+    {
+        return Err("an IMAP move requires a target folder".into());
+    }
+    let existing = entries(db, message.id)?;
+    let remote = match existing.first() {
+        Some(first) => first
+            .payload
+            .remote
+            .clone()
+            .ok_or("missing confirmed queue location")?,
+        None => RemoteMessageState {
+            is_read: message.is_read,
+            is_starred: message.is_starred,
+            locations: locations(db, id)?,
+        },
+    };
+    if op.changes_folder()
+        && db.execute("DELETE FROM snoozes WHERE message_id=?1", [id])? != 0
+        && let Some(snooze) = existing
+            .iter()
+            .rev()
+            .find(|e| matches!(e.op.operation, Operation::Snooze { .. }))
+        && snooze.op.state == "queued"
+        && snooze.op.retry_count == 0
+        && snooze.payload.completion.is_none()
+    {
+        db.execute("DELETE FROM pending_ops WHERE id=?1", [snooze.op.id])?;
+    }
+    let mut insert = true;
+    if let Some((read_flag, value)) = op.flag()
+        && let Some(previous) = existing.iter().rev().find(|e| {
+            e.op.operation
+                .flag()
+                .is_some_and(|(read, _)| read == read_flag)
+        })
+        && previous.op.state == "queued"
+        && previous.op.retry_count == 0
+        && previous.payload.completion.is_none()
+        && !existing
+            .iter()
+            .any(|entry| entry.op.id > previous.op.id && entry.payload.wake_unread)
+    {
+        insert = false;
+        if previous.op.operation.flag() != Some((read_flag, value)) {
+            db.execute("DELETE FROM pending_ops WHERE id=?1", [previous.op.id])?;
+            // Cancellation returns to confirmed state unless an earlier intent is still outstanding.
+            let effective = entries(db, id)?
+                .into_iter()
+                .rev()
+                .find_map(|e| {
+                    if read_flag && e.payload.wake_unread {
+                        Some(false)
+                    } else {
+                        e.op.operation
+                            .flag()
+                            .filter(|(read, _)| *read == read_flag)
+                            .map(|(_, value)| value)
+                    }
+                })
+                .unwrap_or(if read_flag {
+                    remote.is_read
+                } else {
+                    remote.is_starred
+                });
+            insert = effective != value;
+        }
+    }
+    if insert {
+        let payload = Payload {
+            operation: op,
+            remote: None,
+            completion: None,
+            wake_unread,
+        };
+        db.execute(
+            "INSERT INTO pending_ops(account_id,message_id,op_type,payload_json,created_at)
+                    VALUES (?1,?2,?3,?4,?5)",
+            params![
+                account,
+                id,
+                op.name(),
+                serde_json::to_string(&payload)?,
+                now()
+            ],
+        )?;
+    }
+    if let Some(mut head) = entries(db, id)?.into_iter().next()
+        && head.payload.remote.is_none()
+    {
+        head.payload.remote = Some(remote.clone());
+        save_payload(db, head.op.id, &head.payload)?;
+    }
+    project(db, message, remote)?;
+    Ok(())
 }
 
 // Dropping a drain future must release each SQLite claim along with its connection permit.
@@ -448,7 +626,6 @@ pub struct QueueProcessor {
     account_id: String,
     limit: usize,
     semaphore: Semaphore,
-    wake: Notify,
 }
 
 impl QueueProcessor {
@@ -469,14 +646,115 @@ impl QueueProcessor {
             account_id,
             limit,
             semaphore: Semaphore::new(limit),
-            wake: Notify::new(),
         })
     }
 
     pub fn enqueue_op(&self, message_id: i64, op: Operation) -> StoreResult<()> {
+        if matches!(op, Operation::Snooze { .. } | Operation::Unsnooze { .. }) {
+            return Err("use the snooze or unsnooze command to change the wake schedule".into());
+        }
         self.store.enqueue(&self.account_id, message_id, op)?;
+        self.queue_changed()
+    }
+
+    pub async fn create_archive_and_archive(&self, message_ids: &[i64]) -> StoreResult<()> {
+        let account = self
+            .store
+            .account(&self.account_id)?
+            .ok_or("missing queue account")?;
+        if account.transport == "gmail_api" {
+            return Err("Gmail already supports archiving".into());
+        }
+        let runtime = self.store.runtime(&self.account_id);
+        let _gate = runtime.gate.write().await;
+        for &id in message_ids {
+            self.store
+                .message(id)?
+                .filter(|m| m.account_id == self.account_id)
+                .ok_or("unknown message for account")?;
+        }
+        let folders = self.provider.list_folders().await?;
+        let mut archive = match folders.iter().find(|f| f.role == Some(FolderRole::Archive)) {
+            Some(folder) => folder.clone(),
+            None => {
+                let (name, _) = imap_personal_folder_name(&folders, "Archive");
+                self.provider.create_folder(&name).await?
+            }
+        };
+        archive.role = Some(FolderRole::Archive);
+        self.store.write(|db| {
+            let archive_id = upsert_folder(db, &self.account_id, &archive)?;
+            db.execute(
+                "UPDATE folders SET role=NULL WHERE account_id=?1 AND role='archive' AND id<>?2",
+                params![self.account_id, archive_id],
+            )?;
+            db.execute(
+                "UPDATE accounts SET archive_mode='folder',updated_at=?2 WHERE id=?1",
+                params![self.account_id, now()],
+            )?;
+            for &id in message_ids {
+                let message = message_by_id(db, id)?
+                    .filter(|m| m.account_id == self.account_id)
+                    .ok_or("unknown message for account")?;
+                enqueue_operation(
+                    db,
+                    &message,
+                    Operation::Archive {
+                        to_folder_id: Some(archive_id),
+                    },
+                    false,
+                )?;
+            }
+            recount_account(db, &self.account_id)
+        })?;
+        self.events.emit(MailEvent::FoldersUpdated {
+            account_id: self.account_id.clone(),
+        });
+        self.queue_changed()
+    }
+
+    pub async fn disable_archive(&self) -> StoreResult<()> {
+        let runtime = self.store.runtime(&self.account_id);
+        let _gate = runtime.gate.write().await;
+        let db = self.store.write_db()?;
+        db.execute(
+            "UPDATE accounts SET archive_mode='disabled',updated_at=?2
+             WHERE id=?1 AND transport<>'gmail_api'",
+            params![self.account_id, now()],
+        )?;
+        drop(db);
+        self.events.emit(MailEvent::FoldersUpdated {
+            account_id: self.account_id.clone(),
+        });
+        self.queue_changed()
+    }
+
+    pub fn snooze_message(&self, message_id: i64, wake_at: i64) -> StoreResult<()> {
+        self.require_message(message_id)?;
+        self.store.snooze_message(message_id, wake_at)?;
+        self.changed()
+    }
+
+    pub fn unsnooze_message(&self, message_id: i64, mark_unread: bool) -> StoreResult<()> {
+        self.require_message(message_id)?;
+        self.store.unsnooze_message(message_id, mark_unread)?;
+        self.changed()
+    }
+
+    fn require_message(&self, message_id: i64) -> StoreResult<()> {
+        self.store
+            .message(message_id)?
+            .filter(|m| m.account_id == self.account_id)
+            .ok_or("unknown message for account")?;
+        Ok(())
+    }
+
+    fn queue_changed(&self) -> StoreResult<()> {
+        self.store
+            .runtime(&self.account_id)
+            .queue_wakeup
+            .notify_one();
         self.changed()?;
-        self.wake.notify_one();
         Ok(())
     }
 
@@ -527,7 +805,7 @@ impl QueueProcessor {
             });
             tokio::select! {
                 _ = cancelled(&mut cancel) => break,
-                _ = self.wake.notified() => {},
+                _ = runtime.queue_wakeup.notified() => {},
                 _ = network.changed() => {},
                 _ = tokio::time::sleep(wait) => {},
             }
@@ -596,15 +874,21 @@ impl QueueProcessor {
             .ok_or("missing confirmed queue state")?;
         if payload.completion.is_none() {
             let op = entry.op.operation;
-            let target = op
-                .target()
-                .map(|id| self.store.folder(id))
-                .transpose()?
-                .flatten();
             payload.completion = Some(
-                match self.execute(&message, remote, op, target.as_ref()).await {
-                    Ok(outcome) if message.gmail_id.is_none() => {
-                        predict(remote, false, op, target.as_ref(), outcome);
+                match self
+                    .execute(&message, remote, op, payload.wake_unread)
+                    .await
+                {
+                    Ok((op, destinations, outcome)) if message.gmail_id.is_none() => {
+                        predict(
+                            remote,
+                            false,
+                            op,
+                            destinations.target.as_ref(),
+                            destinations.snoozed.as_ref(),
+                            payload.wake_unread,
+                            outcome,
+                        );
                         Completion::Local
                     }
                     Ok(_) => Completion::Refresh { warning: None },
@@ -621,7 +905,7 @@ impl QueueProcessor {
             save_payload(&db, entry.op.id, &payload)?;
         }
         match payload.completion {
-            Some(Completion::Local) => self.finish(entry.op.id, &message, payload.remote)?,
+            Some(Completion::Local) => self.finish(entry, &message, payload.remote, false)?,
             Some(Completion::Refresh { warning }) => {
                 let loc =
                     message.location(payload.remote.ok_or("missing refresh location")?.locations);
@@ -631,7 +915,7 @@ impl QueueProcessor {
                     Err(ProviderError::AmbiguousMessage(_)) if warning.is_some() => None,
                     Err(error) => return self.retry(&entry.op, &error),
                 };
-                self.finish(entry.op.id, &message, state)?;
+                self.finish(entry, &message, state, warning.is_some())?;
                 if let Some(message) = warning {
                     self.events.emit(MailEvent::Toast {
                         level: ToastLevel::Warning,
@@ -648,11 +932,41 @@ impl QueueProcessor {
         &self,
         message: &CachedMessage,
         remote: &mut RemoteMessageState,
-        op: Operation,
-        target: Option<&CachedFolder>,
-    ) -> ProviderResult<MoveOutcome> {
-        if op.target().is_some() && target.is_none() {
+        mut op: Operation,
+        wake_unread: bool,
+    ) -> ProviderResult<(Operation, Destinations, MoveOutcome)> {
+        let store_error =
+            |e: Box<dyn std::error::Error + Send + Sync>| ProviderError::Other(e.to_string());
+        if matches!(op, Operation::Archive { .. }) {
+            op = self
+                .store
+                .archive_operation(&self.account_id)
+                .map_err(|error| {
+                    if error.is::<ArchiveError>() {
+                        ProviderError::Permanent(error.to_string())
+                    } else {
+                        store_error(error)
+                    }
+                })?;
+        }
+        if matches!(op, Operation::Snooze { .. }) {
+            let folder = self.provider.ensure_snoozed_folder().await?;
+            self.store
+                .upsert_folder(&self.account_id, &folder)
+                .map_err(store_error)?;
+        }
+        let destinations = {
+            let db = self.store.read_db().map_err(store_error)?;
+            Destinations::resolve(&db, &self.account_id, op).map_err(store_error)?
+        };
+        let name = destinations.target.as_ref().map(|f| f.remote_name.as_str());
+        if op.target().is_some() && name.is_none() {
             return Err(ProviderError::Permanent("target folder was removed".into()));
+        }
+        if let Operation::Unsnooze { .. } = op
+            && name.is_none()
+        {
+            return Err(ProviderError::Transient("Inbox is unavailable".into()));
         }
         if message.gmail_id.is_none() {
             for location in remote.locations.iter_mut().filter(|loc| loc.uid.is_none()) {
@@ -676,15 +990,33 @@ impl QueueProcessor {
             } else {
                 self.provider.set_starred(&loc, value).await?;
             }
-            return Ok(MoveOutcome::default());
+            return Ok((op, destinations, MoveOutcome::default()));
         }
-        let name = target.map(|f| f.remote_name.as_str());
+        if message.gmail_id.is_some()
+            && op.changes_folder()
+            && let Some(snoozed) = destinations
+                .snoozed
+                .as_ref()
+                .filter(|folder| loc.locations.iter().any(|l| l.folder == folder.remote_name))
+        {
+            let target = match op {
+                Operation::Archive { .. } => GMAIL_ARCHIVE,
+                Operation::Trash { .. } => "TRASH",
+                _ => name.expect("target checked"),
+            };
+            let outcome = self
+                .provider
+                .move_snoozed_message(&loc, &snoozed.remote_name, target)
+                .await?;
+            return Ok((op, destinations, outcome));
+        }
         if message.gmail_id.is_none()
             && name.is_some_and(|name| loc.locations.iter().any(|l| l.folder == name))
+            && !matches!(op, Operation::Unsnooze { .. })
         {
-            return Ok(MoveOutcome::default());
+            return Ok((op, destinations, MoveOutcome::default()));
         }
-        match op {
+        let outcome = match op {
             Operation::Move { .. } => {
                 self.provider
                     .move_message(&loc, name.expect("target checked"))
@@ -692,21 +1024,56 @@ impl QueueProcessor {
             }
             Operation::Archive { .. } => self.provider.archive_message(&loc, name).await,
             Operation::Trash { .. } => self.provider.trash_message(&loc, name).await,
+            Operation::Snooze { .. } => {
+                let name = name.ok_or_else(|| {
+                    ProviderError::Transient("Snoozed folder is unavailable".into())
+                })?;
+                self.provider.snooze_message(&loc, name).await
+            }
+            Operation::Unsnooze { .. } => {
+                self.provider
+                    .unsnooze_message(
+                        &loc,
+                        name.expect("inbox checked"),
+                        destinations
+                            .snoozed
+                            .as_ref()
+                            .map(|f| f.remote_name.as_str()),
+                        wake_unread,
+                    )
+                    .await
+            }
             _ => unreachable!(),
-        }
+        }?;
+        Ok((op, destinations, outcome))
     }
 
     fn finish(
         &self,
-        id: i64,
+        entry: &Entry,
         message: &CachedMessage,
         remote: Option<RemoteMessageState>,
+        failed: bool,
     ) -> StoreResult<()> {
         self.store.write(|db| {
-            if db.execute("DELETE FROM pending_ops WHERE id=?1", [id])? == 0 {
+            if db.execute("DELETE FROM pending_ops WHERE id=?1", [entry.op.id])? == 0 {
                 return Ok(());
             }
+            if failed && matches!(entry.op.operation, Operation::Snooze { .. }) {
+                db.execute("DELETE FROM snoozes WHERE message_id=?1 AND NOT EXISTS (
+                    SELECT 1 FROM pending_ops WHERE message_id=?1 AND op_type IN ('snooze','unsnooze'))",
+                    [message.id])?;
+            }
             if let Some(remote) = remote {
+                if !failed && matches!(entry.op.operation, Operation::Snooze { .. }) {
+                    for location in &remote.locations {
+                        if let (Some(_), Some(validity)) = (location.uid, location.uid_validity) {
+                            db.execute("UPDATE folders SET uid_validity=?3 WHERE account_id=?1
+                                AND remote_name=?2 AND role='snoozed' AND uid_validity IS NULL",
+                                params![self.account_id, location.folder, validity])?;
+                        }
+                    }
+                }
                 if let Some(mut next) = entries(db, message.id)?.into_iter().next() {
                     next.payload.remote = Some(remote.clone());
                     save_payload(db, next.op.id, &next.payload)?;
@@ -714,9 +1081,8 @@ impl QueueProcessor {
                 project(db, message, remote)?;
             } else {
                 db.execute("DELETE FROM messages WHERE id=?1", [message.id])?;
-                recount_account(db, &self.account_id)?;
             }
-            Ok(())
+            recount_account(db, &self.account_id)
         })
     }
 
@@ -809,7 +1175,7 @@ pub(crate) fn update_relocated(
         let state = remote.clone();
         save_payload(db, head.op.id, &head.payload)?;
         project(db, &msg, state)?;
-        return Ok(());
+        return recount_account(db, &msg.account_id);
     }
     merge_imap_uid(db, id, folder.id, uid)?;
     db.execute(
@@ -998,6 +1364,18 @@ mod tests {
             }))
         }
 
+        fn ensure_snoozed_folder(&self) -> ProviderFuture<'_, crate::provider::RemoteFolder> {
+            Box::pin(async {
+                if !self.online.load(Ordering::Relaxed) {
+                    return Err(ProviderError::Transient("offline".into()));
+                }
+                Ok(remote(
+                    crate::provider::SNOOZED_FOLDER,
+                    Some(FolderRole::Snoozed),
+                ))
+            })
+        }
+
         fn fetch_message_state<'a>(
             &'a self,
             loc: &'a MessageLocation,
@@ -1113,6 +1491,165 @@ mod tests {
             );
             Ok(id)
         }
+    }
+
+    #[tokio::test]
+    async fn snooze_and_due_wake_replay_in_order_after_network_returns() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        f.store.update_imap_cursor(
+            f.inbox,
+            ImapCursor {
+                uid_validity: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let id = f.message(1, true)?;
+        assert!(f.queue.snooze_message(id, 0).is_err());
+        f.queue.snooze_message(id, now() + 60)?;
+        f.queue.snooze_message(id, now() + 120)?;
+        assert_eq!(f.store.pending_ops("a")?.len(), 1);
+        assert_eq!(f.store.unified_counts(FolderRole::Snoozed)?.total, 1);
+        assert_eq!(f.store.list_snoozed_messages(10, 0)?[0].id, id);
+        assert!(f.store.messages_in_folder(f.inbox, 10, 0)?.is_empty());
+        f.queue.drain().await?;
+        assert_eq!(f.store.pending_ops("a")?[0].retry_count, 1);
+
+        f.store
+            .write_db()?
+            .execute("UPDATE snoozes SET wake_at=?1", [now()])?;
+        let scheduler = crate::snooze::SnoozeScheduler::new(f.store.clone(), f.events.clone());
+        assert_eq!(scheduler.process_due_once()?, 1);
+        assert_eq!(scheduler.process_due_once()?, 0);
+        assert_eq!(f.store.unified_counts(FolderRole::Snoozed)?.total, 0);
+        assert_eq!(f.store.unified_counts(FolderRole::Inbox)?.unread, 1);
+        assert!(!f.store.messages_in_folder(f.inbox, 10, 0)?[0].is_read);
+        assert!(f.server.state.lock().unwrap()["1@example.test"].is_read);
+
+        f.server.online.store(true, Ordering::Relaxed);
+        f.queue.on_network_online()?;
+        f.queue.drain().await?;
+        assert!(f.store.pending_ops("a")?.is_empty());
+        assert_eq!(
+            f.server.actions.lock().unwrap()["1@example.test"],
+            ["move", "read", "move"]
+        );
+        let states = f.server.state.lock().unwrap();
+        let state = &states["1@example.test"];
+        assert!(!state.is_read);
+        assert_eq!(state.locations[0].folder, "INBOX");
+        assert_eq!(f.store.message_detail(id)?.unwrap().1, state.locations);
+        assert_eq!(f.events.0.lock().unwrap().iter().filter(|event|
+            matches!(event, MailEvent::NewMessages { message_ids, .. } if message_ids == &[id])
+        ).count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn filing_snoozed_mail_cancels_its_wake_before_and_after_replay() -> StoreResult<()> {
+        for replayed in [false, true] {
+            let f = Fixture::new()?;
+            f.server.online.store(true, Ordering::Relaxed);
+            let trash = f
+                .store
+                .upsert_folder("a", &remote("Trash", Some(FolderRole::Trash)))?;
+            f.store
+                .upsert_folder("a", &remote("Archive", Some(FolderRole::Archive)))?;
+            let scheduler = crate::snooze::SnoozeScheduler::new(f.store.clone(), f.events.clone());
+            for (i, (op, target)) in [
+                (
+                    Operation::Move {
+                        to_folder_id: f.target,
+                    },
+                    "Target",
+                ),
+                (
+                    Operation::Trash {
+                        to_folder_id: Some(trash),
+                    },
+                    "Trash",
+                ),
+                (Operation::Archive { to_folder_id: None }, "Archive"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let uid = i as u32 + 1;
+                let id = f.message(uid, true)?;
+                f.queue.snooze_message(id, now() + 60)?;
+                if replayed {
+                    f.queue.drain().await?;
+                }
+                f.store.write_db()?.execute(
+                    "UPDATE snoozes SET wake_at=?1 WHERE message_id=?2",
+                    params![now(), id],
+                )?;
+                f.queue.enqueue_op(id, op)?;
+                assert_eq!(f.store.unified_counts(FolderRole::Snoozed)?.total, 0);
+                assert_eq!(scheduler.process_due_once()?, 0);
+                f.queue.drain().await?;
+                let states = f.server.state.lock().unwrap();
+                let state = &states[&format!("{uid}@example.test")];
+                assert_eq!(state.locations[0].folder, target);
+                assert!(state.is_read);
+                assert!(
+                    !f.store
+                        .message_detail(id)?
+                        .unwrap()
+                        .1
+                        .iter()
+                        .any(|loc| loc.folder == "INBOX")
+                );
+            }
+            assert!(f.store.pending_ops("a")?.is_empty());
+            assert!(
+                !f.events
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e, MailEvent::NewMessages { .. }))
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scheduler_discards_a_stale_snooze_after_membership_changes() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        f.server.online.store(true, Ordering::Relaxed);
+        let id = f.message(1, true)?;
+        f.queue.snooze_message(id, now() + 60)?;
+        f.queue.drain().await?;
+        let snoozed = f
+            .store
+            .folder_by_role("a", FolderRole::Snoozed)?
+            .unwrap()
+            .id;
+        f.store.write(|db| {
+            db.execute(
+                "UPDATE message_folders SET folder_id=?1 WHERE message_id=?2 AND folder_id=?3",
+                params![f.target, id, snoozed],
+            )?;
+            db.execute(
+                "UPDATE snoozes SET wake_at=?1 WHERE message_id=?2",
+                params![now(), id],
+            )?;
+            recount_account(db, "a")
+        })?;
+        let scheduler = crate::snooze::SnoozeScheduler::new(f.store.clone(), f.events.clone());
+        assert_eq!(scheduler.process_due_once()?, 0);
+        assert_eq!(f.store.unified_counts(FolderRole::Snoozed)?.total, 0);
+        assert_eq!(f.store.message_detail(id)?.unwrap().1[0].folder, "Target");
+        assert!(f.store.pending_ops("a")?.is_empty());
+        assert!(
+            !f.events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, MailEvent::NewMessages { .. }))
+        );
+        Ok(())
     }
 
     #[tokio::test]

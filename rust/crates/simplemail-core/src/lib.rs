@@ -40,6 +40,7 @@ pub mod drafts;
 pub mod outbox;
 pub mod provider;
 pub mod queue;
+pub mod snooze;
 pub mod store;
 pub mod sync;
 

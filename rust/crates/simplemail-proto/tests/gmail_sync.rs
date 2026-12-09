@@ -1,13 +1,16 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use serde_json::{Value, json};
 use simplemail_core::{
-    provider::{FolderRole, MailEvent, MailProvider, MessageLocation, ProviderError, SyncStatus},
+    provider::{
+        FolderRole, MailEvent, MailProvider, MessageLocation, ProviderError, SNOOZED_FOLDER,
+        SyncStatus,
+    },
     queue::{Operation, QueueProcessor},
     store::{Account, MailStore},
     sync::{PollConfig, SyncCoordinator},
@@ -41,6 +44,8 @@ struct Data {
     bad_metadata: bool,
     fail_next_modify: bool,
     modify_calls: usize,
+    modify_requests: Vec<Value>,
+    label_requests: Vec<Value>,
     deleted_label: bool,
     reject_profile: bool,
     download_calls: Vec<String>,
@@ -196,7 +201,8 @@ fn metadata(data: &mut Data, id: &str) -> (u16, Value) {
                 "headers":[{"name":"Subject","value":format!("Subject {id}")},
                     {"name":"Message-ID","value":format!("<{id}@example.test>")},
                     {"name":"From","value":"Fixture <fixture@example.test>"},
-                    {"name":"To","value":"receiver@example.test"}],
+                    {"name":"To","value":"receiver@example.test"},
+                    {"name":"List-Unsubscribe","value":if id == "snooze-fixture" { "<mailto:remove@example.test>" } else { "" }}],
                 "parts":[{"filename":"test.txt","body":{"attachmentId":"part1"}}]
             }
         }),
@@ -256,6 +262,19 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
                 .split('?')
                 .next()
                 .unwrap();
+            if message == "snooze-fixture" {
+                for header in [
+                    "List-Unsubscribe",
+                    "Precedence",
+                    "References",
+                    "In-Reply-To",
+                ] {
+                    assert!(
+                        path.contains(&format!("metadataHeaders={header}")),
+                        "{path}"
+                    );
+                }
+            }
             if data.batch_sizes.is_empty() {
                 data.first_batch_ids.insert(message.to_owned());
             }
@@ -331,11 +350,29 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
                 json!({"emailAddress":"fixture@example.test","historyId":history}),
             )
         }
-        ("GET", "labels") => reply(
-            200,
-            json!({"labels":(["INBOX","SENT","DRAFT","SPAM","TRASH","STARRED","IMPORTANT","Label_test"]
-            .map(|name| json!({"id":name,"name":name})))}),
-        ),
+        ("GET", "labels") => {
+            let mut labels = [
+                "INBOX",
+                "SENT",
+                "DRAFT",
+                "SPAM",
+                "TRASH",
+                "STARRED",
+                "IMPORTANT",
+                "Label_test",
+            ]
+            .map(|name| json!({"id":name,"name":name}))
+            .to_vec();
+            if !data.label_requests.is_empty() {
+                labels.push(json!({"id":"Label_snoozed","name": SNOOZED_FOLDER}));
+            }
+            reply(200, json!({"labels":labels}))
+        }
+        ("POST", "labels") => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            data.label_requests.push(request);
+            reply(200, json!({"id":"Label_snoozed","name": SNOOZED_FOLDER}))
+        }
         ("GET", "messages") => {
             let label = query.get("labelIds").map(|value| value.as_ref());
             if let Some(message_id) = query
@@ -361,6 +398,9 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
                 return reply(404, json!({"error":"label deleted"}));
             }
             let limit = query["maxResults"].parse::<usize>().unwrap();
+            let excludes_snoozed = query
+                .get("q")
+                .is_some_and(|q| q.contains("-label:SimpleMail/Snoozed"));
             let mut matching: Vec<_> = data
                 .messages
                 .iter()
@@ -368,6 +408,7 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
                     Some(label) => labels.contains(label),
                     None => !["INBOX", "SENT", "DRAFT", "SPAM", "TRASH"]
                         .into_iter()
+                        .chain(excludes_snoozed.then_some("Label_snoozed"))
                         .any(|label| labels.contains(label)),
                 })
                 .map(|(id, _)| id)
@@ -468,6 +509,7 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             for label in request["removeLabelIds"].as_array().unwrap() {
                 labels.remove(label.as_str().unwrap());
             }
+            data.modify_requests.push(request);
             reply(200, json!({"id":id,"labelIds":labels}))
         }
         _ => reply(404, json!({"error":"unmapped fixture request"})),
@@ -577,6 +619,98 @@ async fn gmail_loads_body_and_inline_cid_before_requesting_a_native_attachment()
 
 fn store() -> Result<Arc<MailStore>> {
     gmail_store(MailStore::open_in_memory()?)
+}
+
+#[tokio::test]
+async fn gmail_replays_offline_snooze_and_wakes_by_swapping_labels_in_one_request() -> Result<()> {
+    let mock = Mock::new(Data {
+        messages: HashMap::from([(
+            "snooze-fixture".into(),
+            Labels::from(["INBOX".into(), "Label_test".into()]),
+        )]),
+        ..Default::default()
+    })
+    .await?;
+    let gmail = Arc::new(mock.gmail("fixture")?);
+    let store = store()?;
+    let (events, _) = broadcast::channel(32);
+    let events = Arc::new(events);
+    SyncCoordinator::new(store.clone(), events.clone())
+        .sync_account("gmail", &*gmail)
+        .await?;
+    let message = &store.unified_messages(FolderRole::Inbox, 10, 0)?[0];
+    assert!(!message.is_focused);
+    let id = message.id;
+    let queue = QueueProcessor::new(store.clone(), gmail.clone(), events, "gmail".into())?;
+    mock.data.lock().unwrap().offline = true;
+    let future = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64 + 120;
+    queue.snooze_message(id, future)?;
+    assert!(store.unified_messages(FolderRole::Inbox, 10, 0)?.is_empty());
+    assert_eq!(store.unified_counts(FolderRole::Snoozed)?.total, 1);
+    queue.drain().await?;
+    assert_eq!(store.pending_ops("gmail")?[0].retry_count, 1);
+    mock.data.lock().unwrap().offline = false;
+    queue.on_network_online()?;
+    queue.drain().await?;
+    assert!(store.pending_ops("gmail")?.is_empty());
+    assert_eq!(
+        gmail.ensure_snoozed_folder().await?.remote_name,
+        "Label_snoozed"
+    );
+    assert!(
+        store
+            .unified_messages(FolderRole::Archive, 10, 0)?
+            .is_empty()
+    );
+    assert_eq!(store.list_snoozed_messages(10, 0)?[0].id, id);
+    assert!(
+        gmail
+            .list_message_ids(simplemail_core::provider::GMAIL_ARCHIVE, 1)
+            .await?
+            .is_empty()
+    );
+    queue.unsnooze_message(id, true)?;
+    queue.drain().await?;
+    assert!(store.pending_ops("gmail")?.is_empty());
+    assert!(store.list_snoozed_messages(10, 0)?.is_empty());
+    let returned = &store.unified_messages(FolderRole::Inbox, 10, 0)?[0];
+    assert_eq!(returned.id, id);
+    assert!(!returned.is_read);
+    {
+        let data = mock.data.lock().unwrap();
+        assert_eq!(
+            data.label_requests,
+            [json!({
+                "name":SNOOZED_FOLDER, "labelListVisibility":"labelShow", "messageListVisibility":"show"
+            })]
+        );
+        assert_eq!(
+            data.modify_requests,
+            [
+                json!({"addLabelIds":["Label_snoozed"],"removeLabelIds":["INBOX"]}),
+                json!({"addLabelIds":["INBOX","UNREAD"],"removeLabelIds":["Label_snoozed"]})
+            ]
+        );
+        assert_eq!(
+            data.messages["snooze-fixture"],
+            Labels::from(["INBOX".into(), "UNREAD".into(), "Label_test".into()])
+        );
+    }
+    queue.snooze_message(id, future)?;
+    queue.drain().await?;
+    queue.enqueue_op(id, Operation::Archive { to_folder_id: None })?;
+    queue.drain().await?;
+    assert!(store.list_snoozed_messages(10, 0)?.is_empty());
+    assert_eq!(
+        store.unified_messages(FolderRole::Archive, 10, 0)?[0].id,
+        id
+    );
+    let data = mock.data.lock().unwrap();
+    assert_eq!(
+        data.messages["snooze-fixture"],
+        Labels::from(["UNREAD".into(), "Label_test".into()])
+    );
+    Ok(())
 }
 
 fn gmail_store(store: MailStore) -> Result<Arc<MailStore>> {

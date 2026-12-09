@@ -99,10 +99,7 @@ impl NotificationDispatcher {
         {
             return Ok(report);
         }
-        let Some(account) = store
-            .account(account_id)?
-            .filter(|account| account.initial_sync_done_at.is_some())
-        else {
+        let Some(account) = store.account(account_id)? else {
             return Ok(report);
         };
         let group = if account.display_name.is_empty() {

@@ -18,7 +18,7 @@ use crate::{
     provider::{
         EventSink, MailEvent, MailProvider, SendOutcome, SentCopyStatus, ToastLevel, cancelled,
     },
-    store::{MailStore, OutboxItem, StoreResult, now, one, rows},
+    store::{MailStore, OutboxItem, StoreResult, now, one, record_sent_contact, rows},
 };
 
 const INTERRUPTED: &str = "App restarted while sending; please check Sent before retrying";
@@ -376,11 +376,14 @@ impl OutboxRunner {
     async fn complete(&self, item: &OutboxItem, outcome: Option<SendOutcome>) -> StoreResult<()> {
         let runtime = self.store.runtime(&self.account_id);
         let _drafts = runtime.drafts.lock().await;
-        let Some(draft_ref) = self.store.write(|tx| {
-            let Some(draft_id) = one(tx, "UPDATE outbox SET state='sent',last_error=NULL,envelope_json=NULL
-                WHERE id=?1 AND state='sending' RETURNING draft_id",
-                [item.id], |row| row.get::<_, Option<i64>>(0))?
+        let Some((draft_ref, envelope)) = self.store.write(|tx| {
+            let Some((draft_id, envelope)) = one(tx, "UPDATE outbox SET state='sent',last_error=NULL
+                WHERE id=?1 AND state='sending' RETURNING draft_id,envelope_json",
+                [item.id], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)))?
             else { return Ok(None) };
+            if envelope.is_some() {
+                tx.execute("UPDATE outbox SET envelope_json=NULL WHERE id=?1", [item.id])?;
+            }
             if let Some(SendOutcome { sent_copy: SentCopyStatus::Confirmed, detected_sent_autosave: Some(autosave), .. }) = &outcome {
                 tx.execute("UPDATE accounts SET sent_autosave=?2,updated_at=?3 WHERE id=?1 AND sent_autosave IS NULL",
                     params![self.account_id, autosave, now()])?;
@@ -391,11 +394,28 @@ impl OutboxRunner {
             } else {
                 None
             };
-            Ok(Some(remote))
+            Ok(Some((remote, envelope)))
         })? else { return Ok(()) };
         let runner = self.clone();
         let id = item.id;
-        spawn_blocking(move || runner.cleanup(id)).await?;
+        spawn_blocking(move || {
+            if let Some(envelope) = envelope {
+                let record_contacts = || -> StoreResult<()> {
+                    let envelope: Envelope = serde_json::from_str(&envelope)?;
+                    runner.store.write(|db| {
+                        for recipient in envelope.recipients {
+                            record_sent_contact(db, &recipient)?;
+                        }
+                        Ok(())
+                    })
+                };
+                if record_contacts().is_err() {
+                    eprintln!("Could not record contacts for sent outbox item {id}");
+                }
+            }
+            runner.cleanup(id);
+        })
+        .await?;
         self.events.emit(MailEvent::OutboxSent {
             account_id: self.account_id.clone(),
             outbox_id: item.id,

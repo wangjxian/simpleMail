@@ -18,6 +18,7 @@ use crate::{
             RemoteFolder, RemoteMessageState, SyncStatus, ToastLevel,
         },
         queue::QueueProcessor,
+        snooze::SnoozeScheduler,
         store::{Account, MailStore},
         sync::{IdleConfig, PollConfig, SyncCoordinator},
     },
@@ -43,6 +44,7 @@ pub(crate) struct State {
     runtime: Mutex<Option<Runtime>>,
     handle: Handle,
     listeners: Mutex<Vec<JoinHandle<()>>>,
+    snooze_cancel: watch::Sender<bool>,
 }
 
 pub(crate) struct AccountTasks {
@@ -336,6 +338,7 @@ impl SimpleMailEngine {
         let mut notification_events = events.subscribe();
         let events = Arc::new(events);
         let sync = Arc::new(SyncCoordinator::new(store.clone(), events.clone()));
+        let (snooze_cancel, snooze_rx) = watch::channel(false);
         let secrets: Arc<dyn SecretStore> = Arc::from(secret_store);
         let engine = Arc::new(Self {
             resolver: proxy_resolver,
@@ -353,6 +356,7 @@ impl SimpleMailEngine {
                 runtime: Mutex::new(Some(runtime)),
                 handle,
                 listeners: Mutex::default(),
+                snooze_cancel,
             }),
         });
         let state = engine.state()?;
@@ -430,7 +434,28 @@ impl SimpleMailEngine {
                 }
             }
         });
-        state.listeners.lock().unwrap().extend([ui, notifications]);
+        let mut unnotified = HashMap::<_, Vec<_>>::new();
+        for (account, id) in state.store.unnotified_snooze_wakeups().map_err(failure)? {
+            unnotified.entry(account).or_default().push(id);
+        }
+        for (account_id, message_ids) in unnotified {
+            state
+                .events
+                .send(MailEvent::NewMessages {
+                    account_id,
+                    message_ids,
+                })
+                .ok();
+        }
+        let scheduler = SnoozeScheduler::new(state.store.clone(), state.events.clone());
+        let snoozes = state
+            .handle
+            .spawn(async move { scheduler.run_until(snooze_rx).await });
+        state
+            .listeners
+            .lock()
+            .unwrap()
+            .extend([ui, notifications, snoozes]);
         if let Err(error) = cache_cleanup {
             state.warn(format!("Could not clean up the mail cache: {error}"));
         }
@@ -470,6 +495,7 @@ impl SimpleMailEngine {
         if state.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        state.snooze_cancel.send_replace(true);
         let accounts = std::mem::take(&mut *state.accounts.lock().unwrap());
         for account in accounts.values() {
             account.cancel.send_replace(true);

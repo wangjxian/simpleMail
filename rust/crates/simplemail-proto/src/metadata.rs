@@ -41,6 +41,45 @@ pub(crate) fn header_metadata(header: &[u8]) -> MessageMetadata {
         to: addresses(message.to()),
         cc: addresses(message.cc()),
         received_at: message.date().map_or(0, |date| date.to_timestamp()),
+        is_bulk: message.headers().iter().any(|field| {
+            if field.name().eq_ignore_ascii_case("List-Unsubscribe") {
+                // The parser treats this as an address list. Triage only needs the raw field's presence.
+                return header
+                    .get(field.offset_start() as usize..field.offset_end() as usize)
+                    .is_some_and(|value| value.iter().any(|b| !b.is_ascii_whitespace()));
+            }
+            let value = field.value().as_text().unwrap_or_default().trim();
+            field.name().eq_ignore_ascii_case("Precedence")
+                && (value.eq_ignore_ascii_case("bulk") || value.eq_ignore_ascii_case("list"))
+        }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_bulk_headers_without_treating_empty_unsubscribe_as_bulk() {
+        for (header, expected) in [
+            ("", false),
+            ("List-Unsubscribe:   \r\n", false),
+            ("List-Unsubscribe: <mailto:remove@example.test>\r\n", true),
+            (
+                "List-Unsubscribe: \r\nList-Unsubscribe: <https://example.test>\r\n",
+                true,
+            ),
+            ("pReCeDeNcE: BuLk \r\n", true),
+            ("Precedence: list\r\n", true),
+            ("Precedence: normal\r\n", false),
+        ] {
+            let raw = format!("From: sender@example.test\r\n{header}\r\n");
+            assert_eq!(
+                header_metadata(raw.as_bytes()).is_bulk,
+                expected,
+                "{header:?}"
+            );
+        }
     }
 }

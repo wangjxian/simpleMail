@@ -612,6 +612,130 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "run rust/test-greenmail.sh"]
+    async fn greenmail_m31_creates_snoozed_and_archive_moves_and_wakes_unread() -> Result<()> {
+        use simplemail_core::{
+            provider::{FolderRole, MailProvider, SNOOZED_FOLDER},
+            queue::{ArchiveError, Operation, QueueProcessor},
+            snooze::SnoozeScheduler,
+            store::{Account, FolderCounts, MailStore},
+            sync::SyncCoordinator,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let email = "m31@example.test";
+        let account = Arc::new(greenmail_account(email)?);
+        let mut remote = account.imap().await?;
+        remote.append("INBOX", None, None,
+            b"From: List <list@example.test>\r\nMessage-ID: <m31@example.test>\r\nSubject: Bulk\r\nPrecedence: LiSt\r\n\r\nBody").await?;
+        let provider = Arc::new(imap::ImapProvider::from_account(account));
+        let store = Arc::new(MailStore::open_in_memory()?);
+        store.insert_account(&Account {
+            id: "m31".into(),
+            email: email.into(),
+            transport: "imap".into(),
+            keychain_ref: "test:greenmail".into(),
+            ..Default::default()
+        })?;
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let events = Arc::new(events);
+        let sync = SyncCoordinator::new(store.clone(), events.clone());
+        sync.sync_account("m31", &*provider).await?;
+        let inbox = store.folder_by_role("m31", FolderRole::Inbox)?.unwrap();
+        let message = &store.messages_in_folder(inbox.id, 10, 0)?[0];
+        assert!(!message.is_focused);
+        let id = message.id;
+        let scheduler = SnoozeScheduler::new(store.clone(), events.clone());
+        let queue = QueueProcessor::new(store.clone(), provider.clone(), events, "m31".into())?;
+        queue.enqueue_op(id, Operation::MarkRead)?;
+        queue.drain().await?;
+        let future = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() + 2;
+        queue.snooze_message(id, future as i64)?;
+        queue.drain().await?;
+        assert!(store.pending_ops("m31")?.is_empty());
+        let snoozed = provider.ensure_snoozed_folder().await?;
+        let name = SNOOZED_FOLDER.replace('/', snoozed.delimiter.as_deref().unwrap_or("/"));
+        assert_eq!(snoozed.remote_name, name);
+        assert_eq!(
+            store
+                .folder_by_role("m31", FolderRole::Snoozed)?
+                .unwrap()
+                .remote_name,
+            name
+        );
+        assert_eq!(remote.examine("INBOX").await?.exists, 0);
+        assert_eq!(remote.examine(&name).await?.exists, 1);
+        sync.sync_account("m31", &*provider).await?;
+        assert_eq!(store.list_snoozed_messages(10, 0)?[0].id, id);
+        sleep(
+            (UNIX_EPOCH + Duration::from_secs(future))
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        )
+        .await;
+        assert_eq!(scheduler.process_due_once()?, 1);
+        queue.drain().await?;
+        assert!(store.pending_ops("m31")?.is_empty());
+        assert_eq!(remote.examine(&name).await?.exists, 0);
+        assert_eq!(remote.examine("INBOX").await?.exists, 1);
+        assert_eq!(remote.uid_search("UNSEEN").await?.len(), 1);
+        assert!(!store.messages_in_folder(inbox.id, 10, 0)?[0].is_read);
+        assert!(store.list_snoozed_messages(10, 0)?.is_empty());
+
+        let archive = Operation::Archive { to_folder_id: None };
+        let prompt = queue.enqueue_op(id, archive).unwrap_err();
+        assert_eq!(
+            prompt.downcast_ref::<ArchiveError>(),
+            Some(&ArchiveError::FolderMissing {
+                account_id: "m31".into()
+            })
+        );
+        assert!(
+            provider
+                .list_folders()
+                .await?
+                .iter()
+                .all(|f| f.role != Some(FolderRole::Archive))
+        );
+        queue.create_archive_and_archive(&[id]).await?;
+        assert_eq!(store.account("m31")?.unwrap().archive_mode, "folder");
+        assert_eq!(
+            store.unified_counts(FolderRole::Archive)?,
+            FolderCounts {
+                unread: 1,
+                total: 1
+            }
+        );
+        queue.drain().await?;
+        assert!(store.pending_ops("m31")?.is_empty());
+        assert_eq!(remote.examine("INBOX").await?.exists, 0);
+        assert_eq!(remote.examine("Archive").await?.exists, 1);
+        queue.disable_archive().await?;
+        assert_eq!(store.account("m31")?.unwrap().archive_mode, "disabled");
+        assert_eq!(
+            store.unified_counts(FolderRole::Archive)?,
+            FolderCounts::default()
+        );
+        assert_eq!(store.unified_unread_counts()?.archive, 0);
+        assert!(
+            store
+                .unified_messages(FolderRole::Archive, 10, 0)?
+                .is_empty()
+        );
+        assert_eq!(
+            queue
+                .enqueue_op(id, archive)
+                .unwrap_err()
+                .downcast_ref::<ArchiveError>(),
+            Some(&ArchiveError::Disabled {
+                account_id: "m31".into()
+            })
+        );
+        assert_eq!(remote.examine("Archive").await?.exists, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "run rust/test-greenmail.sh"]
     async fn greenmail_m22_on_demand_body_cid_and_attachment() -> Result<()> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use simplemail_core::{
