@@ -100,7 +100,7 @@ cargo run --manifest-path rust/Cargo.toml -p simplemail-proto --example smoke --
 
 ## 打包与发版
 
-[`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml) 在 `macos-26` runner 上跑完测试后，构建签名的通用 Release 版本，并打包成 DMG、ZIP 和 `SHA256SUMS.txt`：
+[`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml) 在 `xcode-27` runner 上使用 Xcode 27.2，跑完测试后构建签名的通用 Release 版本，并打包成 DMG、ZIP 和 `SHA256SUMS.txt`：
 
 - 推送 `v*` 标签：构建并发布到 GitHub Releases
 - 手动触发（workflow_dispatch）：可指定版本号、是否发布、是否跑测试
