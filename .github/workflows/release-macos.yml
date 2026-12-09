@@ -155,9 +155,9 @@ jobs:
           MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
+          set --
           if [ -n "$MARKETING_VERSION" ]; then
-            EXTRA_ARGS+=("MARKETING_VERSION=$MARKETING_VERSION")
+            set -- "MARKETING_VERSION=$MARKETING_VERSION"
           fi
           xcodebuild \
             -project apple/SimpleMail/SimpleMail.xcodeproj \
@@ -172,7 +172,7 @@ jobs:
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
             PROVISIONING_PROFILE_SPECIFIER="" \
             OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH" \
-            "${EXTRA_ARGS[@]}" \
+            "$@" \
             build
 
       - name: Verify signature, universal architectures, and Release entitlements
