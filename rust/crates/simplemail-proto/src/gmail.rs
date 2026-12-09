@@ -14,8 +14,9 @@ use simplemail_core::{
     provider::{
         DraftUploadOutcome, FolderRole, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE, GmailMessage,
         GmailProfile, HistoryResult, MAX_GMAIL_RETRY_AFTER, MailProvider, MessageLocation,
-        MetadataResults, MoveOutcome, ProviderError, ProviderFuture, ProviderResult, RemoteFolder,
-        RemoteLocation, RemoteMessageState, SNOOZED_FOLDER, SendOutcome, SentCopyStatus,
+        MetadataResults, MoveOutcome, ProviderError, ProviderFuture, ProviderResult,
+        REMOTE_SEARCH_LIMIT, RemoteFolder, RemoteLocation, RemoteMessageState, RemoteSearchHits,
+        RemoteSearchKnown, RemoteSearchPage, SNOOZED_FOLDER, SendOutcome, SentCopyStatus,
         gmail_in_archive, gmail_move_source,
     },
 };
@@ -851,43 +852,33 @@ impl Gmail {
     }
 
     pub async fn list_message_ids(&self, label: &str, limit: usize) -> ProviderResult<Vec<String>> {
+        if label == GMAIL_ARCHIVE {
+            self.message_ids(
+                None,
+                Some("-in:inbox -in:sent -in:drafts -in:spam -in:trash -label:SimpleMail/Snoozed"),
+                limit,
+            )
+            .await
+        } else {
+            self.message_ids(Some(label), None, limit).await
+        }
+    }
+
+    async fn message_ids(
+        &self,
+        label: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> ProviderResult<Vec<String>> {
         let mut ids = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut seen_tokens = HashSet::new();
         let mut page = None;
         while ids.len() < limit {
             let remaining = (limit - ids.len()).min(500);
-            let request = self
-                .request(Method::GET, &["messages"])
-                .query(&[("maxResults", remaining)]);
-            let request = if label == GMAIL_ARCHIVE {
-                request.query(&[(
-                    "q",
-                    "-in:inbox -in:sent -in:drafts -in:spam -in:trash -label:SimpleMail/Snoozed",
-                )])
-            } else {
-                request.query(&[("labelIds", label)])
-            };
-            let request = if matches!(label, "TRASH" | "SPAM") {
-                request.query(&[("includeSpamTrash", true)])
-            } else {
-                request
-            };
-            let request = if let Some(token) = &page {
-                request.query(&[("pageToken", token)])
-            } else {
-                request
-            };
-            let response = self.send(request).await?;
-            let status = response.status();
-            if label != GMAIL_ARCHIVE && matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
-            {
-                return Err(ProviderError::MailboxUnavailable(format!(
-                    "Gmail label is unavailable (HTTP {status})"
-                )));
-            }
-            check_status(status)?;
-            let response: Messages = response.json().await.map_err(http_error)?;
+            let response = self
+                .message_id_page(label, query, remaining, page.as_deref())
+                .await?;
             ids.extend(
                 response
                     .messages
@@ -902,6 +893,39 @@ impl Gmail {
             }
         }
         Ok(ids)
+    }
+
+    async fn message_id_page(
+        &self,
+        label: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        page: Option<&str>,
+    ) -> ProviderResult<Messages> {
+        let mut request = self
+            .request(Method::GET, &["messages"])
+            .query(&[("maxResults", limit)]);
+        if let Some(label) = label {
+            request = request.query(&[("labelIds", label)]);
+        }
+        if let Some(query) = query {
+            request = request.query(&[("q", query)]);
+        }
+        if matches!(label, Some("TRASH" | "SPAM")) {
+            request = request.query(&[("includeSpamTrash", true)]);
+        }
+        if let Some(token) = page {
+            request = request.query(&[("pageToken", token)]);
+        }
+        let response = self.send(request).await?;
+        let status = response.status();
+        if label.is_some() && matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Err(ProviderError::MailboxUnavailable(format!(
+                "Gmail label is unavailable (HTTP {status})"
+            )));
+        }
+        check_status(status)?;
+        response.json().await.map_err(http_error)
     }
 
     async fn direct_metadata(&self, ids: Vec<String>) -> MetadataResults {
@@ -1429,6 +1453,55 @@ impl MailProvider for Gmail {
 
     fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>> {
         Box::pin(self.remote_labels())
+    }
+
+    fn search_remote<'a>(
+        &'a self,
+        query: &'a str,
+        known: Arc<RemoteSearchKnown>,
+        limit: usize,
+    ) -> ProviderFuture<'a, RemoteSearchPage> {
+        Box::pin(async move {
+            let limit = limit.min(REMOTE_SEARCH_LIMIT);
+            let (mut page, mut seen_tokens, mut seen_ids) = (None, HashSet::new(), HashSet::new());
+            let mut messages = Vec::with_capacity(limit + 1);
+            while messages.len() <= limit {
+                let response = self
+                    .message_id_page(None, Some(query), 500, page.as_deref())
+                    .await?;
+                let mut unseen = response
+                    .messages
+                    .into_iter()
+                    .map(|m| m.id)
+                    .filter(|id| !known.gmail_ids.contains(id) && seen_ids.insert(id.clone()));
+                while messages.len() <= limit {
+                    let ids = unseen
+                        .by_ref()
+                        .take(limit + 1 - messages.len())
+                        .collect::<Vec<_>>();
+                    if ids.is_empty() {
+                        break;
+                    }
+                    for (_, result) in self.batch_get_metadata(&ids).await? {
+                        match result {
+                            Ok(message) => messages.push(message),
+                            Err(ProviderError::Permanent(_)) => {} // Removed since messages.list.
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                page = page_token(&mut seen_tokens, response.next_page_token)?;
+                if page.is_none() {
+                    break;
+                }
+            }
+            let has_more = messages.len() > limit;
+            messages.truncate(limit);
+            Ok(RemoteSearchPage {
+                hits: RemoteSearchHits::Gmail(messages),
+                has_more,
+            })
+        })
     }
 
     fn gmail_profile(&self) -> ProviderFuture<'_, GmailProfile> {

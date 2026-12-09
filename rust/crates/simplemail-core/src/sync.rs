@@ -13,16 +13,24 @@ use crate::{
     provider::{
         EventSink, FolderRole, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE, GmailMessage, IdleEvent,
         MAX_GMAIL_RETRY_AFTER, MailEvent, MailProvider, ProviderError, ProviderResult,
-        RemoteFolder, SyncStatus, backoff, cancelled,
+        REMOTE_SEARCH_LIMIT, REMOTE_SEARCH_TIMEOUT, RemoteFolder, RemoteSearchHits,
+        RemoteSearchKnown, SyncStatus, backoff, cancelled,
     },
     queue::{QueueProcessor, confirmed_relocations, update_relocated},
     store::{
-        Account, CachedFolder, MailStore, StoreResult, gmail_bootstrap_key, now,
-        prune_unlinked_gmail, recount_account, rows, upsert_gmail, write_setting,
+        Account, CachedFolder, MailStore, MessageSummary, StoreResult, folder_by_id,
+        folder_by_remote, gmail_bootstrap_key, now, one, prune_unlinked_gmail, recount_account,
+        rows, upsert_folder, upsert_gmail, upsert_imap, write_setting,
     },
 };
 
 pub const SYNC_WINDOW: usize = 200;
+
+#[derive(Default)]
+pub struct RemoteSearchResult {
+    pub matches: Vec<MessageSummary>,
+    pub has_more: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct IdleConfig {
@@ -250,6 +258,190 @@ impl SyncCoordinator {
             account_id: account.id.clone(),
         });
         storage(self.store.folders(&account.id))
+    }
+
+    pub async fn search_remote(
+        &self,
+        id: &str,
+        provider: &dyn MailProvider,
+        query: &str,
+    ) -> ProviderResult<RemoteSearchResult> {
+        let account = self.account(id)?;
+        if account.sync_paused {
+            return Ok(RemoteSearchResult::default());
+        }
+        let known = storage(self.remote_search_known(&account))?;
+        let deadline = Instant::now() + REMOTE_SEARCH_TIMEOUT;
+        let timed_out = |_| ProviderError::Transient("Remote search timed out".into());
+        let (page, gmail_folders) = tokio::time::timeout_at(deadline, async {
+            let page = provider
+                .search_remote(query, Arc::new(known), REMOTE_SEARCH_LIMIT)
+                .await?;
+            let mut discovered = Vec::new();
+            if let RemoteSearchHits::Gmail(messages) = &page.hits
+                && !messages.is_empty()
+            {
+                let folders = storage(self.store.folders(id))?;
+                let known: HashSet<_> = folders.iter().map(|f| f.remote_name.as_str()).collect();
+                if messages.iter().flat_map(|m| &m.labels).any(|label| {
+                    label != "UNREAD"
+                        && !label.starts_with("CATEGORY_")
+                        && !known.contains(label.as_str())
+                }) {
+                    discovered = provider.list_folders().await?;
+                }
+                if !known.contains(GMAIL_ARCHIVE) {
+                    discovered.push(RemoteFolder {
+                        remote_name: GMAIL_ARCHIVE.into(),
+                        display_name: "Archive".into(),
+                        role: Some(FolderRole::Archive),
+                        delimiter: None,
+                    });
+                }
+            }
+            Ok::<_, ProviderError>((page, discovered))
+        })
+        .await
+        .map_err(timed_out)??;
+
+        let empty = match &page.hits {
+            RemoteSearchHits::Gmail(messages) => messages.is_empty(),
+            RemoteSearchHits::Imap(mailboxes) => mailboxes.is_empty(),
+        };
+        if empty {
+            return Ok(RemoteSearchResult {
+                has_more: page.has_more,
+                ..Default::default()
+            });
+        }
+        let runtime = self.store.runtime(id);
+        let serial = tokio::time::timeout_at(deadline, runtime.gate.write())
+            .await
+            .map_err(timed_out)?;
+        if self.account(id)?.sync_paused {
+            return Ok(RemoteSearchResult::default());
+        }
+        let (ids, folder_ids, folders_changed, stale_epoch) = storage(self.store.write(|db| {
+            let mut ids = Vec::new();
+            let mut folder_ids = Vec::new();
+            let mut folders_changed = false;
+            let mut stale_epoch = false;
+            match page.hits {
+                RemoteSearchHits::Gmail(messages) => {
+                    folders_changed = !gmail_folders.is_empty();
+                    for folder in &gmail_folders {
+                        upsert_folder(db, id, folder)?;
+                    }
+                    for message in &messages {
+                        if one(db, "SELECT id FROM messages WHERE account_id=?1 AND gmail_id=?2",
+                            params![id, message.id], |r| r.get::<_, i64>(0))?.is_none()
+                        {
+                            ids.push(upsert_gmail(db, id, message)?.0);
+                        }
+                    }
+                    if !ids.is_empty() {
+                        folder_ids = rows(db, "SELECT id FROM folders WHERE account_id=?1", [id], |r| r.get(0))?;
+                    }
+                }
+                RemoteSearchHits::Imap(mailboxes) => {
+                    for hits in mailboxes {
+                        let current = folder_by_remote(db, id, &hits.folder.remote_name)?;
+                        if current.as_ref().is_some_and(|folder| {
+                            folder.uid_validity != Some(hits.uid_validity)
+                                && (folder.uid_validity.is_some() || folder.total_count > 0)
+                        }) {
+                            stale_epoch = true;
+                            continue;
+                        }
+                        let folder_id = if let Some(folder) = current {
+                            folder.id
+                        } else {
+                            folders_changed = true;
+                            upsert_folder(db, id, &hits.folder)?
+                        };
+                        db.execute("UPDATE folders SET uid_validity=?2 WHERE id=?1 AND uid_validity IS NULL",
+                            params![folder_id, hits.uid_validity])?;
+                        let folder = folder_by_id(db, folder_id)?.ok_or("IMAP mailbox no longer exists")?;
+                        let before = ids.len();
+                        for (uid, message) in &hits.messages {
+                            if one(db, "SELECT message_id FROM message_folders WHERE folder_id=?1 AND uid=?2",
+                                params![folder_id, uid], |r| r.get::<_, i64>(0))?.is_none()
+                                && let (message_id, true) = upsert_imap(db, &folder, *uid, message)?
+                            {
+                                ids.push(message_id);
+                            }
+                        }
+                        if ids.len() != before { folder_ids.push(folder_id); }
+                    }
+                }
+            }
+            if !ids.is_empty() { recount_account(db, id)?; }
+            Ok((ids, folder_ids, folders_changed, stale_epoch))
+        }))?;
+        drop(serial);
+        if folders_changed {
+            self.events.emit(MailEvent::FoldersUpdated {
+                account_id: id.into(),
+            });
+        }
+        if stale_epoch && ids.is_empty() {
+            return Err(ProviderError::Transient(
+                "An IMAP mailbox changed during remote search. Try again after sync.".into(),
+            ));
+        }
+        if !folder_ids.is_empty() {
+            self.events.emit(MailEvent::MessagesUpdated {
+                account_id: id.into(),
+                folder_ids,
+            });
+        }
+        let mut matches = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(summary) = storage(self.store.message_summary(id))? {
+                matches.push(summary);
+            }
+        }
+        Ok(RemoteSearchResult {
+            matches,
+            has_more: page.has_more || stale_epoch,
+        })
+    }
+
+    fn remote_search_known(&self, account: &Account) -> StoreResult<RemoteSearchKnown> {
+        let db = self.store.read_db()?;
+        let mut known = RemoteSearchKnown::default();
+        if account.transport == "gmail_api" {
+            known.gmail_ids = rows(
+                &db,
+                "SELECT gmail_id FROM messages WHERE account_id=?1 AND gmail_id IS NOT NULL",
+                [&account.id],
+                |r| r.get(0),
+            )?
+            .into_iter()
+            .collect();
+        } else {
+            let mut stmt = db.prepare_cached(
+                "SELECT f.remote_name,f.uid_validity,mf.uid FROM folders f
+                JOIN message_folders mf ON mf.folder_id=f.id WHERE f.account_id=?1
+                AND f.uid_validity IS NOT NULL AND mf.uid IS NOT NULL",
+            )?;
+            for row in stmt.query_map([&account.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, u32>(2)?,
+                ))
+            })? {
+                let (folder, epoch, uid) = row?;
+                known
+                    .imap_uids
+                    .entry(folder)
+                    .or_insert_with(|| (epoch, HashSet::new()))
+                    .1
+                    .insert(uid);
+            }
+        }
+        Ok(known)
     }
 
     async fn sync_imap(

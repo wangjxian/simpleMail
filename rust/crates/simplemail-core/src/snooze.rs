@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use rusqlite::{Connection, params};
 use tokio::sync::watch;
@@ -13,51 +13,77 @@ use crate::{
 
 impl MailStore {
     pub fn snooze_message(&self, id: i64, wake_at: i64) -> StoreResult<()> {
+        self.snooze_messages(&[id], wake_at).map(|_| ())
+    }
+
+    pub fn snooze_messages(&self, ids: &[i64], wake_at: i64) -> StoreResult<BTreeSet<String>> {
         if !(now() + 1..=253_402_300_799).contains(&wake_at) {
             return Err("wake time must be a future Unix timestamp in seconds".into());
         }
-        let account = self.write(|db| {
-            let message = message_by_id(db, id)?.ok_or("unknown message")?;
-            if db.execute(
-                "UPDATE snoozes SET wake_at=?2 WHERE message_id=?1",
-                params![id, wake_at],
-            )? == 0
-            {
-                let inbox =
-                    inbox_target(db, &message.account_id, None)?.ok_or("Inbox is unavailable")?;
-                db.execute(
-                    "INSERT INTO snoozes VALUES (?1,?2,?3)",
-                    params![id, wake_at, inbox.id],
-                )?;
-                enqueue_operation(
-                    db,
-                    &message,
-                    Operation::Snooze {
-                        wake_at,
-                        return_folder_id: inbox.id,
-                    },
-                    false,
-                )?;
-                recount_account(db, &message.account_id)?;
+        let accounts = self.write(|db| {
+            let mut accounts = BTreeSet::new();
+            for &id in ids {
+                let message = message_by_id(db, id)?.ok_or("unknown message")?;
+                if db.execute(
+                    "UPDATE snoozes SET wake_at=?2 WHERE message_id=?1",
+                    params![id, wake_at],
+                )? == 0
+                {
+                    let inbox = inbox_target(db, &message.account_id, None)?
+                        .ok_or("Inbox is unavailable")?;
+                    db.execute(
+                        "INSERT INTO snoozes VALUES (?1,?2,?3)",
+                        params![id, wake_at, inbox.id],
+                    )?;
+                    enqueue_operation(
+                        db,
+                        &message,
+                        Operation::Snooze {
+                            wake_at,
+                            return_folder_id: inbox.id,
+                        },
+                        false,
+                    )?;
+                }
+                accounts.insert(message.account_id);
             }
-            Ok(message.account_id)
+            for account in &accounts {
+                recount_account(db, account)?;
+            }
+            Ok(accounts)
         })?;
-        self.snooze_changed(&account);
-        Ok(())
+        for account in &accounts {
+            self.snooze_changed(account);
+        }
+        Ok(accounts)
     }
 
     pub fn unsnooze_message(&self, id: i64, mark_unread: bool) -> StoreResult<()> {
-        let account = self.write(|db| {
-            let account = wake_snooze(db, id, mark_unread, None)?;
-            if let Some(account) = &account {
+        self.unsnooze_messages(&[id], mark_unread).map(|_| ())
+    }
+
+    pub fn unsnooze_messages(
+        &self,
+        ids: &[i64],
+        mark_unread: bool,
+    ) -> StoreResult<BTreeSet<String>> {
+        let accounts = self.write(|db| {
+            let mut accounts = BTreeSet::new();
+            for &id in ids {
+                if let Some(message) = message_by_id(db, id)? {
+                    wake_snooze(db, id, mark_unread, None)?;
+                    accounts.insert(message.account_id);
+                }
+            }
+            for account in &accounts {
                 recount_account(db, account)?;
             }
-            Ok(account)
+            Ok(accounts)
         })?;
-        if let Some(account) = &account {
+        for account in &accounts {
             self.snooze_changed(account);
         }
-        Ok(())
+        Ok(accounts)
     }
 
     fn snooze_changed(&self, account: &str) {
@@ -92,12 +118,15 @@ fn wake_snooze(
     let message = message_by_id(db, id)?.ok_or("unknown snoozed message")?;
     // Before remote folder creation the pending snooze detaches Inbox without adding a membership.
     let projected_snooze: bool = db.query_row(
-        "SELECT EXISTS (
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
+             WHERE mf.message_id=?1 AND f.role IN ('trash','junk')
+         ) AND (EXISTS (
              SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
              WHERE mf.message_id=?1 AND f.role='snoozed'
          ) OR (NOT EXISTS (
              SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
-             WHERE mf.message_id=?1 AND (f.role IN ('inbox','trash') OR ?2 IS NULL)
+             WHERE mf.message_id=?1 AND (f.role='inbox' OR ?2 IS NULL)
          ) AND EXISTS (
              SELECT 1 FROM pending_ops p
              WHERE p.message_id=?1 AND p.op_type='snooze'
@@ -106,7 +135,7 @@ fn wake_snooze(
                    SELECT 1 FROM pending_ops newer WHERE newer.message_id=?1 AND newer.id>p.id
                    AND newer.op_type IN ('move','trash','archive','unsnooze')
                )
-         ))",
+         )))",
         params![id, message.gmail_id],
         |r| r.get(0),
     )?;
@@ -176,30 +205,40 @@ impl SnoozeScheduler {
                     |r| r.get(0),
                 )?;
                 let mut ids = Vec::new();
+                let mut changed = false;
                 for id in due {
                     if wake_snooze(db, id, true, Some(time))?.is_some() {
                         ids.push(id);
+                        changed = true;
+                    } else {
+                        changed |=
+                            one(db, "SELECT 1 FROM snoozes WHERE message_id=?1", [id], |r| {
+                                r.get::<_, i64>(0)
+                            })?
+                            .is_none();
                     }
                 }
                 if !ids.is_empty() {
                     recount_account(db, &account_id)?;
                 }
-                Ok(ids)
+                Ok((ids, changed))
             });
             let message_ids = match wake {
-                Ok(ids) if ids.is_empty() => continue,
-                Ok(ids) => ids,
+                Ok((_, false)) => continue,
+                Ok((ids, true)) => ids,
                 Err(error) => {
                     first_error.get_or_insert(error);
                     continue;
                 }
             };
-            woken += message_ids.len();
-            self.store.runtime(&account_id).queue_wakeup.notify_one();
-            self.events.emit(MailEvent::NewMessages {
-                account_id: account_id.clone(),
-                message_ids,
-            });
+            if !message_ids.is_empty() {
+                woken += message_ids.len();
+                self.store.runtime(&account_id).queue_wakeup.notify_one();
+                self.events.emit(MailEvent::NewMessages {
+                    account_id: account_id.clone(),
+                    message_ids,
+                });
+            }
             match self.store.folders(&account_id) {
                 Ok(folders) => self.events.emit(MailEvent::MessagesUpdated {
                     account_id,
@@ -251,6 +290,42 @@ mod tests {
         provider::MessageMetadata,
         store::tests::{account, remote},
     };
+
+    #[test]
+    fn gmail_trash_and_junk_win_over_a_remaining_snoozed_label() -> StoreResult<()> {
+        use crate::provider::{GmailMessage, SNOOZED_FOLDER};
+
+        let store = Arc::new(MailStore::open_in_memory()?);
+        store.insert_account(&account("gmail", "gmail_api"))?;
+        store.upsert_folder("gmail", &remote("INBOX", Some(FolderRole::Inbox)))?;
+        store.upsert_folder("gmail", &remote(SNOOZED_FOLDER, Some(FolderRole::Snoozed)))?;
+        let (events, mut receiver) = tokio::sync::broadcast::channel(8);
+        let scheduler = SnoozeScheduler::new(store.clone(), Arc::new(events));
+        for (label, role) in [("TRASH", FolderRole::Trash), ("SPAM", FolderRole::Junk)] {
+            store.upsert_folder("gmail", &remote(label, Some(role)))?;
+            let id = store.upsert_gmail_message(
+                "gmail",
+                &GmailMessage {
+                    id: label.to_owned(),
+                    labels: vec![SNOOZED_FOLDER.to_owned(), label.to_owned()],
+                    metadata: MessageMetadata::default(),
+                },
+            )?;
+            store
+                .write_db()?
+                .execute("INSERT INTO snoozes VALUES (?1,1,NULL)", [id])?;
+            assert_eq!(scheduler.process_due_at(1)?, 0);
+            assert!(matches!(
+                receiver.try_recv()?,
+                MailEvent::MessagesUpdated { .. }
+            ));
+            assert!(store.list_snoozed_messages(10, 0)?.is_empty());
+            assert!(store.pending_ops("gmail")?.is_empty());
+            assert!(store.unified_messages(FolderRole::Inbox, 10, 0)?.is_empty());
+            assert_eq!(store.unified_messages(role, 10, 0)?[0].id, id);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn newly_scheduled_wake_interrupts_the_idle_wait() -> StoreResult<()> {

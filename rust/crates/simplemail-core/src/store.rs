@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    ops::Deref,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -147,9 +148,74 @@ pub struct MessagePageCursor {
 
 #[derive(Debug, Default)]
 pub struct MessagePageResult {
-    pub items: Vec<CachedMessage>,
+    pub items: Vec<MessageSummary>,
     pub next_cursor: Option<MessagePageCursor>,
     pub has_more: bool,
+}
+
+#[derive(Debug)]
+pub struct MessageSummary {
+    pub message: CachedMessage,
+    pub thread_count: u32,
+    pub thread_unread: bool,
+    pub thread_starred: bool,
+    pub thread_has_attachments: bool,
+    pub snooze_wake_at: Option<i64>,
+}
+
+impl Deref for MessageSummary {
+    type Target = CachedMessage;
+
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+pub(crate) struct ThreadStats(u32, u8, u8, u8);
+
+impl MessageSummary {
+    pub(crate) fn with_wake_at(
+        message: CachedMessage,
+        thread: Option<ThreadStats>,
+        snooze_wake_at: Option<i64>,
+    ) -> Self {
+        let ThreadStats(thread_count, unread, starred, attachments) =
+            thread.unwrap_or(ThreadStats(
+                1,
+                u8::from(!message.is_read),
+                u8::from(message.is_starred),
+                u8::from(message.has_attachments),
+            ));
+        Self {
+            message,
+            thread_count,
+            thread_unread: unread != 0,
+            thread_starred: starred != 0,
+            thread_has_attachments: attachments != 0,
+            snooze_wake_at,
+        }
+    }
+}
+
+impl MessagePageResult {
+    pub(crate) fn from_rows(mut items: Vec<(MessageSummary, i64)>, limit: u32) -> Self {
+        let has_more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        let next_cursor =
+            items
+                .last()
+                .filter(|_| has_more)
+                .map(|(message, sort_at)| MessagePageCursor {
+                    received_at: *sort_at,
+                    id: message.id,
+                });
+        Self {
+            items: items.into_iter().map(|(summary, _)| summary).collect(),
+            next_cursor,
+            has_more,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,6 +225,7 @@ pub struct MessageListFilters<'a> {
     pub starred_only: bool,
     pub has_attachments: bool,
     pub sender_addr: Option<&'a str>,
+    pub grouped_threads: bool,
 }
 
 impl From<u8> for MessageListFilters<'_> {
@@ -282,7 +349,7 @@ impl MailStore {
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=4 => {}
+            1..=5 => {}
             _ => return Err(format!("unsupported mail database schema {version}").into()),
         }
         if version < 2 {
@@ -305,7 +372,10 @@ impl MailStore {
                 &format!("UPDATE messages AS m SET is_focused={FOCUS_RULE}"),
                 [],
             )?;
-            tx.pragma_update(None, "user_version", 4)?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("schema_m32.sql"))?;
+            tx.pragma_update(None, "user_version", 5)?;
         }
         tx.commit()?;
         Ok(db)
@@ -791,6 +861,7 @@ impl MailStore {
         }
         let db = self.read_db()?;
         let snapshot = db.unchecked_transaction()?;
+        let filter = filter.into();
         let Some((sql, args)) = message_list_query(
             &snapshot,
             folder,
@@ -803,28 +874,32 @@ impl MailStore {
         else {
             return Ok(MessagePageResult::default());
         };
-        let mut items = snapshot
+        let items = snapshot
             .prepare_cached(&sql)?
             .query_map(params_from_iter(args), |r| {
-                Ok((CachedMessage::row(r)?, r.get::<_, i64>("list_sort_at")?))
+                let thread = if filter.grouped_threads {
+                    Some(
+                        serde_json::from_str(r.get_ref("thread_stats")?.as_str()?).map_err(
+                            |err| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    0,
+                                    rusqlite::types::Type::Text,
+                                    Box::new(err),
+                                )
+                            },
+                        )?,
+                    )
+                } else {
+                    None
+                };
+                Ok((
+                    MessageSummary::with_wake_at(CachedMessage::row(r)?, thread, r.get("wake_at")?),
+                    r.get("list_sort_at")?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         snapshot.commit()?;
-        let has_more = items.len() > limit as usize;
-        let next_cursor = if has_more {
-            items.truncate(limit as usize);
-            items.last().map(|(message, sort_at)| MessagePageCursor {
-                received_at: *sort_at,
-                id: message.id,
-            })
-        } else {
-            None
-        };
-        Ok(MessagePageResult {
-            items: items.into_iter().map(|(message, _)| message).collect(),
-            next_cursor,
-            has_more,
-        })
+        Ok(MessagePageResult::from_rows(items, limit))
     }
 
     pub fn unread_message_ids_in_folder(&self, folder: i64) -> StoreResult<Vec<i64>> {
@@ -842,6 +917,55 @@ impl MailStore {
     pub fn message(&self, id: i64) -> StoreResult<Option<CachedMessage>> {
         let db = self.read_db()?;
         message_by_id(&db, id)
+    }
+
+    pub fn message_summary(&self, id: i64) -> StoreResult<Option<MessageSummary>> {
+        one(
+            &*self.read_db()?,
+            "SELECT m.*,s.wake_at FROM messages m
+            LEFT JOIN snoozes s ON s.message_id=m.id WHERE m.id=?1",
+            [id],
+            |r| {
+                Ok(MessageSummary::with_wake_at(
+                    CachedMessage::row(r)?,
+                    None,
+                    r.get("wake_at")?,
+                ))
+            },
+        )
+    }
+
+    pub fn list_thread_messages(
+        &self,
+        account_id: &str,
+        thread_key: &str,
+    ) -> StoreResult<Vec<MessageSummary>> {
+        thread_messages(&*self.read_db()?, account_id, thread_key, None, false)
+    }
+
+    pub fn thread_for_message(&self, id: i64) -> StoreResult<Vec<MessageSummary>> {
+        let db = self.read_db()?;
+        let snapshot = db.unchecked_transaction()?;
+        let hidden = in_hidden_folder("m", THREAD_HIDDEN_ROLES);
+        let anchor = one(
+            &snapshot,
+            &format!("SELECT account_id,thread_key,{hidden} FROM messages m WHERE m.id=?1"),
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )?;
+        let result = if let Some((account, key, hidden)) = anchor {
+            thread_messages(&snapshot, &account, &key, Some(id), hidden)?
+        } else {
+            Vec::new()
+        };
+        snapshot.commit()?;
+        Ok(result)
     }
 
     pub fn message_detail(
@@ -1063,6 +1187,57 @@ pub(crate) fn write_setting<T: Serialize>(
     Ok(())
 }
 
+const THREAD_HIDDEN_ROLES: &str = "'trash','junk'";
+pub(crate) const SEARCH_HIDDEN_ROLES: &str = "'trash','junk','drafts'";
+
+fn in_hidden_folder(alias: &str, roles: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
+        WHERE mf.message_id={alias}.id AND f.role IN ({roles}))"
+    )
+}
+
+pub(crate) fn visible_message(alias: &str, roles: &str) -> String {
+    let hidden = in_hidden_folder(alias, roles);
+    format!("(NOT {hidden} OR EXISTS (SELECT 1 FROM message_folders mf JOIN folders f ON f.id=mf.folder_id
+        WHERE mf.message_id={alias}.id AND (f.role IS NULL OR f.role NOT IN ({roles}))))")
+}
+
+fn preferred_thread_copy(opened: &str, allow_hidden: &str) -> String {
+    let visible = visible_message("d", THREAD_HIDDEN_ROLES);
+    format!("(t.rfc_message_id IS NULL OR t.rfc_message_id='' OR t.id IS {opened} OR NOT EXISTS (
+        SELECT 1 FROM messages d WHERE d.account_id=t.account_id AND d.rfc_message_id=t.rfc_message_id
+          AND d.thread_key=t.thread_key AND (d.id IS {opened} OR d.id<t.id)
+          AND ({allow_hidden} OR {visible})))")
+}
+
+fn thread_messages(
+    db: &Connection,
+    account: &str,
+    key: &str,
+    opened: Option<i64>,
+    allow_hidden: bool,
+) -> StoreResult<Vec<MessageSummary>> {
+    let visible = visible_message("t", THREAD_HIDDEN_ROLES);
+    let preferred = preferred_thread_copy("?3", "?4");
+    rows(
+        db,
+        &format!(
+            "SELECT t.*,s.wake_at FROM messages t LEFT JOIN snoozes s ON s.message_id=t.id
+         WHERE t.account_id=?1 AND t.thread_key=?2 AND (t.thread_key<>'' OR t.id=?3)
+           AND (?4 OR {visible}) AND {preferred} ORDER BY t.received_at,t.id"
+        ),
+        params![account, key, opened, allow_hidden],
+        |r| {
+            Ok(MessageSummary::with_wake_at(
+                CachedMessage::row(r)?,
+                None,
+                r.get("wake_at")?,
+            ))
+        },
+    )
+}
+
 fn message_list_query<'a>(
     db: &Connection,
     folder: Option<i64>,
@@ -1105,8 +1280,8 @@ fn message_list_query<'a>(
     {
         folders.push(counts);
     }
-    let all_senders_scope = folder.is_none() && role.is_none() && filter.sender_addr.is_some();
-    if folders.is_empty() && !snoozed && !all_senders_scope {
+    let all_scope = folder.is_none() && role.is_none();
+    if folders.is_empty() && !snoozed && !all_scope {
         return Ok(None);
     }
 
@@ -1148,17 +1323,20 @@ fn message_list_query<'a>(
         let placeholders = vec!["?"; args.len()].join(",");
         format!("mf.folder_id IN ({placeholders})")
     };
+    let wake_join = "LEFT JOIN snoozes wake ON wake.message_id=m.id";
     let mut from_where = if snoozed {
         args.clear();
         let total: i64 = db.query_row("SELECT total FROM snooze_counts", [], |r| r.get(0))?;
         if total <= SMALL_SCOPE {
-            "FROM snoozes s CROSS JOIN messages m ON m.id=s.message_id WHERE 1".to_owned()
+            "FROM snoozes wake CROSS JOIN messages m ON m.id=wake.message_id WHERE 1".to_owned()
         } else {
-            "FROM messages m WHERE EXISTS (SELECT 1 FROM snoozes s WHERE s.message_id=m.id)"
-                .to_owned()
+            "FROM messages m CROSS JOIN snoozes wake ON wake.message_id=m.id WHERE 1".to_owned()
         }
-    } else if all_senders_scope {
-        "FROM messages m WHERE 1".to_owned()
+    } else if all_scope {
+        format!(
+            "FROM messages m {wake_join} WHERE {}",
+            visible_message("m", SEARCH_HIDDEN_ROLES)
+        )
     } else if by_membership {
         format!(
             "FROM message_folders mf INDEXED BY idx_mf_folder_msg
@@ -1166,7 +1344,7 @@ fn message_list_query<'a>(
         )
     } else {
         format!(
-            "FROM messages m WHERE EXISTS (
+            "FROM messages m {wake_join} WHERE EXISTS (
                  SELECT 1 FROM message_folders mf WHERE mf.message_id=m.id AND {membership})"
         )
     };
@@ -1189,8 +1367,30 @@ fn message_list_query<'a>(
     if let Some(cursor) = cursor {
         args.extend([cursor.received_at.into(), cursor.id.into()]);
     }
+    let thread_scope = filter.grouped_threads.then(|| {
+        let membership = if snoozed {
+            " AND EXISTS (SELECT 1 FROM snoozes WHERE message_id=t.id)".to_owned()
+        } else if all_scope {
+            format!(" AND {}", visible_message("t", SEARCH_HIDDEN_ROLES))
+        } else {
+            let folder_ids = folders.iter().map(|(id, ..)| id.to_string()).collect::<Vec<_>>().join(",");
+            format!(" AND EXISTS (SELECT 1 FROM message_folders tf WHERE tf.message_id=t.id AND tf.folder_id IN ({folder_ids}))")
+        };
+        format!("t.account_id=m.account_id AND t.thread_key=m.thread_key{membership}")
+    });
     let select = |sort: &str, wake_predicate: &str, woken: bool| {
-        let mut sql = format!("SELECT m.*, {sort} AS list_sort_at {from_where}{wake_predicate}");
+        let wake_projection = if by_membership { "" } else { ", wake.wake_at" };
+        let mut sql = format!("SELECT m.*, {sort} AS list_sort_at{wake_projection}");
+        if filter.grouped_threads {
+            let hidden = in_hidden_folder("m", THREAD_HIDDEN_ROLES);
+            let member = visible_message("t", THREAD_HIDDEN_ROLES);
+            let preferred = preferred_thread_copy("m.id", &hidden);
+            sql.push_str(&format!(", CASE WHEN m.thread_key='' THEN json_array(1,NOT m.is_read,m.is_starred,m.has_attachments)
+                ELSE (SELECT json_array(COUNT(*),MAX(NOT t.is_read),MAX(t.is_starred),MAX(t.has_attachments))
+                FROM messages t WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key
+                AND ({member} OR {hidden}) AND {preferred}) END AS thread_stats"));
+        }
+        sql.push_str(&format!(" {from_where}{wake_predicate}"));
         if let Some(focused) = filter.focused {
             // The woken branch must stay ordered by the sparse inbox index.
             let column = if woken {
@@ -1202,6 +1402,32 @@ fn message_list_query<'a>(
         }
         if cursor.is_some() {
             sql.push_str(&format!(" AND ({sort},m.id) < (?,?)"));
+        }
+        if let Some(scope) = &thread_scope {
+            let thread_sort = if use_wake_order {
+                "t.inbox_sort_at"
+            } else {
+                "t.received_at"
+            };
+            sql.push_str(&format!(
+                " AND (m.thread_key='' OR NOT EXISTS (SELECT 1 FROM messages t
+                WHERE {scope} AND ({thread_sort},t.id)>({sort},m.id)"
+            ));
+            for (enabled, condition) in [
+                (filter.unread_only, " AND NOT t.is_read"),
+                (filter.starred_only, " AND t.is_starred"),
+                (filter.has_attachments, " AND t.has_attachments"),
+                (
+                    filter.sender_addr.is_some(),
+                    " AND t.from_addr=m.from_addr COLLATE NOCASE",
+                ),
+                (filter.focused.is_some(), " AND t.is_focused=m.is_focused"),
+            ] {
+                if enabled {
+                    sql.push_str(condition);
+                }
+            }
+            sql.push_str("))");
         }
         if by_membership && folders.len() > 1 {
             sql.push_str(" GROUP BY m.id");
@@ -1224,6 +1450,11 @@ fn message_list_query<'a>(
     if offset != 0 {
         sql.push_str(" OFFSET ?");
         args.push(offset.into());
+    }
+    if by_membership {
+        // Membership-driven lists sort before limiting. Join snoozes only for the selected rows.
+        sql = format!("SELECT page.*,wake.wake_at FROM ({sql}) page
+            LEFT JOIN snoozes wake ON wake.message_id=page.id ORDER BY page.list_sort_at DESC,page.id DESC");
     }
     Ok(Some((sql, args)))
 }
@@ -1461,12 +1692,15 @@ fn save_metadata(
     gmail_id: Option<&str>,
     m: &MessageMetadata,
 ) -> StoreResult<i64> {
+    let unchanged_search_text = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND subject=?2 AND from_name=?3 AND from_addr=?4 AND snippet=?5)",
+    )?.query_row(params![id, m.subject, m.from_name, m.from_addr, m.snippet], |r| r.get::<_, bool>(0))?;
     let focused: bool = db
         .prepare_cached(&format!(
             "SELECT {FOCUS_RULE} FROM (SELECT ?1 AS from_addr, ?2 AS is_bulk) m"
         ))?
         .query_row(params![m.from_addr, m.is_bulk], |r| r.get(0))?;
-    Ok(db.query_row(
+    let id = db.query_row(
         "INSERT INTO messages (id,account_id,gmail_id,rfc_message_id,thread_key,subject,from_addr,from_name,
                   to_json,cc_json,snippet,received_at,is_read,is_starred,has_attachments,is_bulk,is_focused)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
@@ -1480,7 +1714,12 @@ fn save_metadata(
         params![id,account,gmail_id,m.rfc_message_id,m.thread_key,m.subject,m.from_addr,m.from_name,
             serde_json::to_string(&m.to)?,serde_json::to_string(&m.cc)?,m.snippet,m.received_at,m.is_read,m.is_starred,m.has_attachments,m.is_bulk,focused],
         |r| r.get(0),
-    )?)
+    )?;
+    if !unchanged_search_text {
+        crate::search::SearchText::new(&m.subject, &m.from_name, &m.from_addr, &m.snippet)
+            .write(db, id, None)?;
+    }
+    Ok(id)
 }
 
 fn pending(db: &Connection, id: i64) -> StoreResult<bool> {
@@ -1517,7 +1756,7 @@ pub(crate) fn upsert_gmail(
     Ok((id, existing.is_none()))
 }
 
-fn upsert_imap(
+pub(crate) fn upsert_imap(
     db: &Connection,
     folder: &CachedFolder,
     uid: u32,
@@ -1571,7 +1810,26 @@ fn upsert_imap(
     {
         return Ok((id, false));
     }
-    let id = save_metadata(db, existing, &folder.account_id, None, data)?;
+    let mut data = std::borrow::Cow::Borrowed(data);
+    let root = Some(data.thread_key.as_str())
+        .filter(|key| !key.is_empty() && Some(*key) != data.rfc_message_id.as_deref());
+    let mut inherited = None;
+    for reference in [root, data.thread_parent.as_deref()].into_iter().flatten() {
+        if let Some(key) = one(
+            db,
+            "SELECT thread_key FROM messages WHERE account_id=?1 AND rfc_message_id=?2
+            AND gmail_id IS NULL AND thread_key<>'' ORDER BY id LIMIT 1",
+            params![folder.account_id, reference],
+            |r| r.get::<_, String>(0),
+        )? {
+            inherited = Some(key);
+            break;
+        }
+    }
+    if let Some(key) = inherited.filter(|key| *key != data.thread_key) {
+        data.to_mut().thread_key = key;
+    }
+    let id = save_metadata(db, existing, &folder.account_id, None, &data)?;
     db.execute("INSERT INTO message_folders VALUES (?1,?2,?3) ON CONFLICT(message_id,folder_id) DO UPDATE SET uid=excluded.uid",
         params![id,folder.id,uid])?;
     db.execute("UPDATE messages SET needs_relocate=0 WHERE id=?1", [id])?;
@@ -1636,7 +1894,7 @@ impl MailStore {
             }
             if let Some(recent) = &delta.recent_uids {
                 let observed: HashSet<_> = recent.iter().copied().collect();
-                let first = recent.iter().min().copied().unwrap_or(0);
+                let first = recent.iter().min().copied();
                 let memberships = rows(
                     tx,
                     "SELECT message_id,uid FROM message_folders WHERE folder_id=?1
@@ -1647,7 +1905,7 @@ impl MailStore {
                 for (message, uid) in memberships {
                     // A no-COPYUID move may still be propagating. A window cannot disprove its presence.
                     if uid.is_some_and(|uid| {
-                        (delta.reset || delta.complete_membership || uid >= first)
+                        (delta.complete_membership || first.is_some_and(|first| uid >= first))
                             && !observed.contains(&uid)
                     }) || (uid.is_none() && invalidated.contains(&message))
                     {
@@ -1960,6 +2218,10 @@ mod m25_tests;
 mod m31_tests;
 
 #[cfg(test)]
+#[path = "store_m32_tests.rs"]
+mod m32_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -2006,7 +2268,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
-                4
+                5
             );
             assert_eq!(
                 db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, u32>(0))?,

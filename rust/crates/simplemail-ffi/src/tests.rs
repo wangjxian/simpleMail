@@ -695,20 +695,39 @@ async fn keyset_ffi_filters_and_marks_folder_read() {
         )
         .unwrap();
     let first = store
-        .upsert_imap_message(inbox, 1, &MessageMetadata::default())
+        .upsert_imap_message(
+            inbox,
+            1,
+            &MessageMetadata {
+                thread_key: "root@example.test".into(),
+                ..Default::default()
+            },
+        )
         .unwrap();
     let second = store
         .upsert_imap_message(
             inbox,
             2,
             &MessageMetadata {
+                thread_key: "root@example.test".into(),
+                subject: "电子发票报销".into(),
+                from_addr: "finance@example.test".into(),
                 is_starred: true,
                 has_attachments: true,
                 ..Default::default()
             },
         )
         .unwrap();
-    for filter in [MessageFilter::Starred, MessageFilter::WithAttachments] {
+    for filter in [
+        FfiMessageListFilter {
+            starred_only: true,
+            ..Default::default()
+        },
+        FfiMessageListFilter {
+            has_attachments: true,
+            ..Default::default()
+        },
+    ] {
         let page = engine
             .list_messages_page(
                 MessageListScope::Folder { folder_id: inbox },
@@ -724,13 +743,17 @@ async fn keyset_ffi_filters_and_marks_folder_read() {
     let scope = || MessageListScope::Unified {
         role: "inbox".into(),
     };
+    let unread = || FfiMessageListFilter {
+        unread_only: true,
+        ..Default::default()
+    };
     let page = engine
-        .list_messages_page(scope(), MessageFilter::Unread, None, 1)
+        .list_messages_page(scope(), unread(), None, 1)
         .unwrap();
     assert_eq!(page.items[0].id, second);
     assert!(page.has_more);
     let page = engine
-        .list_messages_page(scope(), MessageFilter::Unread, page.next_cursor, 1)
+        .list_messages_page(scope(), unread(), page.next_cursor, 1)
         .unwrap();
     assert_eq!(page.items[0].id, first);
     assert!(page.next_cursor.is_none());
@@ -739,10 +762,77 @@ async fn keyset_ffi_filters_and_marks_folder_read() {
     assert_eq!(engine.unified_counts().unwrap().inbox, 0);
     assert!(
         engine
-            .list_messages_page(scope(), MessageFilter::Unread, None, 1)
+            .list_messages_page(scope(), unread(), None, 1)
             .unwrap()
             .items
             .is_empty()
     );
+    let found = engine
+        .search_local(
+            "发票".into(),
+            Some(account.id.clone()),
+            false,
+            true,
+            10,
+            None,
+        )
+        .unwrap();
+    assert_eq!(found.items[0].id, second);
+    assert_eq!(
+        engine
+            .list_thread_messages(second)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+    engine
+        .set_sender_focus_override("finance@example.test".into(), Some(false))
+        .unwrap();
+    let focused = engine
+        .list_messages_page(
+            scope(),
+            FfiMessageListFilter {
+                focus: FfiFocusFilter::Other,
+                grouped_threads: true,
+                ..Default::default()
+            },
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(focused.items[0].id, second);
+    assert_eq!(focused.items[0].thread_count, 2);
+    assert!(
+        matches!(engine.archive_messages(vec![second]), Err(MailError::ArchiveFolderMissing { account_id }) if account_id == account.id)
+    );
+    engine.disable_archive(account.id.clone()).await.unwrap();
+    assert_eq!(engine.list_accounts().unwrap()[0].archive_mode, "disabled");
+    assert!(
+        matches!(engine.archive_messages(vec![second]), Err(MailError::ArchiveDisabled { account_id }) if account_id == account.id)
+    );
+    let wake_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 60;
+    engine.snooze_messages(vec![second], wake_at).unwrap();
+    let snoozed = engine
+        .list_messages_page(
+            MessageListScope::Unified {
+                role: "snoozed".into(),
+            },
+            Default::default(),
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(snoozed.items[0].id, second);
+    assert_eq!(snoozed.items[0].snooze_wake_at, Some(wake_at));
+    engine.unsnooze_messages(vec![second]).unwrap();
+    let restored = engine.message_summary(second).unwrap().unwrap();
+    assert!(restored.is_read);
+    assert!(restored.snooze_wake_at.is_none());
     engine.shutdown().await;
 }

@@ -44,6 +44,7 @@ pub(crate) struct State {
     runtime: Mutex<Option<Runtime>>,
     handle: Handle,
     listeners: Mutex<Vec<JoinHandle<()>>>,
+    search_backfill: Mutex<Option<JoinHandle<()>>>,
     snooze_cancel: watch::Sender<bool>,
 }
 
@@ -76,6 +77,7 @@ impl Drop for AccountTasks {
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.snooze_cancel.send_replace(true);
         for task in self.listeners.get_mut().unwrap().drain(..) {
             task.abort();
         }
@@ -93,6 +95,14 @@ fn offline<'a, T>() -> ProviderFuture<'a, T> {
 
 impl MailProvider for OfflineProvider {
     fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>> {
+        offline()
+    }
+    fn search_remote<'a>(
+        &'a self,
+        _: &'a str,
+        _: Arc<core::provider::RemoteSearchKnown>,
+        _: usize,
+    ) -> ProviderFuture<'a, core::provider::RemoteSearchPage> {
         offline()
     }
     fn set_read<'a>(&'a self, _: &'a MessageLocation, _: bool) -> ProviderFuture<'a, ()> {
@@ -356,6 +366,7 @@ impl SimpleMailEngine {
                 runtime: Mutex::new(Some(runtime)),
                 handle,
                 listeners: Mutex::default(),
+                search_backfill: Mutex::default(),
                 snooze_cancel,
             }),
         });
@@ -475,6 +486,24 @@ impl SimpleMailEngine {
                 state.warn(message);
             }
         }
+        let (store, cache, cancel) = (
+            state.store.clone(),
+            state.cache.clone(),
+            state.snooze_cancel.subscribe(),
+        );
+        *state.search_backfill.lock().unwrap() = Some(state.handle.spawn_blocking(move || {
+            let cancelled = || *cancel.borrow();
+            while !cancelled() {
+                match cache.backfill_search_batch(&store, cancelled) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("Could not backfill the mail search index: {error}");
+                        break;
+                    }
+                }
+            }
+        }));
         Ok(engine)
     }
 
@@ -496,6 +525,10 @@ impl SimpleMailEngine {
             return;
         }
         state.snooze_cancel.send_replace(true);
+        let backfill = state.search_backfill.lock().unwrap().take();
+        if let Some(backfill) = backfill {
+            let _ = backfill.await;
+        }
         let accounts = std::mem::take(&mut *state.accounts.lock().unwrap());
         for account in accounts.values() {
             account.cancel.send_replace(true);

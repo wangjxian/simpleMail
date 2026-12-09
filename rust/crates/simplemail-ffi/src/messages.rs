@@ -1,9 +1,12 @@
 use crate::{
     core::{
         cache::CURRENT_PAPER_VERSION,
-        provider::{FolderRole, MailAddress, MailEvent},
-        queue::Operation,
-        store::{CachedFolder, CachedMessage, Contact, MessagePageCursor as StorePageCursor},
+        provider::{FolderRole, MailAddress, MailEvent, ProviderError},
+        queue::{ArchiveError, Operation},
+        store::{
+            CachedFolder, CachedMessage, Contact, MessageListFilters,
+            MessagePageCursor as StorePageCursor, MessagePageResult, MessageSummary, StoreResult,
+        },
     },
     *,
 };
@@ -45,6 +48,7 @@ pub struct FfiUnifiedCounts {
     pub sent: i64,
     pub trash: i64,
     pub junk: i64,
+    pub snoozed: i64,
 }
 
 #[derive(uniffi::Enum)]
@@ -59,6 +63,41 @@ pub enum MessageFilter {
     Unread,
     Starred,
     WithAttachments,
+}
+
+#[derive(Clone, Copy, Default, uniffi::Enum)]
+pub enum FfiFocusFilter {
+    #[default]
+    All,
+    Focused,
+    Other,
+}
+
+#[derive(Default, uniffi::Record)]
+pub struct FfiMessageListFilter {
+    pub focus: FfiFocusFilter,
+    pub unread_only: bool,
+    pub starred_only: bool,
+    pub has_attachments: bool,
+    pub sender_addr: Option<String>,
+    pub grouped_threads: bool,
+}
+
+impl FfiMessageListFilter {
+    fn store_value(&self) -> MessageListFilters<'_> {
+        MessageListFilters {
+            focused: match self.focus {
+                FfiFocusFilter::All => None,
+                FfiFocusFilter::Focused => Some(true),
+                FfiFocusFilter::Other => Some(false),
+            },
+            unread_only: self.unread_only,
+            starred_only: self.starred_only,
+            has_attachments: self.has_attachments,
+            sender_addr: self.sender_addr.as_deref(),
+            grouped_threads: self.grouped_threads,
+        }
+    }
 }
 
 impl MessageFilter {
@@ -76,6 +115,7 @@ impl MessageListScope {
     fn store_scope(self) -> Result<(Option<i64>, Option<FolderRole>), MailError> {
         match self {
             Self::Folder { folder_id } => Ok((Some(folder_id), None)),
+            Self::Unified { role } if role == "all" => Ok((None, None)),
             Self::Unified { role: name } => Ok((None, Some(role(&name)?))),
         }
     }
@@ -87,10 +127,54 @@ pub struct MessagePageCursor {
     pub id: i64,
 }
 
+impl From<MessagePageCursor> for StorePageCursor {
+    fn from(cursor: MessagePageCursor) -> Self {
+        Self {
+            received_at: cursor.received_at,
+            id: cursor.id,
+        }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct MessagePage {
     pub items: Vec<FfiMessageSummary>,
     pub next_cursor: Option<MessagePageCursor>,
+    pub has_more: bool,
+}
+
+impl From<MessagePageResult> for MessagePage {
+    fn from(page: MessagePageResult) -> Self {
+        Self {
+            items: page.items.into_iter().map(Into::into).collect(),
+            next_cursor: page.next_cursor.map(|cursor| MessagePageCursor {
+                received_at: cursor.received_at,
+                id: cursor.id,
+            }),
+            has_more: page.has_more,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct FfiRemoteSearchWarning {
+    pub account_id: String,
+    pub kind: FfiRemoteSearchWarningKind,
+    pub message: String,
+}
+
+#[derive(uniffi::Enum)]
+pub enum FfiRemoteSearchWarningKind {
+    UnsupportedCharset,
+    AuthRequired,
+    NetworkOrTimeout,
+    Other,
+}
+
+#[derive(Default, uniffi::Record)]
+pub struct FfiRemoteSearchResult {
+    pub matches: Vec<FfiMessageSummary>,
+    pub warnings: Vec<FfiRemoteSearchWarning>,
     pub has_more: bool,
 }
 
@@ -106,6 +190,13 @@ pub struct FfiMessageSummary {
     pub is_read: bool,
     pub is_starred: bool,
     pub has_attachments: bool,
+    pub thread_key: String,
+    pub thread_count: u32,
+    pub thread_unread: bool,
+    pub thread_starred: bool,
+    pub thread_has_attachments: bool,
+    pub is_focused: bool,
+    pub snooze_wake_at: Option<i64>,
 }
 
 impl From<CachedMessage> for FfiMessageSummary {
@@ -121,6 +212,26 @@ impl From<CachedMessage> for FfiMessageSummary {
             is_read: m.is_read,
             is_starred: m.is_starred,
             has_attachments: m.has_attachments,
+            thread_key: m.thread_key,
+            thread_count: 1,
+            thread_unread: !m.is_read,
+            thread_starred: m.is_starred,
+            thread_has_attachments: m.has_attachments,
+            is_focused: m.is_focused,
+            snooze_wake_at: None,
+        }
+    }
+}
+
+impl From<MessageSummary> for FfiMessageSummary {
+    fn from(m: MessageSummary) -> Self {
+        Self {
+            thread_count: m.thread_count,
+            thread_unread: m.thread_unread,
+            thread_starred: m.thread_starred,
+            thread_has_attachments: m.thread_has_attachments,
+            snooze_wake_at: m.snooze_wake_at,
+            ..m.message.into()
         }
     }
 }
@@ -169,6 +280,8 @@ pub struct FfiMessageDetail {
     pub has_remote_images: bool,
     pub tracker_count: u32,
     pub sender_trusted: bool,
+    pub sender_focus_override: Option<bool>,
+    pub sender_blocked: bool,
     pub csp_blocked: String,
     pub csp_allowed: String,
     pub attachments: Vec<FfiAttachment>,
@@ -209,6 +322,7 @@ fn role(value: &str) -> Result<FolderRole, MailError> {
         "junk" => Ok(FolderRole::Junk),
         "starred" => Ok(FolderRole::Starred),
         "important" => Ok(FolderRole::Important),
+        "snoozed" => Ok(FolderRole::Snoozed),
         _ => Err(failure("Unknown folder role")),
     }
 }
@@ -240,7 +354,10 @@ impl SimpleMailEngine {
             })
             .collect::<Result<Vec<_>, MailError>>()?;
         for (tasks, id, operation) in planned {
-            tasks.queue.enqueue_op(id, operation).map_err(failure)?;
+            tasks
+                .queue
+                .enqueue_op(id, operation)
+                .map_err(archive_error)?;
         }
         Ok(())
     }
@@ -252,7 +369,7 @@ impl SimpleMailEngine {
                 return state
                     .store
                     .archive_operation(&message.account_id)
-                    .map_err(failure);
+                    .map_err(archive_error);
             }
             let a = state.account(&message.account_id)?;
             let target = if a.transport == "gmail_api" {
@@ -292,6 +409,53 @@ impl SimpleMailEngine {
     }
 }
 
+fn archive_error(error: Box<dyn std::error::Error + Send + Sync>) -> MailError {
+    match error.downcast::<ArchiveError>() {
+        Ok(error) => match *error {
+            ArchiveError::FolderMissing { account_id } => {
+                MailError::ArchiveFolderMissing { account_id }
+            }
+            ArchiveError::Disabled { account_id } => MailError::ArchiveDisabled { account_id },
+        },
+        Err(error) => failure(error),
+    }
+}
+
+impl runtime::State {
+    fn messages_changed(
+        &self,
+        accounts: impl IntoIterator<Item = String>,
+    ) -> Result<(), MailError> {
+        for account_id in accounts {
+            let folder_ids = self
+                .store
+                .folders(&account_id)
+                .map_err(failure)?
+                .into_iter()
+                .map(|f| f.id)
+                .collect();
+            self.events
+                .send(MailEvent::MessagesUpdated {
+                    account_id,
+                    folder_ids,
+                })
+                .ok();
+        }
+        Ok(())
+    }
+
+    fn sender_rule_changed(&self, update: StoreResult<()>) -> Result<(), MailError> {
+        update.map_err(failure)?;
+        self.messages_changed(
+            self.store
+                .accounts()
+                .map_err(failure)?
+                .into_iter()
+                .map(|a| a.id),
+        )
+    }
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl SimpleMailEngine {
     pub fn list_folders(&self, account_id: String) -> Result<Vec<FfiFolder>, MailError> {
@@ -322,6 +486,7 @@ impl SimpleMailEngine {
             sent: counts.sent,
             trash: counts.trash,
             junk: counts.junk,
+            snoozed: counts.snoozed,
         })
     }
 
@@ -432,34 +597,29 @@ impl SimpleMailEngine {
     pub fn list_messages_page(
         &self,
         scope: MessageListScope,
-        filter: MessageFilter,
+        filter: FfiMessageListFilter,
         cursor: Option<MessagePageCursor>,
         limit: u32,
     ) -> Result<MessagePage, MailError> {
         let store = &self.state()?.store;
         let (folder, role) = scope.store_scope()?;
-        let cursor = cursor.map(|cursor| StorePageCursor {
-            received_at: cursor.received_at,
-            id: cursor.id,
-        });
-        let page = store
-            .list_messages_page(folder, role, filter.store_value(), cursor, limit)
-            .map_err(failure)?;
-        Ok(MessagePage {
-            items: page.items.into_iter().map(Into::into).collect(),
-            next_cursor: page.next_cursor.map(|cursor| MessagePageCursor {
-                received_at: cursor.received_at,
-                id: cursor.id,
-            }),
-            has_more: page.has_more,
-        })
+        store
+            .list_messages_page(
+                folder,
+                role,
+                filter.store_value(),
+                cursor.map(Into::into),
+                limit,
+            )
+            .map(Into::into)
+            .map_err(failure)
     }
 
     pub fn message_summary(&self, message_id: i64) -> Result<Option<FfiMessageSummary>, MailError> {
         Ok(self
             .state()?
             .store
-            .message(message_id)
+            .message_summary(message_id)
             .map_err(failure)?
             .map(Into::into))
     }
@@ -511,6 +671,155 @@ impl SimpleMailEngine {
         self.move_to_role(message_ids, FolderRole::Archive)
     }
 
+    pub async fn create_archive_and_archive(
+        &self,
+        account_id: String,
+        message_ids: Vec<i64>,
+    ) -> Result<(), MailError> {
+        self.state()?
+            .tasks(&account_id)?
+            .queue
+            .create_archive_and_archive(&message_ids)
+            .await
+            .map_err(archive_error)
+    }
+
+    pub async fn disable_archive(&self, account_id: String) -> Result<(), MailError> {
+        self.state()?
+            .tasks(&account_id)?
+            .queue
+            .disable_archive()
+            .await
+            .map_err(failure)
+    }
+
+    pub fn snooze_messages(&self, message_ids: Vec<i64>, wake_at: i64) -> Result<(), MailError> {
+        let state = self.state()?;
+        state.messages_changed(
+            state
+                .store
+                .snooze_messages(&message_ids, wake_at)
+                .map_err(failure)?,
+        )
+    }
+
+    pub fn unsnooze_messages(&self, message_ids: Vec<i64>) -> Result<(), MailError> {
+        let state = self.state()?;
+        state.messages_changed(
+            state
+                .store
+                .unsnooze_messages(&message_ids, false)
+                .map_err(failure)?,
+        )
+    }
+
+    pub fn list_thread_messages(
+        &self,
+        message_id: i64,
+    ) -> Result<Vec<FfiMessageSummary>, MailError> {
+        Ok(self
+            .state()?
+            .store
+            .thread_for_message(message_id)
+            .map_err(failure)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn search_local(
+        &self,
+        query: String,
+        account_id: Option<String>,
+        unread_only: bool,
+        has_attachments: bool,
+        limit: u32,
+        cursor: Option<MessagePageCursor>,
+    ) -> Result<MessagePage, MailError> {
+        self.state()?
+            .store
+            .search_messages(
+                &query,
+                account_id.as_deref(),
+                unread_only,
+                has_attachments,
+                limit,
+                cursor.map(Into::into),
+            )
+            .map(Into::into)
+            .map_err(failure)
+    }
+
+    pub async fn search_remote(
+        &self,
+        query: String,
+        account_id: Option<String>,
+    ) -> Result<FfiRemoteSearchResult, MailError> {
+        let state = self.state()?;
+        let query = query.trim();
+        let mut result = FfiRemoteSearchResult::default();
+        if query.is_empty() {
+            return Ok(result);
+        }
+        let accounts = if let Some(id) = account_id {
+            vec![state.account(&id)?]
+        } else {
+            state.store.accounts().map_err(failure)?
+        };
+        let query: Arc<str> = query.into();
+        let mut searches = tokio::task::JoinSet::new();
+        for account in accounts.into_iter().filter(|account| !account.sync_paused) {
+            let provider = match state.tasks(&account.id) {
+                Ok(tasks) => tasks.provider.clone(),
+                Err(error) => {
+                    result.warnings.push(FfiRemoteSearchWarning {
+                        account_id: account.id,
+                        kind: FfiRemoteSearchWarningKind::Other,
+                        message: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let (sync, query) = (state.sync.clone(), query.clone());
+            searches.spawn(async move {
+                let hits = sync.search_remote(&account.id, &*provider, &query).await;
+                (account.id, hits)
+            });
+        }
+        while let Some(task) = searches.join_next().await {
+            let (account_id, hits) = task.map_err(failure)?;
+            match hits {
+                Ok(hits) => {
+                    result.has_more |= hits.has_more;
+                    result
+                        .matches
+                        .extend(hits.matches.into_iter().map(FfiMessageSummary::from));
+                }
+                Err(error) => result.warnings.push(FfiRemoteSearchWarning {
+                    account_id,
+                    kind: match error {
+                        ProviderError::UnsupportedSearchCharset => {
+                            FfiRemoteSearchWarningKind::UnsupportedCharset
+                        }
+                        ProviderError::AuthExpired(_) => FfiRemoteSearchWarningKind::AuthRequired,
+                        ProviderError::Transient(_) | ProviderError::RateLimited(_) => {
+                            FfiRemoteSearchWarningKind::NetworkOrTimeout
+                        }
+                        _ => FfiRemoteSearchWarningKind::Other,
+                    },
+                    message: error.to_string(),
+                }),
+            }
+        }
+        result
+            .warnings
+            .sort_unstable_by(|a, b| a.account_id.cmp(&b.account_id));
+        result
+            .matches
+            .sort_unstable_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
+        Ok(result)
+    }
+
     pub fn trash_messages(&self, message_ids: Vec<i64>) -> Result<(), MailError> {
         self.move_to_role(message_ids, FolderRole::Trash)
     }
@@ -524,15 +833,11 @@ impl SimpleMailEngine {
         let loaded = self.load_body(&account_id, message_id).await?;
         let message = state
             .store
-            .message(message_id)
+            .message_summary(message_id)
             .map_err(failure)?
             .filter(|m| m.account_id == account_id)
             .ok_or_else(|| failure("Message no longer exists"))?;
-        let trust = state
-            .store
-            .contact(&message.from_addr)
-            .map_err(failure)?
-            .is_some_and(|c| c.trust_remote_images);
+        let contact = state.store.contact(&message.from_addr).map_err(failure)?;
         Ok(FfiMessageDetail {
             to: addresses(&message.to_json),
             cc: addresses(&message.cc_json),
@@ -549,7 +854,9 @@ impl SimpleMailEngine {
             plain_text: loaded.body.plain_text,
             has_remote_images: loaded.body.privacy.has_remote_images,
             tracker_count: loaded.body.privacy.tracker_count,
-            sender_trusted: trust,
+            sender_trusted: contact.as_ref().is_some_and(|c| c.trust_remote_images),
+            sender_focus_override: contact.as_ref().and_then(|c| c.focus_override),
+            sender_blocked: contact.is_some_and(|c| c.is_blocked),
             csp_blocked: csp_header(false).into(),
             csp_allowed: csp_header(true).into(),
             attachments: loaded
@@ -625,10 +932,26 @@ impl SimpleMailEngine {
     }
 
     pub fn set_sender_blocked(&self, email: String, blocked: bool) -> Result<(), MailError> {
-        self.state()?
-            .store
-            .set_sender_blocked(&email, blocked)
-            .map_err(failure)
+        let state = self.state()?;
+        state.sender_rule_changed(state.store.set_sender_blocked(&email, blocked))
+    }
+
+    pub fn set_sender_focus_override(
+        &self,
+        email: String,
+        focused: Option<bool>,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        state.sender_rule_changed(state.store.set_sender_focus_override(&email, focused))
+    }
+
+    pub fn set_domain_focus_override(
+        &self,
+        domain: String,
+        focused: Option<bool>,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        state.sender_rule_changed(state.store.set_domain_focus_override(&domain, focused))
     }
 
     pub fn list_contacts(&self) -> Result<Vec<FfiContact>, MailError> {

@@ -63,7 +63,7 @@ impl AppleLocalTranslator for Apple {
                         source_lang,
                         target_lang,
                     },
-                    MailError::Failed { message } => TranslateError::Local(message),
+                    error => TranslateError::Local(error.to_string()),
                 })
         })
     }

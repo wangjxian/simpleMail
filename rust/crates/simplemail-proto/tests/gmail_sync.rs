@@ -52,6 +52,7 @@ struct Data {
     draft_requests: Vec<(String, String, Option<String>)>,
     sent_raw: Option<String>,
     bark_pushes: Vec<String>,
+    search_queries: Vec<String>,
 }
 
 struct Mock {
@@ -398,6 +399,30 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
                 return reply(404, json!({"error":"label deleted"}));
             }
             let limit = query["maxResults"].parse::<usize>().unwrap();
+            if let Some(q) = query.get("q")
+                && q.starts_with("subject:")
+            {
+                assert!(label.is_none());
+                assert_eq!(limit, 500);
+                data.search_queries.push(q.to_string());
+                return if query.get("pageToken").is_some_and(|page| page == "older") {
+                    let mut ids = data
+                        .messages
+                        .keys()
+                        .filter(|id| id.starts_with("older-search-"))
+                        .collect::<Vec<_>>();
+                    ids.sort_unstable();
+                    reply(
+                        200,
+                        json!({"messages": ids.into_iter().map(|id| json!({"id":id})).collect::<Vec<_>>()}),
+                    )
+                } else {
+                    reply(
+                        200,
+                        json!({"messages": [{"id": "known-mail"}], "nextPageToken": "older"}),
+                    )
+                };
+            }
             let excludes_snoozed = query
                 .get("q")
                 .is_some_and(|q| q.contains("-label:SimpleMail/Snoozed"));
@@ -514,6 +539,97 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
         }
         _ => reply(404, json!({"error":"unmapped fixture request"})),
     }
+}
+
+#[tokio::test]
+async fn gmail_remote_search_passes_query_and_caches_batch_results() -> Result<()> {
+    let mut data = seeded(0);
+    data.messages
+        .insert("older-search-result".into(), Labels::new());
+    for n in 0..49 {
+        data.messages
+            .insert(format!("older-search-window-{n:02}"), Labels::new());
+    }
+    data.messages
+        .insert("older-search-z-tail".into(), Labels::new());
+    let mock = Mock::new(data).await?;
+    let provider = mock.gmail("fixture-token")?;
+    let store = Arc::new(MailStore::open_in_memory()?);
+    store.insert_account(&Account {
+        id: "search".into(),
+        email: "search@example.test".into(),
+        transport: "gmail_api".into(),
+        keychain_ref: "test:search".into(),
+        ..Default::default()
+    })?;
+    store.upsert_gmail_message(
+        "search",
+        &simplemail_core::provider::GmailMessage {
+            id: "known-mail".into(),
+            ..Default::default()
+        },
+    )?;
+    let (events, mut received) = broadcast::channel(16);
+    let sync = SyncCoordinator::new(store.clone(), Arc::new(events));
+    let query = "subject:发票 newer_than:5y";
+    let result = sync.search_remote("search", &provider, query).await?;
+    assert!(result.has_more);
+    let hits = result.matches;
+    assert_eq!(hits.len(), 50);
+    assert_eq!(hits[0].thread_key, "thread-older-search-result");
+    assert_eq!(
+        store.unified_messages(FolderRole::Archive, 50, 0)?.len(),
+        50
+    );
+    assert_eq!(
+        store.message(hits[0].id)?.unwrap().gmail_id.as_deref(),
+        Some("older-search-result")
+    );
+    assert_eq!(
+        store
+            .search_messages(
+                "older-search-result",
+                Some("search"),
+                false,
+                false,
+                10,
+                None
+            )?
+            .items[0]
+            .id,
+        hits[0].id
+    );
+    assert!(matches!(
+        received.try_recv()?,
+        MailEvent::FoldersUpdated { .. }
+    ));
+    assert!(matches!(
+        received.try_recv()?,
+        MailEvent::MessagesUpdated { .. }
+    ));
+    assert!(received.try_recv().is_err());
+    let tail = sync.search_remote("search", &provider, query).await?;
+    assert!(!tail.has_more);
+    assert_eq!(tail.matches.len(), 1);
+    assert_eq!(tail.matches[0].thread_key, "thread-older-search-z-tail");
+    assert!(
+        sync.search_remote("search", &provider, query)
+            .await?
+            .matches
+            .is_empty()
+    );
+    store.set_sync_paused("search", true)?;
+    assert!(
+        sync.search_remote("search", &provider, query)
+            .await?
+            .matches
+            .is_empty()
+    );
+    let data = mock.data.lock().unwrap();
+    assert_eq!(data.search_queries, [query; 6]);
+    assert_eq!(data.batch_sizes, [10, 10, 10, 10, 10, 1, 1]);
+    assert!(!data.checks.contains_key("known-mail"));
+    Ok(())
 }
 
 const ATTACHMENT_RAW: &[u8] = b"Subject: Gmail M2.2\r\nContent-Type: multipart/mixed; boundary=A\r\n\r\n\

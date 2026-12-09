@@ -54,6 +54,7 @@ fn focus_priority_updates_cached_mail_and_composes_keyset_filters() -> StoreResu
         starred_only: true,
         has_attachments: true,
         sender_addr: Some("SALES@example.test"),
+        grouped_threads: false,
     };
     let page = store.list_messages_page(None, Some(FolderRole::Inbox), filter, None, 1)?;
     assert_eq!(page.items[0].id, newest);

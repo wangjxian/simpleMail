@@ -2,16 +2,16 @@ use super::{tests::*, *};
 use rusqlite::StatementStatus;
 use std::{fs, path::PathBuf, sync::mpsc, thread, time::Instant};
 
-struct TestDb(PathBuf);
+pub(super) struct TestDb(PathBuf);
 
 impl TestDb {
-    fn new() -> StoreResult<Self> {
+    pub(super) fn new() -> StoreResult<Self> {
         let dir = std::env::temp_dir().join(format!("simplemail-m25-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.0.join("mail.db")
     }
 }
@@ -23,8 +23,8 @@ impl Drop for TestDb {
 }
 
 #[test]
-fn v1_through_v3_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
-    for version in [1, 2, 3] {
+fn v1_through_v4_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
+    for version in [1, 2, 3, 4] {
         let file = TestDb::new()?;
         {
             let db = Connection::open(file.path())?;
@@ -32,8 +32,11 @@ fn v1_through_v3_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
             if version >= 2 {
                 db.execute_batch(include_str!("schema_m23.sql"))?;
             }
-            if version == 3 {
+            if version >= 3 {
                 db.execute_batch(include_str!("schema_m25.sql"))?;
+            }
+            if version == 4 {
+                db.execute_batch(include_str!("schema_m31.sql"))?;
             }
             db.pragma_update(None, "user_version", version)?;
             db.execute_batch(
@@ -50,10 +53,15 @@ fn v1_through_v3_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
             if version >= 2 {
                 db.execute("UPDATE drafts SET edit_version=7 WHERE id=1", [])?;
             }
+            if version >= 3 {
+                db.execute(
+                    "UPDATE folders SET unread_count=1,total_count=1 WHERE id=1",
+                    [],
+                )?;
+            }
             if version == 3 {
                 db.execute_batch(
-                    r#"UPDATE folders SET unread_count=1,total_count=1;
-                     UPDATE messages SET from_addr='History@example.test',is_focused=0,
+                    r#"UPDATE messages SET from_addr='History@example.test',is_focused=0,
                          to_json='[{"email":"inbox-only@example.test"}]' WHERE id=1;
                      INSERT INTO messages(id,account_id,thread_key,received_at,from_addr)
                        VALUES (2,'legacy','snoozed',100,'Cc@example.test');
@@ -73,7 +81,7 @@ fn v1_through_v3_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
         let db = store.read_db()?;
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
-            4
+            5
         );
         for name in [
             "idx_mf_folder_msg",
@@ -99,6 +107,12 @@ fn v1_through_v3_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
         assert_eq!(edit_version, if version >= 2 { 7 } else { 0 });
         drop(db);
         assert_eq!(store.message(1)?.unwrap().subject, "Saved message");
+        assert!(
+            store
+                .search_messages("saved message", None, false, false, 10, None)?
+                .items
+                .is_empty()
+        );
         assert_eq!(store.draft(1)?.unwrap().body_html, "<p>Saved draft</p>");
         assert_eq!(store.folder(1)?.unwrap().total_count, 1);
         assert_eq!(store.unified_unread_counts()?.inbox, 1);
@@ -153,7 +167,7 @@ fn seventy_thousand_message_keyset_plans_and_latency() -> StoreResult<()> {
             "WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM ids WHERE n < 70000)
              INSERT INTO messages(id,account_id,gmail_id,thread_key,received_at,is_read,is_focused)
              SELECT n, CASE WHEN n%7 < 5 THEN 'gmail' ELSE 'imap' END,
-                    CASE WHEN n%7 < 5 THEN CAST(n AS TEXT) END, 'thread',
+                    CASE WHEN n%7 < 5 THEN CAST(n AS TEXT) END, printf('thread-%d',(n-1)/3),
                     CASE WHEN n=70000 THEN 9223372036854775807 ELSE (n-1)/8 END, n%5 != 0, n%2
              FROM ids;",
         )?;
@@ -219,6 +233,23 @@ fn seventy_thousand_message_keyset_plans_and_latency() -> StoreResult<()> {
             cursor = page.next_cursor;
         }
         assert_eq!(read, total);
+    }
+
+    for (page_no, cursor) in [(1, None), (500, deep_cursor)] {
+        let page = measure_page(
+            &store,
+            "Grouped unified inbox",
+            None,
+            Some(FolderRole::Inbox),
+            MessageListFilters {
+                grouped_threads: true,
+                ..Default::default()
+            },
+            cursor,
+            page_no,
+        )?;
+        assert_eq!(page.items.len(), PAGE_SIZE as usize);
+        assert!(page.items.iter().any(|m| m.thread_count > 1));
     }
 
     // Use the unified inbox cursor to check the five-row scopes' deep ranges.
@@ -430,6 +461,7 @@ fn measure_page<'a>(
     let (index, step_budget) = match label {
         "Gmail inbox" | "IMAP inbox" | "Unified inbox" => ("idx_messages_received_id", 4_000),
         "Inbox with woken mail" => ("idx_messages_received_id", 4_000),
+        "Grouped unified inbox" => ("idx_messages_received_id", 18_000),
         "Focused inbox with woken mail" | "Other inbox with woken mail" => {
             ("idx_messages_focus_received_id", 4_000)
         }

@@ -35,6 +35,12 @@ pub enum MailError {
         source_lang: String,
         target_lang: String,
     },
+    ArchiveFolderMissing {
+        account_id: String,
+    },
+    ArchiveDisabled {
+        account_id: String,
+    },
 }
 
 impl std::fmt::Display for MailError {
@@ -48,6 +54,13 @@ impl std::fmt::Display for MailError {
                 f,
                 "Translation language pack is missing ({source_lang} → {target_lang})"
             ),
+            Self::ArchiveFolderMissing { account_id } => write!(
+                f,
+                "Create Archive or disable archiving for account {account_id}"
+            ),
+            Self::ArchiveDisabled { account_id } => {
+                write!(f, "Archiving is disabled for account {account_id}")
+            }
         }
     }
 }

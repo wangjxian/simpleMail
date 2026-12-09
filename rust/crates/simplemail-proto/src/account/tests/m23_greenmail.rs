@@ -6,7 +6,10 @@ use simplemail_core::{
     cache::LocalCache,
     drafts::{ComposePayload, DraftSyncer, save_local_draft},
     outbox::OutboxRunner,
-    provider::{FolderRole, MailAddress, MailEvent, MailProvider, SyncStatus, ToastLevel},
+    provider::{
+        FolderRole, ImapCursor, MailAddress, MailEvent, MailProvider, MessageMetadata,
+        RemoteFolder, SyncStatus, ToastLevel,
+    },
     store::{Account, MailStore},
     sync::{IdleConfig, SyncCoordinator},
 };
@@ -39,6 +42,92 @@ fn workdir() -> Result<PathBuf> {
         .parent()
         .unwrap()
         .to_owned())
+}
+
+#[tokio::test]
+#[ignore = "run rust/test-greenmail.sh"]
+async fn greenmail_m32_searches_utf8_and_opens_cached_hit() -> Result<()> {
+    let account = account("m32");
+    let direct = Arc::new(greenmail_account(&account.email)?);
+    let mut server = direct.imap().await?;
+    for folder in ["Archive", "Trash", "Projects"] {
+        server.create(folder).await?;
+    }
+    for (folder, id, body) in [
+        ("Archive", "invoice", "请检查电子发票及报销材料"),
+        ("Archive", "cached-archive", "新发票"),
+        ("INBOX", "cached-inbox", "收件箱发票"),
+        ("Projects", "project", "项目发票"),
+        ("Trash", "deleted", "已删除的发票"),
+    ] {
+        let raw = format!(
+            "From: Team <team@example.test>\r\nMessage-ID: <{id}@example.test>\r\nSubject: Fixture {id}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{body}\r\n"
+        );
+        server.append(folder, None, None, raw).await?;
+    }
+    let store = Arc::new(MailStore::open_in_memory()?);
+    store.insert_account(&account)?;
+    for (folder, role) in [
+        ("INBOX", FolderRole::Inbox),
+        ("Archive", FolderRole::Archive),
+    ] {
+        let epoch = server.examine(folder).await?.uid_validity;
+        let uid = server.uid_search("ALL").await?.into_iter().max().unwrap();
+        let local = store.upsert_folder(
+            &account.id,
+            &RemoteFolder {
+                remote_name: folder.into(),
+                display_name: folder.into(),
+                role: Some(role),
+                delimiter: None,
+            },
+        )?;
+        store.update_imap_cursor(
+            local,
+            ImapCursor {
+                uid_validity: epoch,
+                ..Default::default()
+            },
+        )?;
+        store.upsert_imap_message(local, uid, &MessageMetadata::default())?;
+    }
+    server.logout().await?;
+    let provider = ImapProvider::from_account(direct);
+    let (events, _) = broadcast::channel(16);
+    let sync = SyncCoordinator::new(store.clone(), Arc::new(events));
+    let result = sync.search_remote(&account.id, &provider, "发票").await?;
+    assert!(!result.has_more);
+    assert_eq!(result.matches.len(), 2);
+    let invoice = result
+        .matches
+        .iter()
+        .find(|m| m.subject == "Fixture invoice")
+        .unwrap();
+    assert!(
+        result
+            .matches
+            .iter()
+            .any(|m| m.subject == "Fixture project")
+    );
+    assert!(
+        sync.search_remote(&account.id, &provider, "发票")
+            .await?
+            .matches
+            .is_empty()
+    );
+    let cache = LocalCache::new(workdir()?.join("m32-search-cache")).await?;
+    let body = cache
+        .load_or_fetch_message_body(&store, &provider, &account.id, invoice.id)
+        .await?;
+    assert!(body.body.plain_text.contains("电子发票"));
+    assert_eq!(
+        store
+            .search_messages("发票", None, false, false, 10, None)?
+            .items[0]
+            .id,
+        invoice.id
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -19,8 +19,10 @@ use simplemail_mime::{
 
 use crate::{
     provider::{MailProvider, MessageLocation, ProviderError},
+    search::{SearchText, body_tokens, same_search_text},
     store::{
         Attachment, CachedMessage, MailStore, StoreResult, locations, message_by_id, one, rows,
+        write_setting,
     },
 };
 
@@ -143,6 +145,81 @@ impl LocalCache {
         .await?
     }
 
+    /// Returns true once the legacy index is complete. Each batch commits its own resume cursor.
+    pub fn backfill_search_batch(
+        &self,
+        store: &MailStore,
+        cancelled: impl Fn() -> bool,
+    ) -> StoreResult<bool> {
+        const KEY: &str = "search_backfill_progress";
+        const BATCH: usize = 100;
+        let (mut cursor, done) = store
+            .setting::<(i64, bool)>(KEY)?
+            .unwrap_or((i64::MIN, false));
+        if done {
+            return Ok(true);
+        }
+        let messages = rows(
+            &*store.read_db()?,
+            "SELECT m.*, (m.body_path IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM message_search_bodies WHERE message_id=m.id)) AS needs_body
+             FROM messages m WHERE m.id>?1 AND (needs_body OR NOT EXISTS (
+                 SELECT 1 FROM messages_fts WHERE rowid=m.id)) ORDER BY m.id LIMIT ?2",
+            params![cursor, BATCH],
+            |row| Ok((CachedMessage::row(row)?, row.get::<_, bool>("needs_body")?)),
+        )?;
+        let mut batch = Vec::with_capacity(messages.len());
+        for (message, needs_body) in messages {
+            if cancelled() {
+                return Ok(false);
+            }
+            let body = if needs_body {
+                let _files = store
+                    .cache_files
+                    .lock()
+                    .map_err(|_| "mail cache lock poisoned")?;
+                let path = self
+                    .message_dir("bodies", &message.account_id, message.id)
+                    .join("body.json");
+                self.cached_body(&message, &path)?
+            } else {
+                None
+            };
+            let text = SearchText::from_message(&message);
+            batch.push((
+                message,
+                text,
+                body.map(|body| body_tokens(&body.plain_text)),
+            ));
+        }
+        let done = batch.len() < BATCH;
+        if cancelled() {
+            return Ok(false);
+        }
+        store.write(|db| {
+            for (snapshot, text, body) in batch {
+                if let Some(current) = message_by_id(db, snapshot.id)? {
+                    if !same_search_text(&snapshot, &current)
+                        || snapshot.body_path != current.body_path
+                    {
+                        // Retry from this row when a sync or body download changed the snapshot.
+                        write_setting(db, KEY, &(cursor, false))?;
+                        return Ok(false);
+                    }
+                    let has_body: bool = db.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM message_search_bodies WHERE message_id=?1)",
+                        [current.id],
+                        |r| r.get(0),
+                    )?;
+                    text.write(db, current.id, body.as_deref().filter(|_| !has_body))?;
+                }
+                cursor = snapshot.id;
+            }
+            write_setting(db, KEY, &(cursor, done))?;
+            Ok(done)
+        })
+    }
+
     fn publish_body(
         &self,
         store: &MailStore,
@@ -199,8 +276,10 @@ impl LocalCache {
         }
         staged.push(self.stage(cid_dir.join("index.json"), &serde_json::to_vec(&cid_types)?)?);
         staged.push(self.stage(body_path.clone(), &serde_json::to_vec(&body)?)?);
+        let text = SearchText::from_message(&message);
+        let tokens = body_tokens(&body.plain_text);
         let loaded = store.write(|tx| {
-            check_location(tx, account, message_id, location)?;
+            let current = check_location(tx, account, message_id, location)?;
             for file in &staged { file.publish()?; }
 
             let mut old: BTreeMap<_, _> = attachments(tx, message_id)?
@@ -232,6 +311,11 @@ impl LocalCache {
                 "UPDATE messages SET body_path=?2,has_attachments=?3 WHERE id=?1",
                 params![message_id, self.path_string(&body_path)?, !attachments.is_empty()],
             )?;
+            if same_search_text(&current, &message) {
+                text.write(tx, message_id, Some(&tokens))?;
+            } else {
+                SearchText::from_message(&current).write(tx, message_id, Some(&tokens))?;
+            }
             Ok(LoadedMessageBody { body, attachments })
         })?;
         File::open(&cid_dir)?.sync_all()?;

@@ -1,4 +1,11 @@
-use std::{fmt, future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
@@ -14,6 +21,7 @@ pub enum ProviderError {
     MailboxUnavailable(String),
     AmbiguousMessage(String),
     HistoryExpired,
+    UnsupportedSearchCharset,
     Other(String),
 }
 
@@ -32,6 +40,7 @@ impl fmt::Display for ProviderError {
                 delay.as_secs().max(1)
             ),
             Self::HistoryExpired => f.write_str("Gmail history cursor expired"),
+            Self::UnsupportedSearchCharset => f.write_str("This IMAP server does not support UTF-8 remote search. Try an English keyword or search locally."),
         }
     }
 }
@@ -42,6 +51,8 @@ pub type ProviderResult<T> = Result<T, ProviderError>;
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = ProviderResult<T>> + Send + 'a>>;
 
 pub const GMAIL_METADATA_BATCH_SIZE: usize = 10;
+pub const REMOTE_SEARCH_LIMIT: usize = 50;
+pub const REMOTE_SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendOutcome {
@@ -110,6 +121,7 @@ pub struct ImapCursor {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessageMetadata {
     pub rfc_message_id: Option<String>,
+    pub thread_parent: Option<String>,
     pub thread_key: String,
     pub subject: String,
     pub from_addr: String,
@@ -163,6 +175,28 @@ pub struct GmailMessage {
 }
 
 pub type MetadataResults = Vec<(String, ProviderResult<GmailMessage>)>;
+
+#[derive(Default)]
+pub struct RemoteSearchKnown {
+    pub gmail_ids: HashSet<String>,
+    pub imap_uids: HashMap<String, (u32, HashSet<u32>)>,
+}
+
+pub struct ImapFolderSearchHits {
+    pub folder: RemoteFolder,
+    pub uid_validity: u32,
+    pub messages: Vec<(u32, MessageMetadata)>,
+}
+
+pub enum RemoteSearchHits {
+    Gmail(Vec<GmailMessage>),
+    Imap(Vec<ImapFolderSearchHits>),
+}
+
+pub struct RemoteSearchPage {
+    pub hits: RemoteSearchHits,
+    pub has_more: bool,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryResult {
@@ -218,6 +252,14 @@ fn unsupported<T>() -> ProviderFuture<'static, T> {
 
 pub trait MailProvider: Send + Sync {
     fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>>;
+    fn search_remote<'a>(
+        &'a self,
+        _query: &'a str,
+        _known: Arc<RemoteSearchKnown>,
+        _limit: usize,
+    ) -> ProviderFuture<'a, RemoteSearchPage> {
+        unsupported()
+    }
     fn sync_folder_imap<'a>(
         &'a self,
         _folder: &'a str,

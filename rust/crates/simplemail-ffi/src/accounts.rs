@@ -60,6 +60,7 @@ pub struct FfiAccount {
     pub smtp: Option<Endpoint>,
     pub client_id: Option<String>,
     pub signature_html: String,
+    pub archive_mode: String,
     pub sync_paused: bool,
     pub color_hex: String,
 }
@@ -172,6 +173,7 @@ impl From<Account> for FfiAccount {
             smtp: endpoint(a.smtp_host, a.smtp_port, a.smtp_tls),
             client_id: a.oauth_client_id,
             signature_html: a.signature_html,
+            archive_mode: a.archive_mode,
             sync_paused: a.sync_paused,
             color_hex,
         }

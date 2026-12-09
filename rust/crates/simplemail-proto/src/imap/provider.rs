@@ -12,10 +12,11 @@ use async_imap::{
 use futures_util::StreamExt;
 use simplemail_core::{
     provider::{
-        DraftUploadOutcome, FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags, MailProvider,
-        MessageLocation, MessageMetadata, MoveOutcome, ProviderError, ProviderFuture,
-        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, SNOOZED_FOLDER,
-        SendOutcome,
+        DraftUploadOutcome, FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags,
+        ImapFolderSearchHits, MailProvider, MessageLocation, MessageMetadata, MoveOutcome,
+        ProviderError, ProviderFuture, ProviderResult, REMOTE_SEARCH_LIMIT, REMOTE_SEARCH_TIMEOUT,
+        RemoteFolder, RemoteLocation, RemoteMessageState, RemoteSearchHits, RemoteSearchKnown,
+        RemoteSearchPage, SNOOZED_FOLDER, SendOutcome,
     },
     sync::SYNC_WINDOW,
 };
@@ -556,11 +557,8 @@ fn attachments(body: &BodyStructure<'_>) -> bool {
         .any(|(name, _)| name.eq_ignore_ascii_case("NAME"))
 }
 
-fn fetch_metadata(uid: u32, attrs: &[AttributeValue<'_>]) -> Option<MessageMetadata> {
+fn fetch_metadata(attrs: &[AttributeValue<'_>]) -> Option<MessageMetadata> {
     let mut data = header_metadata(header(attrs)?);
-    if data.thread_key.is_empty() {
-        data.thread_key = format!("uid:{uid}");
-    }
     if let Some((read, starred, _)) = flags(attrs) {
         data.is_read = read;
         data.is_starred = starred;
@@ -636,7 +634,7 @@ async fn sync_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             parse_error,
             |uid, attrs| {
                 known.push(uid);
-                fetch_metadata(uid, attrs).map(|data| (uid, data))
+                fetch_metadata(attrs).map(|data| (uid, data))
             },
         )
         .await?;
@@ -652,7 +650,7 @@ async fn sync_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             parse_error,
             |uid, attrs| {
                 if (next..remote_next).contains(&uid) {
-                    fetch_metadata(uid, attrs).map(|data| (uid, data))
+                    fetch_metadata(attrs).map(|data| (uid, data))
                 } else {
                     None
                 }
@@ -711,6 +709,145 @@ async fn search_uids<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     })
     .await?;
     Ok(found)
+}
+
+async fn utf8_search<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    query: &str,
+) -> ProviderResult<Vec<u32>> {
+    let literal = format!("{{{}}}", query.len());
+    let (request, pieces) = if query.is_ascii() {
+        let q = quoted(query)?;
+        (
+            format!("UID SEARCH CHARSET UTF-8 OR SUBJECT {q} OR FROM {q} TEXT {q}"),
+            None,
+        )
+    } else {
+        (
+            format!("UID SEARCH CHARSET UTF-8 OR SUBJECT {literal}"),
+            Some([
+                format!("{query} OR FROM {literal}"),
+                format!("{query} TEXT {literal}"),
+                query.to_owned(),
+            ]),
+        )
+    };
+    let mut pieces = pieces.into_iter().flatten();
+    let tag = session.run_command(request).await.map_err(protocol_error)?;
+    let mut found = Vec::new();
+    while let Some(data) = session.read_response().await.map_err(|_| disconnected())? {
+        match data.parsed() {
+            Response::Continue { .. } => {
+                let piece = pieces.next().ok_or_else(|| {
+                    ProviderError::Other("Unexpected IMAP search continuation".into())
+                })?;
+                session
+                    .run_command_untagged(piece)
+                    .await
+                    .map_err(protocol_error)?;
+            }
+            Response::MailboxData(MailboxDatum::Search(uids)) => found.extend_from_slice(uids),
+            Response::Done {
+                tag: returned,
+                status,
+                outcome,
+            } if *returned == tag => {
+                return match status {
+                    Status::Ok => Ok(found),
+                    Status::Bad | Status::No
+                        if matches!(outcome.code, Some(ResponseCode::BadCharset(_)))
+                            || outcome.information.as_ref().is_some_and(|info| {
+                                info.to_ascii_uppercase().contains("CHARSET")
+                            }) =>
+                    {
+                        Err(ProviderError::UnsupportedSearchCharset)
+                    }
+                    Status::No => Err(protocol_error(ImapError::No(
+                        outcome.information.as_deref().unwrap_or_default().into(),
+                    ))),
+                    Status::Bad => Err(protocol_error(ImapError::Bad(
+                        outcome.information.as_deref().unwrap_or_default().into(),
+                    ))),
+                    _ => Err(disconnected()),
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(disconnected()),
+            _ => {}
+        }
+    }
+    Err(disconnected())
+}
+
+async fn search_mailbox<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    folder: RemoteFolder,
+    query: &str,
+    known: &RemoteSearchKnown,
+    limit: usize,
+    attributes: &str,
+) -> ProviderResult<ImapFolderSearchHits> {
+    if query.chars().any(char::is_control) {
+        return Err(ProviderError::Permanent("Invalid IMAP search text".into()));
+    }
+    let mailbox = session
+        .examine(&folder.remote_name)
+        .await
+        .map_err(|error| selection_error(&folder.remote_name, error))?;
+    let uid_validity = mailbox
+        .uid_validity
+        .ok_or_else(|| ProviderError::Other("IMAP mailbox did not report UIDVALIDITY".into()))?;
+    if mailbox.exists == 0 {
+        return Ok(ImapFolderSearchHits {
+            folder,
+            uid_validity,
+            messages: Vec::new(),
+        });
+    }
+    let mut uids = match utf8_search(session, query).await {
+        Err(ProviderError::UnsupportedSearchCharset) if query.is_ascii() => {
+            let q = quoted(query)?;
+            search_uids(session, &format!("OR SUBJECT {q} OR FROM {q} TEXT {q}")).await?
+        }
+        result => result?,
+    };
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    uids.dedup();
+    if let Some((epoch, existing)) = known.imap_uids.get(&folder.remote_name)
+        && *epoch == uid_validity
+    {
+        uids.retain(|uid| !existing.contains(uid));
+    }
+    uids.truncate(limit);
+    let mut messages = Vec::new();
+    if !uids.is_empty() {
+        let sequence = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        messages = checked_fetch_with_parse_error(
+            session,
+            &format!("UID FETCH {sequence} {attributes}"),
+            (attributes == RICH_FETCH).then_some(body::UNPARSEABLE_STRUCTURE),
+            |uid, attrs| {
+                uids.contains(&uid)
+                    .then(|| fetch_metadata(attrs))
+                    .flatten()
+                    .map(|metadata| (uid, metadata))
+            },
+        )
+        .await?;
+        messages.sort_unstable_by_key(|(uid, _)| std::cmp::Reverse(*uid));
+        messages.dedup_by_key(|(uid, _)| *uid);
+    }
+    Ok(ImapFolderSearchHits {
+        folder,
+        uid_validity,
+        messages,
+    })
 }
 
 pub(super) async fn search_rfc_matches<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -1102,6 +1239,64 @@ impl MailProvider for ImapProvider {
         Box::pin(self.with_session(|session| Box::pin(list_folders(session))))
     }
 
+    fn search_remote<'a>(
+        &'a self,
+        query: &'a str,
+        known: Arc<RemoteSearchKnown>,
+        limit: usize,
+    ) -> ProviderFuture<'a, RemoteSearchPage> {
+        Box::pin(async move {
+            let limit = limit.min(REMOTE_SEARCH_LIMIT);
+            let run = |attributes| {
+                let query = query.to_owned();
+                let known = known.clone();
+                self.with_session_timeout(REMOTE_SEARCH_TIMEOUT, move |session| {
+                    Box::pin(async move {
+                        let mut remaining = limit + 1;
+                        let mut results = Vec::new();
+                        for folder in list_folders(session).await? {
+                            if matches!(
+                                folder.role,
+                                Some(FolderRole::Trash | FolderRole::Junk | FolderRole::Drafts)
+                            ) {
+                                continue;
+                            }
+                            let hits = match search_mailbox(
+                                session, folder, &query, &known, remaining, attributes,
+                            )
+                            .await
+                            {
+                                Err(ProviderError::MailboxUnavailable(_)) => continue,
+                                result => result?,
+                            };
+                            remaining -= hits.messages.len();
+                            if !hits.messages.is_empty() {
+                                results.push(hits);
+                            }
+                            if remaining == 0 {
+                                if let Some(last) = results.last_mut() {
+                                    last.messages.pop();
+                                }
+                                results.retain(|hits| !hits.messages.is_empty());
+                                break;
+                            }
+                        }
+                        Ok(RemoteSearchPage {
+                            hits: RemoteSearchHits::Imap(results),
+                            has_more: remaining == 0,
+                        })
+                    })
+                })
+            };
+            match run(RICH_FETCH).await {
+                Err(ProviderError::Other(reason)) if reason == body::UNPARSEABLE_STRUCTURE => {
+                    run(HEADER_FETCH).await
+                }
+                result => result,
+            }
+        })
+    }
+
     fn sync_folder_imap<'a>(
         &'a self,
         folder: &'a str,
@@ -1443,6 +1638,61 @@ mod tests {
             "CAPABILITY".into(),
             "* CAPABILITY IMAP4rev1 CONDSTORE\r\n".into(),
         )
+    }
+
+    #[tokio::test]
+    async fn remote_search_reports_rejected_utf8_and_retries_ascii() -> crate::Result<()> {
+        let folder = || RemoteFolder {
+            remote_name: "INBOX".into(),
+            ..Default::default()
+        };
+        let known = RemoteSearchKnown::default();
+        for (response, charset) in [
+            ("NO [BADCHARSET (US-ASCII)] unsupported charset", true),
+            ("BAD unsupported CHARSET", true),
+            ("BAD malformed search", false),
+        ] {
+            let (mut session, server) = scripted(vec![
+                (
+                    "EXAMINE \"INBOX\"".into(),
+                    "* 1 EXISTS\r\n* OK [UIDVALIDITY 3] epoch\r\n".into(),
+                ),
+                (
+                    "UID SEARCH CHARSET UTF-8 OR SUBJECT {6}".into(),
+                    format!("tagged: {response}"),
+                ),
+            ])
+            .await;
+            let result =
+                search_mailbox(&mut session, folder(), "发票", &known, 50, RICH_FETCH).await;
+            assert!(result.is_err());
+            assert_eq!(
+                matches!(result, Err(ProviderError::UnsupportedSearchCharset)),
+                charset
+            );
+            server.await?;
+        }
+        let (mut session, server) = scripted(vec![
+            (
+                "EXAMINE \"INBOX\"".into(),
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 3] epoch\r\n".into(),
+            ),
+            (
+                "UID SEARCH CHARSET UTF-8 OR SUBJECT \"cash\" OR FROM \"cash\" TEXT \"cash\""
+                    .into(),
+                "tagged: BAD unsupported CHARSET".into(),
+            ),
+            (
+                "UID SEARCH OR SUBJECT \"cash\" OR FROM \"cash\" TEXT \"cash\"".into(),
+                "* SEARCH\r\n".into(),
+            ),
+        ])
+        .await;
+        let result = search_mailbox(&mut session, folder(), "cash", &known, 50, RICH_FETCH).await?;
+        assert_eq!(result.uid_validity, 3);
+        assert!(result.messages.is_empty());
+        server.await?;
+        Ok(())
     }
 
     #[tokio::test]

@@ -141,7 +141,10 @@ impl Drop for TestDir {
 }
 
 fn store(account_id: &str) -> StoreResult<(MailStore, i64)> {
-    let store = MailStore::open_in_memory()?;
+    fixture_store(MailStore::open_in_memory()?, account_id)
+}
+
+fn fixture_store(store: MailStore, account_id: &str) -> StoreResult<(MailStore, i64)> {
     store.insert_account(&Account {
         id: account_id.into(),
         email: "test@example.test".into(),
@@ -160,6 +163,30 @@ fn store(account_id: &str) -> StoreResult<(MailStore, i64)> {
 }
 
 #[tokio::test]
+async fn legacy_search_backfill_indexes_the_cached_body_without_refetching() -> StoreResult<()> {
+    let dir = TestDir::new()?;
+    let path = dir.0.join("mail.db");
+    let cache = LocalCache::new(dir.0.join("cache")).await?;
+    let (store, id) = fixture_store(MailStore::open(&path)?, "legacy")?;
+    let online = FixtureProvider::new(false);
+    cache
+        .load_or_fetch_message_body(&store, &online, "legacy", id)
+        .await?;
+    drop(store);
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "DROP TRIGGER messages_search_delete;
+        DROP TABLE message_search_bodies; DELETE FROM messages_fts; PRAGMA user_version=4;",
+    )?;
+    let store = MailStore::open(&path)?;
+    let search = || store.search_messages("Cached body", Some("legacy"), false, false, 10, None);
+    assert!(search()?.items.is_empty());
+    assert!(cache.backfill_search_batch(&store, || false)?);
+    assert_eq!(search()?.items[0].id, id);
+    assert_eq!(online.bodies.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn caches_body_and_cid_and_downloads_attachment_only_on_request() -> StoreResult<()> {
     let dir = TestDir::new()?;
     let cache = LocalCache::new(&dir.0).await?;
@@ -168,9 +195,20 @@ async fn caches_body_and_cid_and_downloads_attachment_only_on_request() -> Store
     let online = FixtureProvider::new(false);
     let offline = FixtureProvider::new(true);
 
+    let search = || store.search_messages("Cached body", Some(account), false, false, 10, None);
+    assert!(search()?.items.is_empty());
     let loaded = cache
         .load_or_fetch_message_body(&store, &online, account, message)
         .await?;
+    assert_eq!(search()?.items[0].id, message);
+    store.upsert_gmail_message(
+        account,
+        &GmailMessage {
+            id: "example".into(),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(search()?.items[0].id, message);
     assert_eq!(online.bodies.load(Ordering::Relaxed), 1);
     assert_eq!(online.downloads.load(Ordering::Relaxed), 0);
     let body_path = PathBuf::from(store.message(message)?.unwrap().body_path.unwrap());
@@ -240,6 +278,7 @@ async fn caches_body_and_cid_and_downloads_attachment_only_on_request() -> Store
     assert_eq!(refetched.attachments[0].id, a.id);
     assert!(refetched.attachments[0].local_path.is_some());
     cache.delete_message(&store, message).await?;
+    assert!(search()?.items.is_empty());
     assert!(!body_path.exists() && !downloaded.exists());
     assert!(
         cache

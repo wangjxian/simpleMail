@@ -140,7 +140,7 @@ final class AppStore {
     var proxies: [ProxyInput] = []
     var folders: [String: [FfiFolder]] = [:]
     var favorites: [FfiFolder] = []
-    var counts = FfiUnifiedCounts(inbox: 0, drafts: 0, outbox: 0, archive: 0, sent: 0, trash: 0, junk: 0)
+    var counts = FfiUnifiedCounts(inbox: 0, drafts: 0, outbox: 0, archive: 0, sent: 0, trash: 0, junk: 0, snoozed: 0)
     var statuses: [String: FfiSyncStatus] = [:]
     var accountErrors: [String: String] = [:]
     var mailbox: Mailbox = .unified("inbox") {
@@ -359,7 +359,9 @@ final class AppStore {
         }
         let pageSize = 150
         let windowLimit = UInt32(min(max(messages.count, pageSize), pageSize * 3))
-        let page = try engine.listMessagesPage(scope: scope, filter: filter, cursor: older ? nextPageCursor : nil,
+        let pageFilter = FfiMessageListFilter(focus: .all, unreadOnly: filter == .unread, starredOnly: filter == .starred,
+                                              hasAttachments: filter == .withAttachments, senderAddr: nil, groupedThreads: false)
+        let page = try engine.listMessagesPage(scope: scope, filter: pageFilter, cursor: older ? nextPageCursor : nil,
                                               limit: older ? UInt32(pageSize) : windowLimit)
         if older {
             var ids = Set(messages.map(\.id))
@@ -699,6 +701,8 @@ func message(for error: any Error) -> String {
         switch error {
         case let .Failed(message): return message
         case let .LanguagePackMissing(source, target): return "需要下载语言包（\(languageName(source)) → \(languageName(target))）"
+        case .ArchiveFolderMissing: return "请先创建存档文件夹，或为此账户禁用存档"
+        case .ArchiveDisabled: return "此账户已禁用存档"
         }
     }
     return error.localizedDescription
