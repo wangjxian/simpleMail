@@ -110,6 +110,14 @@ struct AccountsSettingsView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                    Picker("存档", selection: Binding(get: { account.archiveMode == "disabled" ? "disabled" : "auto" }, set: {
+                        store.setArchiveMode($0, accountID: account.id)
+                    })) {
+                        Text("自动").tag("auto")
+                        Text("禁用").tag("disabled")
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
                 }
 
                 Spacer(minLength: 8)

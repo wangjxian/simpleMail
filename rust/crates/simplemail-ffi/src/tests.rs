@@ -807,11 +807,49 @@ async fn keyset_ffi_filters_and_marks_folder_read() {
     assert!(
         matches!(engine.archive_messages(vec![second]), Err(MailError::ArchiveFolderMissing { account_id }) if account_id == account.id)
     );
-    engine.disable_archive(account.id.clone()).await.unwrap();
+    let state = engine.state().unwrap();
+    let mut stale_settings = state.account(&account.id).unwrap();
+    {
+        let _changes = state.changes.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            engine.disable_archive(account.id.clone()),
+        )
+        .await
+        .expect("archive mode must not wait for unrelated account changes")
+        .unwrap();
+    }
+    stale_settings.display_name = "Edited while disabling archive".into();
+    store.update_account(&stale_settings).unwrap();
+    assert_eq!(
+        state.account(&account.id).unwrap().display_name,
+        stale_settings.display_name
+    );
     assert_eq!(engine.list_accounts().unwrap()[0].archive_mode, "disabled");
     assert!(
         matches!(engine.archive_messages(vec![second]), Err(MailError::ArchiveDisabled { account_id }) if account_id == account.id)
     );
+    assert!(
+        engine
+            .set_account_archive_mode(account.id.clone(), "folder".into())
+            .await
+            .is_err()
+    );
+    let mut events = engine.state().unwrap().events.subscribe();
+    engine
+        .set_account_archive_mode(account.id.clone(), "auto".into())
+        .await
+        .unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(events.contains(&core::provider::MailEvent::AccountsUpdated));
+    assert!(events.contains(&core::provider::MailEvent::FoldersUpdated {
+        account_id: account.id.clone()
+    }));
+    assert_eq!(engine.list_accounts().unwrap()[0].archive_mode, "auto");
+    assert!(matches!(
+        engine.archive_messages(vec![second]),
+        Err(MailError::ArchiveFolderMissing { .. })
+    ));
     let wake_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -830,9 +868,114 @@ async fn keyset_ffi_filters_and_marks_folder_read() {
         .unwrap();
     assert_eq!(snoozed.items[0].id, second);
     assert_eq!(snoozed.items[0].snooze_wake_at, Some(wake_at));
+    assert!(snoozed.items[0].is_read);
+    assert_eq!(engine.unified_counts().unwrap().snoozed, 1);
     engine.unsnooze_messages(vec![second]).unwrap();
+    assert_eq!(engine.unified_counts().unwrap().snoozed, 0);
     let restored = engine.message_summary(second).unwrap().unwrap();
     assert!(restored.is_read);
     assert!(restored.snooze_wake_at.is_none());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_member_ids_are_scoped_by_account_and_mailbox() {
+    use crate::core::provider::{FolderRole, MessageMetadata, RemoteFolder};
+
+    let fixture = Fixture::new();
+    let engine = fixture.open(&Bridge::default()).await;
+    let primary = engine
+        .add_direct_account(account("primary@example.test"), "fixture-key".into())
+        .await
+        .unwrap();
+    let other = engine
+        .add_direct_account(account("other@example.test"), "fixture-key".into())
+        .await
+        .unwrap();
+    for owner in [&primary, &other] {
+        engine
+            .set_account_sync_paused(owner.id.clone(), true)
+            .await
+            .unwrap();
+    }
+    let store = &engine.state().unwrap().store;
+    let folder = |owner: &str, role: FolderRole| {
+        store
+            .upsert_folder(
+                owner,
+                &RemoteFolder {
+                    remote_name: role.as_str().into(),
+                    display_name: role.as_str().into(),
+                    role: Some(role),
+                    delimiter: None,
+                },
+            )
+            .unwrap()
+    };
+    let add = |folder_id, uid| {
+        store
+            .upsert_imap_message(
+                folder_id,
+                uid,
+                &MessageMetadata {
+                    thread_key: "shared@example.test".into(),
+                    is_starred: true,
+                    has_attachments: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let inbox = folder(&primary.id, FolderRole::Inbox);
+    let older = add(inbox, 1);
+    let latest = add(inbox, 2);
+    let sent = add(folder(&primary.id, FolderRole::Sent), 1);
+    let cross_account = add(folder(&other.id, FolderRole::Inbox), 1);
+    let unified = || MessageListScope::Unified {
+        role: "inbox".into(),
+    };
+    assert_eq!(
+        engine
+            .thread_member_ids(vec![latest, older, latest], unified())
+            .unwrap(),
+        [older, latest]
+    );
+    assert_eq!(
+        engine
+            .thread_member_ids(
+                vec![latest],
+                MessageListScope::Unified { role: "all".into() }
+            )
+            .unwrap(),
+        [older, latest, sent]
+    );
+
+    let members = engine
+        .thread_member_ids(vec![latest], MessageListScope::Folder { folder_id: inbox })
+        .unwrap();
+    engine.mark_messages_read(members.clone(), true).unwrap();
+    engine.set_messages_starred(members, false).unwrap();
+    let grouped = engine
+        .list_messages_page(
+            unified(),
+            FfiMessageListFilter {
+                grouped_threads: true,
+                ..Default::default()
+            },
+            None,
+            10,
+        )
+        .unwrap();
+    let row = grouped
+        .items
+        .iter()
+        .find(|row| row.account_id == primary.id)
+        .unwrap();
+    assert_eq!(row.thread_count, 3);
+    assert!(!row.thread_unread && !row.thread_starred);
+    for id in [sent, cross_account] {
+        let summary = engine.message_summary(id).unwrap().unwrap();
+        assert!(!summary.is_read && summary.is_starred);
+    }
     engine.shutdown().await;
 }

@@ -11,6 +11,7 @@ extension Mailbox {
         ("outbox", "发件箱", "tray.and.arrow.up"),
         ("archive", "存档", "archivebox"),
         ("sent", "已发送邮件", "paperplane"),
+        ("snoozed", "已推迟", "clock"),
         ("trash", "已删除邮件", "trash"),
         ("junk", "垃圾邮件", "xmark.bin"),
     ]
@@ -38,7 +39,6 @@ extension Mailbox {
         switch folder.role {
         case "starred": return "已加星标"
         case "important": return "重要邮件"
-        case "snoozed": return "已推迟"
         default: break
         }
         guard accounts.contains(where: { $0.id == folder.accountId && $0.transport == "gmail_api" }) else {
@@ -107,10 +107,9 @@ struct SidebarView: View {
                             entry.title,
                             icon: Mailbox.iconName(forRole: entry.key, selected: selected),
                             count: count(entry.key),
-                            selected: selected,
-                            countLabel: entry.key == "drafts" ? "草稿" : entry.key == "outbox" ? "发件箱邮件" : "未读邮件"
+                            target: target,
+                            countLabel: entry.key == "snoozed" ? "共" : entry.key == "drafts" ? "草稿" : entry.key == "outbox" ? "发件箱邮件" : "未读邮件"
                         )
-                        .tag(target)
                     }
                 } header: {
                     Text("所有账户")
@@ -215,7 +214,9 @@ struct SidebarView: View {
 
     private func accountFolders(_ account: FfiAccount) -> some View {
         let folders = store.folders[account.id] ?? []
-        let common = Mailbox.unifiedFolders.compactMap { entry in folders.first { $0.role == entry.key } }
+        let common = Mailbox.unifiedFolders.compactMap { entry in
+            entry.key == "snoozed" ? nil : folders.first { $0.role == entry.key }
+        }
         let commonIDs = Set(common.map(\.id))
         let other = folders.filter { !commonIDs.contains($0.id) }
         return DisclosureGroup(isExpanded: expansion(account.id)) {
@@ -225,10 +226,7 @@ struct SidebarView: View {
                     let selected = store.mailbox == target
                     let waiting = store.allOutbox.count { $0.accountId == account.id }
                     row(entry.title, icon: Mailbox.iconName(forRole: entry.key, selected: selected),
-                        count: Int64(waiting), selected: selected)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(waiting > 0 ? "\(entry.title)，待发 \(waiting) 封" : entry.title)
-                        .tag(target)
+                        count: Int64(waiting), target: target, countLabel: "待发")
                 } else if let folder = common.first(where: { $0.role == entry.key }) {
                     item(folder)
                 }
@@ -359,22 +357,41 @@ struct SidebarView: View {
         case "outbox": store.counts.outbox
         case "archive": store.counts.archive
         case "sent": store.counts.sent
+        case "snoozed": store.counts.snoozed
         case "trash": store.counts.trash
         case "junk": store.counts.junk
         default: 0
         }
     }
 
-    private func row(_ name: String, icon: String, count: Int64, selected: Bool, dropTargeted: Bool = false, countLabel: String = "未读邮件") -> some View {
-        SidebarRowLabel(
+    private func row(_ name: String, icon: String, count: Int64, target: Mailbox, dropTargeted: Bool = false, countLabel: String = "未读邮件") -> some View {
+        let selected = store.mailbox == target
+        let label = SidebarRowLabel(
             name: name,
             icon: icon,
             count: count,
             selected: selected,
             emphasized: selected && sidebarFocused && appearsActive,
-            dropTargeted: dropTargeted,
-            countLabel: countLabel
+            dropTargeted: dropTargeted
         )
+        .contentShape(Rectangle())
+        let title = count > 0 ? "\(name)，\(countLabel) \(count) 封" : name
+        return Group {
+            if selected && store.senderFilter != nil {
+                Button {
+                    if store.closeInline() { store.clearSenderFilter() }
+                } label: {
+                    label
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+            } else {
+                label
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(title)
+            }
+        }
+        .tag(target)
     }
 
     @ViewBuilder
@@ -391,10 +408,9 @@ struct SidebarView: View {
             Mailbox.folderTitle(folder, accounts: store.accounts),
             icon: Mailbox.iconName(forRole: folder.role, selected: selected),
             count: folder.unread,
-            selected: selected,
+            target: target,
             dropTargeted: dropTargetedFolderID == folder.id
         )
-        .tag(target)
         .contextMenu {
             Button(folder.favorite ? "从收藏夹移除" : "固定到收藏夹", systemImage: folder.favorite ? "star.slash" : "star") {
                 store.run { try store.engine?.setFolderFavorite(folderId: folder.id, isFavorite: !folder.favorite, order: nil) }
@@ -413,8 +429,7 @@ struct SidebarView: View {
         .dropDestination(for: MessageDrag.self, action: { drops, _ in
             dropTargetedFolderID = nil
             guard !drops.isEmpty, drops.allSatisfy({ $0.account == folder.accountId }) else { return false }
-            store.run { try store.engine?.moveMessages(messageIds: drops.flatMap(\.ids), toFolderId: folder.id) }
-            return true
+            return store.move(ids: drops.flatMap(\.ids), to: folder.id)
         }, isTargeted: { targeted in
             dropTargetedFolderID = targeted ? folder.id : (dropTargetedFolderID == folder.id ? nil : dropTargetedFolderID)
         })
@@ -473,7 +488,6 @@ private struct SidebarRowLabel: View {
     /// Selection drawn accent-filled (sidebar focused in the key window).
     let emphasized: Bool
     let dropTargeted: Bool
-    let countLabel: String
     @Environment(\.backgroundProminence) private var prominence
 
     private var accentLabel: Bool { selected && !emphasized && prominence != .increased }
@@ -495,7 +509,7 @@ private struct SidebarRowLabel: View {
             Spacer(minLength: 6)
 
             if count > 0 {
-                SidebarUnreadCount(count: count, selected: selected, emphasized: emphasized, label: countLabel)
+                SidebarUnreadCount(count: count, selected: selected, emphasized: emphasized)
             }
         }
         .padding(.vertical, 2.5)

@@ -246,7 +246,6 @@ pub struct UnifiedUnreadCounts {
     pub sent: i64,
     pub trash: i64,
     pub junk: i64,
-    pub snoozed: i64,
 }
 
 impl CachedFolder {
@@ -518,6 +517,8 @@ impl MailStore {
             .split(',')
             .skip(1)
             .enumerate()
+            // The per-account queue can change archive mode during a settings edit.
+            .filter(|(_, name)| *name != "archive_mode")
             .map(|(index, name)| format!("{name}=?{}", index + 2))
             .collect::<Vec<_>>()
             .join(",");
@@ -737,7 +738,7 @@ impl MailStore {
                  SELECT f.account_id, COUNT(*) AS folders, SUM(unread_count) AS unread,
                         SUM(total_count) AS total
                  FROM folders f JOIN accounts a ON a.id=f.account_id WHERE role=?1
-                   AND (?1<>'archive' OR a.transport='gmail_api' OR a.archive_mode<>'disabled')
+                   AND (?1<>'archive' OR a.archive_mode<>'disabled')
                  GROUP BY f.account_id
              ), counts AS (
                  SELECT unread,total FROM groups WHERE folders=1
@@ -782,7 +783,7 @@ impl MailStore {
                        SELECT account_id, role, COUNT(*) AS folder_count, SUM(unread_count) AS unread
                        FROM folders f JOIN accounts a ON a.id=f.account_id
                        WHERE role IN ('inbox','archive','sent','trash','junk')
-                       AND (role<>'archive' OR a.transport='gmail_api' OR a.archive_mode<>'disabled')
+                       AND (role<>'archive' OR a.archive_mode<>'disabled')
                        GROUP BY account_id, role
                    )
                    SELECT g.role, SUM(CASE WHEN g.folder_count=1 THEN g.unread ELSE (
@@ -790,8 +791,7 @@ impl MailStore {
                        CROSS JOIN message_folders mf INDEXED BY idx_mf_folder_msg ON mf.folder_id=f.id
                        CROSS JOIN messages m ON m.id=mf.message_id
                        WHERE f.account_id=g.account_id AND f.role=g.role AND m.is_read=0
-                   ) END) FROM role_groups g GROUP BY g.role
-                   UNION ALL SELECT 'snoozed',unread FROM snooze_counts";
+                   ) END) FROM role_groups g GROUP BY g.role";
         let mut counts = UnifiedUnreadCounts::default();
         let mut statement = db.prepare_cached(sql)?;
         for row in statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
@@ -802,7 +802,6 @@ impl MailStore {
                 "sent" => counts.sent = unread,
                 "trash" => counts.trash = unread,
                 "junk" => counts.junk = unread,
-                "snoozed" => counts.snoozed = unread,
                 _ => unreachable!("query restricts folder roles"),
             }
         }
@@ -966,6 +965,40 @@ impl MailStore {
         };
         snapshot.commit()?;
         Ok(result)
+    }
+
+    pub fn thread_member_ids(
+        &self,
+        ids: &[i64],
+        folder: Option<i64>,
+        role: Option<FolderRole>,
+    ) -> StoreResult<Vec<i64>> {
+        let mut args = vec![Value::Text(serde_json::to_string(ids)?)];
+        let folder_ids = if role == Some(FolderRole::Snoozed) {
+            None
+        } else if let Some(folder) = folder {
+            args.push(folder.into());
+            Some("?2")
+        } else if let Some(role) = role {
+            args.push(Value::Text(role.as_str().into()));
+            Some(
+                "SELECT f.id FROM folders f JOIN accounts a ON a.id=f.account_id
+                  WHERE f.role=?2 AND (?2<>'archive' OR a.archive_mode<>'disabled')",
+            )
+        } else {
+            None
+        };
+        let membership = thread_membership(role, folder_ids);
+        let sql = format!(
+            "SELECT DISTINCT t.id FROM messages m JOIN messages t
+             ON t.account_id=m.account_id AND t.thread_key=m.thread_key
+             AND (m.thread_key<>'' OR t.id=m.id)
+             WHERE m.id IN (SELECT value FROM json_each(?1)) AND {membership}
+             ORDER BY t.id"
+        );
+        rows(&*self.read_db()?, &sql, params_from_iter(args), |row| {
+            row.get(0)
+        })
     }
 
     pub fn message_detail(
@@ -1211,6 +1244,18 @@ fn preferred_thread_copy(opened: &str, allow_hidden: &str) -> String {
           AND ({allow_hidden} OR {visible})))")
 }
 
+fn thread_membership(role: Option<FolderRole>, folder_ids: Option<&str>) -> String {
+    if role == Some(FolderRole::Snoozed) {
+        "EXISTS (SELECT 1 FROM snoozes WHERE message_id=t.id)".to_owned()
+    } else if let Some(ids) = folder_ids {
+        format!(
+            "EXISTS (SELECT 1 FROM message_folders tf WHERE tf.message_id=t.id AND tf.folder_id IN ({ids}))"
+        )
+    } else {
+        visible_message("t", SEARCH_HIDDEN_ROLES)
+    }
+}
+
 fn thread_messages(
     db: &Connection,
     account: &str,
@@ -1263,7 +1308,7 @@ fn message_list_query<'a>(
             db,
             "SELECT f.id,total_count,unread_count,role FROM folders f
              JOIN accounts a ON a.id=f.account_id WHERE role=?1
-             AND (?1<>'archive' OR a.transport='gmail_api' OR a.archive_mode<>'disabled')",
+             AND (?1<>'archive' OR a.archive_mode<>'disabled')",
             [role.as_str()],
             folder_counts,
         )?
@@ -1368,27 +1413,25 @@ fn message_list_query<'a>(
         args.extend([cursor.received_at.into(), cursor.id.into()]);
     }
     let thread_scope = filter.grouped_threads.then(|| {
-        let membership = if snoozed {
-            " AND EXISTS (SELECT 1 FROM snoozes WHERE message_id=t.id)".to_owned()
-        } else if all_scope {
-            format!(" AND {}", visible_message("t", SEARCH_HIDDEN_ROLES))
-        } else {
-            let folder_ids = folders.iter().map(|(id, ..)| id.to_string()).collect::<Vec<_>>().join(",");
-            format!(" AND EXISTS (SELECT 1 FROM message_folders tf WHERE tf.message_id=t.id AND tf.folder_id IN ({folder_ids}))")
-        };
-        format!("t.account_id=m.account_id AND t.thread_key=m.thread_key{membership}")
+        let folder_ids = folders
+            .iter()
+            .map(|(id, ..)| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        thread_membership(role, (!all_scope).then_some(&folder_ids))
     });
     let select = |sort: &str, wake_predicate: &str, woken: bool| {
         let wake_projection = if by_membership { "" } else { ", wake.wake_at" };
         let mut sql = format!("SELECT m.*, {sort} AS list_sort_at{wake_projection}");
-        if filter.grouped_threads {
+        if let Some(scope) = &thread_scope {
             let hidden = in_hidden_folder("m", THREAD_HIDDEN_ROLES);
             let member = visible_message("t", THREAD_HIDDEN_ROLES);
             let preferred = preferred_thread_copy("m.id", &hidden);
             sql.push_str(&format!(", CASE WHEN m.thread_key='' THEN json_array(1,NOT m.is_read,m.is_starred,m.has_attachments)
-                ELSE (SELECT json_array(COUNT(*),MAX(NOT t.is_read),MAX(t.is_starred),MAX(t.has_attachments))
-                FROM messages t WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key
-                AND ({member} OR {hidden}) AND {preferred}) END AS thread_stats"));
+                ELSE (SELECT json_array(
+                    MAX(COUNT(*) FILTER(WHERE ({member} OR {hidden}) AND {preferred}), COUNT(*) FILTER(WHERE {scope})),
+                    MAX(NOT t.is_read AND {scope}), MAX(t.is_starred AND {scope}), MAX(t.has_attachments AND {scope}))
+                FROM messages t WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key) END AS thread_stats"));
         }
         sql.push_str(&format!(" {from_where}{wake_predicate}"));
         if let Some(focused) = filter.focused {
@@ -1411,7 +1454,8 @@ fn message_list_query<'a>(
             };
             sql.push_str(&format!(
                 " AND (m.thread_key='' OR NOT EXISTS (SELECT 1 FROM messages t
-                WHERE {scope} AND ({thread_sort},t.id)>({sort},m.id)"
+                WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key AND {scope}
+                AND ({thread_sort},t.id)>({sort},m.id)"
             ));
             for (enabled, condition) in [
                 (filter.unread_only, " AND NOT t.is_read"),

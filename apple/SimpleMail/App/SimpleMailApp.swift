@@ -69,6 +69,9 @@ struct SimpleMailApp: App {
                 }
             }
             CommandMenu("邮件") {
+                Button("搜索邮件") { store.openMain?(); store.focusSearch() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .disabled(store.engine == nil)
                 Button("立即同步") { store.perform { try await store.engine?.syncAll() } }
                     .keyboardShortcut("r", modifiers: .command)
                     .disabled(store.engine == nil)

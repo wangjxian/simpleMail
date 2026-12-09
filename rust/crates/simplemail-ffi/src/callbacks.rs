@@ -124,6 +124,7 @@ pub enum FfiToastLevel {
 
 #[derive(uniffi::Enum)]
 pub enum FfiMailEvent {
+    AccountsUpdated,
     FoldersUpdated {
         account_id: String,
     },
@@ -168,6 +169,7 @@ pub enum FfiMailEvent {
 impl From<MailEvent> for FfiMailEvent {
     fn from(event: MailEvent) -> Self {
         match event {
+            MailEvent::AccountsUpdated => Self::AccountsUpdated,
             MailEvent::FoldersUpdated { account_id } => Self::FoldersUpdated { account_id },
             MailEvent::MessagesUpdated {
                 account_id,

@@ -489,6 +489,7 @@ pub enum ToastLevel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MailEvent {
+    AccountsUpdated,
     FoldersUpdated {
         account_id: String,
     },

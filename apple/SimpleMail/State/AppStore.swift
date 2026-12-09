@@ -78,7 +78,10 @@ struct MessageDateSection {
     let messages: [FfiMessageSummary]
 }
 
+typealias ArchivePrompt = (accountID: String, accountLabel: String, messageIDs: [Int64])
+
 private struct PendingRefreshFlags {
+    var accounts = false
     var folders: Set<String> = []
     var favorites = false
     var drafts = false
@@ -145,21 +148,67 @@ final class AppStore {
     var accountErrors: [String: String] = [:]
     var mailbox: Mailbox = .unified("inbox") {
         didSet {
-            guard mailbox != oldValue else { return }
+            if mailbox == oldValue {
+                if senderFilter != nil { clearSenderFilter() }
+                return
+            }
+            snoozePickerMessageIDs = []
+            endSearch()
+            resetListFilters(focus: mailbox.role == "inbox" ? .focused : .all)
             reloadMailbox()
         }
     }
-    var filter: MessageFilter = .all {
+    var focusFilter: FfiFocusFilter = .focused {
         didSet {
-            guard filter != oldValue else { return }
-            reloadMailbox()
+            if oldValue != focusFilter && !resettingListFilters { reloadMailbox() }
         }
+    }
+    var listFilter: MessageFilter = .all {
+        didSet {
+            if oldValue != listFilter && !resettingListFilters { reloadMailbox() }
+        }
+    }
+    private(set) var senderFilter: (email: String, name: String)?
+    var groupedThreads: Bool { !showingSearchResults && groupsMailboxThreads }
+    var showsAccountBadges: Bool {
+        mailbox.showsAccountBadges || senderFilter != nil || (showingSearchResults && !searchCurrentAccountOnly)
     }
     private(set) var messages: [FfiMessageSummary] = [] {
         didSet { rebuildDateSections() }
     }
     private(set) var dateSections: [MessageDateSection] = []
     private(set) var olderMessagesAvailable = false
+    var searchQuery = "" {
+        didSet {
+            guard oldValue != searchQuery else { return }
+            if searchActive { restartSearch() }
+            else if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { beginSearch() }
+        }
+    }
+    private(set) var searchActive = false
+    private(set) var showingSearchResults = false
+    var searchUnreadOnly = false {
+        didSet { if oldValue != searchUnreadOnly && searchActive { restartSearch() } }
+    }
+    var searchHasAttachments = false {
+        didSet { if oldValue != searchHasAttachments && searchActive { restartSearch() } }
+    }
+    var searchCurrentAccountOnly = false {
+        didSet { if oldValue != searchCurrentAccountOnly && searchActive { restartSearch() } }
+    }
+    private(set) var searchResults: [FfiMessageSummary] = []
+    private(set) var searchCursor: MessagePageCursor?
+    private(set) var searchHasMoreLocal = false
+    private(set) var searchLocalLoading = false
+    private(set) var remoteSearching = false
+    private(set) var remoteSearchHasMore = false
+    private(set) var remoteSearchFinished = false
+    private(set) var remoteSearchWarnings: [FfiRemoteSearchWarning] = []
+    private(set) var searchFocusTrigger = UUID()
+    var visibleMessages: [FfiMessageSummary] { showingSearchResults ? searchResults : messages }
+    var selectedMessages: [FfiMessageSummary] { visibleMessages.filter { selection.contains($0.id) } }
+    var snoozePickerMessageIDs: [Int64] = []
+    var pendingArchivePrompt: ArchivePrompt?
     private(set) var selection: Set<Int64> = []
     private(set) var selectedAccountID: String?
     private(set) var detail: FfiMessageDetail?
@@ -167,6 +216,13 @@ final class AppStore {
     private(set) var detailIsStarred = false
     private(set) var detailLoading = false
     private(set) var detailError: String?
+    private(set) var threadMessages: [FfiMessageSummary] = []
+    private(set) var activeThreadMessageID: Int64?
+    var currentDetail: FfiMessageDetail? {
+        guard selection.count == 1, !detailLoading, let detail,
+              detail.summary.id == activeThreadMessageID else { return nil }
+        return detail
+    }
     let translations = TranslationMemoryCache()
     var drafts: [FfiDraft] = []
     var outbox: [FfiOutboxItem] = []
@@ -194,6 +250,10 @@ final class AppStore {
     private var pendingRefresh = PendingRefreshFlags()
     private var refreshTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteSearchTask: Task<Void, Never>?
+    @ObservationIgnored private var removedSearchIDs: Set<Int64> = []
+    @ObservationIgnored private var resettingListFilters = false
     private var toastTask: Task<Void, Never>?
     private var monitor: NetworkMonitor?
     private var opening = false
@@ -235,8 +295,7 @@ final class AppStore {
     func refresh() {
         guard let engine else { return }
         run {
-            let updatedAccounts = try engine.listAccounts()
-            if accounts != updatedAccounts { accounts = updatedAccounts }
+            try refreshAccounts(engine)
             proxies = try engine.listProxies()
             counts = try engine.unifiedCounts()
             allOutbox = try engine.listOutbox(accountId: nil)
@@ -245,6 +304,11 @@ final class AppStore {
             favorites = try engine.listFavoriteFolders()
             if !fallbackFromMissingFolder() { refreshList() }
         }
+    }
+
+    private func refreshAccounts(_ engine: SimpleMailEngine) throws {
+        let updatedAccounts = try engine.listAccounts()
+        if accounts != updatedAccounts { accounts = updatedAccounts }
     }
 
     func refreshGeneralSettings() {
@@ -284,6 +348,9 @@ final class AppStore {
         } else {
             nil
         }
+        if searchActive { lastSelectedMessage = nil }
+        endSearch()
+        snoozePickerMessageIDs = []
         clearDetail()
         selection = []
         if !messages.isEmpty { messages = [] }
@@ -323,6 +390,14 @@ final class AppStore {
         return true
     }
 
+    private func resetListFilters(focus: FfiFocusFilter) {
+        resettingListFilters = true
+        senderFilter = nil
+        focusFilter = focus
+        listFilter = .all
+        resettingListFilters = false
+    }
+
     private func reloadMailbox() {
         clearDetail()
         selection = []
@@ -337,7 +412,7 @@ final class AppStore {
     func refreshList(older: Bool = false) {
         guard isMainWindowVisible, let engine, !older || nextPageCursor != nil else { return }
         run {
-            switch mailbox.role {
+            switch senderFilter == nil ? mailbox.role : nil {
             case "drafts":
                 if !older { drafts = try engine.listDrafts(accountId: mailbox.accountID) }
                 if mailbox.accountID == nil { return }
@@ -350,17 +425,22 @@ final class AppStore {
         }
     }
 
-    private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) throws {
-        let scope: MessageListScope
+    private var mailboxListScope: MessageListScope? {
+        if senderFilter != nil { return .unified(role: "all") }
         switch mailbox {
-        case let .unified(role) where role != "drafts" && role != "outbox": scope = .unified(role: role)
-        case let .folder(id, _, role) where role != "outbox": scope = .folder(folderId: id)
-        default: return
+        case let .unified(role) where role != "drafts" && role != "outbox": return .unified(role: role)
+        case let .folder(id, _, role) where role != "outbox": return .folder(folderId: id)
+        default: return nil
         }
+    }
+
+    private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) throws {
+        guard let scope = mailboxListScope else { return }
         let pageSize = 150
         let windowLimit = UInt32(min(max(messages.count, pageSize), pageSize * 3))
-        let pageFilter = FfiMessageListFilter(focus: .all, unreadOnly: filter == .unread, starredOnly: filter == .starred,
-                                              hasAttachments: filter == .withAttachments, senderAddr: nil, groupedThreads: false)
+        let pageFilter = FfiMessageListFilter(focus: focusFilter, unreadOnly: listFilter == .unread,
+                                              starredOnly: listFilter == .starred, hasAttachments: listFilter == .withAttachments,
+                                              senderAddr: senderFilter?.email, groupedThreads: groupsMailboxThreads)
         let page = try engine.listMessagesPage(scope: scope, filter: pageFilter, cursor: older ? nextPageCursor : nil,
                                               limit: older ? UInt32(pageSize) : windowLimit)
         if older {
@@ -384,6 +464,153 @@ final class AppStore {
         }
         nextPageCursor = page.nextCursor
         olderMessagesAvailable = page.hasMore
+    }
+
+    private var groupsMailboxThreads: Bool {
+        senderFilter != nil || !["drafts", "outbox", "snoozed"].contains(mailbox.role ?? "")
+    }
+
+    func listActionIDs(_ rows: [FfiMessageSummary]) throws -> [Int64] {
+        let ids = rows.map(\.id)
+        guard groupedThreads, rows.contains(where: { $0.threadCount > 1 }), let scope = mailboxListScope,
+              let engine else { return ids }
+        return try engine.threadMemberIds(messageIds: ids, scope: scope)
+    }
+
+    func withListActionIDs(_ rows: [FfiMessageSummary], _ action: ([Int64]) -> Void) {
+        run {
+            let ids = try listActionIDs(rows)
+            if !ids.isEmpty { action(ids) }
+        }
+    }
+
+    func filterBySender(email: String, name: String) {
+        guard !email.isEmpty else { return }
+        endSearch()
+        resetListFilters(focus: .all)
+        senderFilter = (email, name)
+        reloadMailbox()
+    }
+
+    func clearSenderFilter() {
+        resetListFilters(focus: mailbox.role == "inbox" ? .focused : .all)
+        reloadMailbox()
+    }
+
+    func beginSearch() {
+        guard !searchActive else { return }
+        searchActive = true
+        restartSearch()
+    }
+
+    func focusSearch() {
+        beginSearch()
+        searchFocusTrigger = UUID()
+    }
+
+    func endSearch() {
+        guard searchActive else { return }
+        searchActive = false
+        searchQuery = ""
+        searchUnreadOnly = false
+        searchHasAttachments = false
+        searchCurrentAccountOnly = false
+        restartSearch()
+    }
+
+    private func restartSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        remoteSearchTask?.cancel()
+        remoteSearchTask = nil
+        removedSearchIDs = []
+        searchCursor = nil
+        searchHasMoreLocal = false
+        searchLocalLoading = false
+        remoteSearching = false
+        remoteSearchHasMore = false
+        remoteSearchFinished = false
+        remoteSearchWarnings = []
+        if searchActive, !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            loadLocalSearch(older: false)
+        } else if showingSearchResults {
+            showingSearchResults = false
+            searchResults = []
+            choose(selection.intersection(messages.map(\.id)))
+        }
+    }
+
+    func loadLocalSearch(older: Bool = true) {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard searchActive, !query.isEmpty, !searchLocalLoading, let engine,
+              !older || searchCursor != nil else { return }
+        let account = searchCurrentAccountOnly ? mailbox.accountID : nil
+        let unread = searchUnreadOnly
+        let attachments = searchHasAttachments
+        let cursor = older ? searchCursor : nil
+        searchLocalLoading = true
+        searchTask = Task {
+            do {
+                if !older { try await Task.sleep(for: .milliseconds(120)) }
+                try Task.checkCancellation()
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    return try engine.searchLocal(query: query, accountId: account, unreadOnly: unread,
+                                                  hasAttachments: attachments, limit: 150, cursor: cursor)
+                }
+                let page = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                guard !Task.isCancelled else { return }
+                mergeSearchResults(page.items, replacing: !older)
+                showingSearchResults = true
+                if !older { choose(selection.intersection(searchResults.map(\.id))) }
+                searchCursor = page.nextCursor
+                searchHasMoreLocal = page.hasMore
+            } catch {
+                guard !Task.isCancelled else { return }
+                showToast(message(for: error))
+            }
+            searchLocalLoading = false
+            searchTask = nil
+        }
+    }
+
+    func loadRemoteSearch() {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard showingSearchResults, !query.isEmpty, !searchLocalLoading, !remoteSearching, let engine else { return }
+        let account = searchCurrentAccountOnly ? mailbox.accountID : nil
+        let unread = searchUnreadOnly
+        let attachments = searchHasAttachments
+        remoteSearching = true
+        remoteSearchTask = Task {
+            do {
+                let page = try await engine.searchRemote(query: query, accountId: account)
+                guard !Task.isCancelled else { return }
+                mergeSearchResults(page.matches.filter { (!unread || !$0.isRead) && (!attachments || $0.hasAttachments) })
+                remoteSearchWarnings = page.warnings
+                remoteSearchHasMore = page.hasMore
+                remoteSearchFinished = !page.hasMore && page.warnings.isEmpty
+            } catch {
+                guard !Task.isCancelled else { return }
+                showToast("服务器搜索失败。\(message(for: error))")
+            }
+            remoteSearching = false
+            remoteSearchTask = nil
+        }
+    }
+
+    private func mergeSearchResults(_ incoming: [FfiMessageSummary], replacing: Bool = false) {
+        var results = replacing ? [:] : Dictionary(uniqueKeysWithValues: searchResults.map { ($0.id, $0) })
+        for summary in incoming where !removedSearchIDs.contains(summary.id) { results[summary.id] = summary }
+        let ordered = results.values.sorted { ($0.receivedAt, $0.id) > ($1.receivedAt, $1.id) }
+        if searchResults != ordered { searchResults = ordered }
+    }
+
+    private func removeFromSearch(_ ids: [Int64]) {
+        guard showingSearchResults else { return }
+        let removed = Set(ids)
+        removedSearchIDs.formUnion(removed)
+        searchResults.removeAll { removed.contains($0.id) }
+        choose(selection.subtracting(removed))
     }
 
     private func refreshOutbox() {
@@ -412,6 +639,8 @@ final class AppStore {
 
     func receive(_ event: FfiMailEvent) {
         switch event {
+        case .accountsUpdated:
+            pendingRefresh.accounts = true
         case let .syncStatusChanged(id, status):
             statuses[id] = status
             if status == .idle { accountErrors[id] = nil }
@@ -453,6 +682,10 @@ final class AppStore {
         guard isMainWindowVisible else { return }
         pendingRefresh.folders.insert(account)
         if favorites.contains(where: { $0.accountId == account }) { pendingRefresh.favorites = true }
+        if senderFilter != nil || mailbox == .unified("snoozed") {
+            pendingRefresh.messages = mailbox
+            return
+        }
         switch mailbox {
         case let .unified(role):
             if !folderIDs.isEmpty, let accountFolders = folders[account], !accountFolders.isEmpty,
@@ -468,6 +701,7 @@ final class AppStore {
         let pending = pendingRefresh
         pendingRefresh = PendingRefreshFlags()
         guard let engine else { return }
+        if pending.accounts { run { try refreshAccounts(engine) } }
         run { counts = try engine.unifiedCounts() }
         if pending.outbox { run { allOutbox = try engine.listOutbox(accountId: nil) } }
         guard isMainWindowVisible else { return }
@@ -482,7 +716,15 @@ final class AppStore {
         if pending.outbox && mailbox.role == "outbox" { refreshOutbox() }
         if pending.messages == mailbox { run { try refreshMessages(engine) } }
         if let detail, pending.folders.contains(detail.summary.accountId) {
-            run { try updateDetailFlags(engine, id: detail.summary.id) }
+            run {
+                try updateDetailFlags(engine, id: detail.summary.id)
+                if let anchor = selection.first, groupedThreads, !threadMessages.isEmpty || threadCount(anchor) > 1 {
+                    let updated = try engine.listThreadMessages(messageId: anchor)
+                    if updated.contains(where: { $0.id == detail.summary.id }), threadMessages != updated {
+                        threadMessages = updated
+                    }
+                }
+            }
         }
     }
 
@@ -494,6 +736,7 @@ final class AppStore {
     }
 
     func stepSelection(_ step: Int) {
+        let messages = visibleMessages
         let current = messages.firstIndex { selection.contains($0.id) } ?? (step > 0 ? -1 : messages.count)
         let next = current + step
         if messages.indices.contains(next) { choose([messages[next].id]) }
@@ -502,7 +745,7 @@ final class AppStore {
     func choose(_ ids: Set<Int64>) {
         guard isMainWindowVisible, ids != selection else { return }
         selection = ids
-        guard ids.count == 1, let id = ids.first, let message = messages.first(where: { $0.id == id }) else {
+        guard ids.count == 1, let id = ids.first, let message = visibleMessages.first(where: { $0.id == id }) else {
             clearDetail()
             return
         }
@@ -514,29 +757,61 @@ final class AppStore {
         detailTask = nil
         selectedAccountID = nil
         detail = nil
+        threadMessages = []
+        activeThreadMessageID = nil
         detailError = nil
         detailLoading = false
     }
 
-    func loadDetail(account: String, id: Int64) {
+    func expandThreadMessage(_ summary: FfiMessageSummary) {
+        guard threadMessages.contains(where: { $0.id == summary.id }), activeThreadMessageID != summary.id else { return }
+        loadDetail(account: summary.accountId, id: summary.id, expanding: true)
+    }
+
+    private func threadCount(_ id: Int64) -> UInt32 {
+        messages.first(where: { $0.id == id })?.threadCount ?? 0
+    }
+
+    func loadDetail(account: String, id: Int64, expanding: Bool = false) {
         guard isMainWindowVisible, let engine else { return }
         detailTask?.cancel()
+        let originalSelection = selection
         selectedAccountID = account
+        activeThreadMessageID = id
         detailLoading = true
         detailError = nil
         detailTask = Task {
             do {
-                let loaded = try await engine.loadMessageDetail(accountId: account, messageId: id)
-                guard !Task.isCancelled, selection == [id] else { return }
+                guard !Task.isCancelled else { return }
+                let listedCount = threadCount(id)
+                // A directly opened notification may not be in the paged list.
+                let conversation = !expanding && groupedThreads && listedCount != 1
+                    ? (try? engine.listThreadMessages(messageId: id)) ?? [] : []
+                let opened: FfiMessageSummary? = if conversation.count > 1 {
+                    conversation.first { !$0.isRead } ?? conversation.first { $0.id == id } ?? conversation.last
+                } else {
+                    nil
+                }
+                let activeID = opened?.id ?? id
+                activeThreadMessageID = activeID
+                let loaded = try await engine.loadMessageDetail(accountId: account, messageId: activeID)
+                guard !Task.isCancelled, selection == originalSelection else { return }
+                if !expanding { threadMessages = conversation }
                 detail = loaded
                 detailIsRead = loaded.summary.isRead
                 detailIsStarred = loaded.summary.isStarred
-                run { try updateDetailFlags(engine, id: id) }
-                if !detailIsRead { markRead([id], isRead: true) }
+                run { try updateDetailFlags(engine, id: activeID) }
+                if !detailIsRead { markRead([activeID], isRead: true) }
             } catch {
-                guard !Task.isCancelled else { return }
-                detail = nil
-                detailError = message(for: error)
+                guard !Task.isCancelled, selection == originalSelection else { return }
+                if expanding {
+                    activeThreadMessageID = detail?.summary.id
+                    showToast(message(for: error))
+                } else {
+                    detail = nil
+                    threadMessages = []
+                    detailError = message(for: error)
+                }
             }
             detailLoading = false
             detailTask = nil
@@ -547,6 +822,10 @@ final class AppStore {
         guard let summary = try engine.messageSummary(messageId: id) else { return }
         if detailIsRead != summary.isRead { detailIsRead = summary.isRead }
         if detailIsStarred != summary.isStarred { detailIsStarred = summary.isStarred }
+        if detail?.summary.snoozeWakeAt != summary.snoozeWakeAt || detail?.summary.isFocused != summary.isFocused {
+            detail?.summary.snoozeWakeAt = summary.snoozeWakeAt
+            detail?.summary.isFocused = summary.isFocused
+        }
     }
 
     func markRead(_ ids: [Int64], isRead: Bool) {
@@ -554,6 +833,9 @@ final class AppStore {
         run {
             try engine.markMessagesRead(messageIds: ids, isRead: isRead)
             if let id = detail?.summary.id, ids.contains(id) { detailIsRead = isRead }
+            for index in searchResults.indices where ids.contains(searchResults[index].id) {
+                searchResults[index].isRead = isRead
+            }
         }
     }
 
@@ -562,12 +844,17 @@ final class AppStore {
         run {
             try engine.setMessagesStarred(messageIds: ids, isStarred: isStarred)
             if let id = detail?.summary.id, ids.contains(id) { detailIsStarred = isStarred }
+            for index in searchResults.indices where ids.contains(searchResults[index].id) {
+                searchResults[index].isStarred = isStarred
+            }
         }
     }
 
     func showNotification(account: String, message: Int64, outbox: Bool) {
         openMain?()
         guard closeInline() else { return }
+        endSearch()
+        if senderFilter != nil { clearSenderFilter() }
         if outbox {
             mailbox = .unified("outbox")
             return
@@ -646,8 +933,133 @@ final class AppStore {
     }
 
     func supportsArchive(_ account: String) -> Bool {
-        accounts.first(where: { $0.id == account })?.transport == "gmail_api"
-            || folders[account]?.contains(where: { $0.role == "archive" }) == true
+        accounts.contains { $0.id == account && $0.archiveMode != "disabled" }
+    }
+
+    func setArchiveMode(_ mode: String, accountID: String) {
+        guard let engine else { return }
+        perform {
+            try await engine.setAccountArchiveMode(accountId: accountID, mode: mode)
+            try self.refreshAccounts(engine)
+        }
+    }
+
+    func archive(ids: [Int64]) {
+        guard !ids.isEmpty, let engine else { return }
+        do {
+            try engine.archiveMessages(messageIds: ids)
+            removeFromSearch(ids)
+        } catch MailError.ArchiveFolderMissing(let accountID) {
+            pendingArchivePrompt = (accountID, accountNames[accountID] ?? accountID, ids)
+        } catch {
+            showToast(message(for: error))
+        }
+    }
+
+    func trash(ids: [Int64]) {
+        guard !ids.isEmpty, let engine else { return }
+        run {
+            try engine.trashMessages(messageIds: ids)
+            removeFromSearch(ids)
+        }
+    }
+
+    @discardableResult
+    func move(ids: [Int64], to folderID: Int64) -> Bool {
+        guard !ids.isEmpty, let engine else { return false }
+        do {
+            try engine.moveMessages(messageIds: ids, toFolderId: folderID)
+            removeFromSearch(ids)
+            return true
+        } catch {
+            showToast(message(for: error))
+            return false
+        }
+    }
+
+    func confirmCreateArchiveFolder(_ prompt: ArchivePrompt) {
+        resolveArchivePrompt(prompt, create: true)
+    }
+
+    func confirmDisableArchive(_ prompt: ArchivePrompt) {
+        resolveArchivePrompt(prompt, create: false)
+    }
+
+    private func resolveArchivePrompt(_ prompt: ArchivePrompt, create: Bool) {
+        guard let engine else { return }
+        perform {
+            var accountMessages: [Int64] = []
+            var remaining: [Int64] = []
+            for id in prompt.messageIDs {
+                guard let summary = try engine.messageSummary(messageId: id) else { continue }
+                if summary.accountId == prompt.accountID { accountMessages.append(id) }
+                else { remaining.append(id) }
+            }
+            defer {
+                self.refresh()
+                self.archive(ids: remaining)
+            }
+            if create {
+                try await engine.createArchiveAndArchive(accountId: prompt.accountID, messageIds: accountMessages)
+                self.removeFromSearch(accountMessages)
+            } else {
+                try await engine.disableArchive(accountId: prompt.accountID)
+                self.showToast("已为该账户禁用存档")
+            }
+        }
+    }
+
+    func snooze(messageIDs: [Int64], wakeAt: Int64) {
+        guard let engine, !messageIDs.isEmpty else { return }
+        run {
+            try engine.snoozeMessages(messageIds: messageIDs, wakeAt: wakeAt)
+            removeFromSearch(messageIDs)
+            try refreshAfterSnooze(engine, ids: messageIDs)
+        }
+    }
+
+    func unsnooze(messageIDs: [Int64]) {
+        guard let engine, !messageIDs.isEmpty else { return }
+        run {
+            try engine.unsnoozeMessages(messageIds: messageIDs)
+            try refreshAfterSnooze(engine, ids: messageIDs)
+        }
+    }
+
+    private func refreshAfterSnooze(_ engine: SimpleMailEngine, ids: [Int64]) throws {
+        counts = try engine.unifiedCounts()
+        refreshList()
+        if let id = detail?.summary.id, ids.contains(id) { try updateDetailFlags(engine, id: id) }
+        for index in searchResults.indices where ids.contains(searchResults[index].id) {
+            searchResults[index].snoozeWakeAt = try engine.messageSummary(messageId: searchResults[index].id)?.snoozeWakeAt
+        }
+        if !showingSearchResults, mailbox.role == "inbox" || mailbox.role == "snoozed" {
+            choose(selection.subtracting(Set(ids).subtracting(messages.map(\.id))))
+        }
+    }
+
+    func setSenderFocusOverride(email: String, focused: Bool) {
+        guard let engine else { return }
+        run {
+            try engine.setSenderFocusOverride(email: email, focused: focused)
+            if detail?.summary.fromAddr.caseInsensitiveCompare(email) == .orderedSame {
+                detail?.senderFocusOverride = focused
+                detail?.summary.isFocused = focused
+            }
+            for index in searchResults.indices where searchResults[index].fromAddr.caseInsensitiveCompare(email) == .orderedSame {
+                searchResults[index].isFocused = focused
+            }
+        }
+    }
+
+    func setSenderBlocked(email: String, blocked: Bool) {
+        guard let engine else { return }
+        run {
+            try engine.setSenderBlocked(email: email, blocked: blocked)
+            if detail?.summary.fromAddr.caseInsensitiveCompare(email) == .orderedSame {
+                detail?.senderBlocked = blocked
+            }
+        }
     }
 
     func newMail() {

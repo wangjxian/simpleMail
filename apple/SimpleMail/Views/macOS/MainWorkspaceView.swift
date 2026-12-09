@@ -72,6 +72,19 @@ struct MainWorkspaceView: View {
                 .padding(.bottom, 16)
         }
         .sheet(isPresented: $store.accountSheet) { AddAccountSheet(account: store.editingAccount) }
+        .sheet(isPresented: Binding(get: { !store.snoozePickerMessageIDs.isEmpty },
+                                    set: { if !$0 { store.snoozePickerMessageIDs = [] } })) {
+            SnoozePickerView(messageIDs: store.snoozePickerMessageIDs)
+        }
+        .alert("为此账户设置存档", isPresented: Binding(get: { store.pendingArchivePrompt != nil }, set: {
+            if !$0 { store.pendingArchivePrompt = nil }
+        }), presenting: store.pendingArchivePrompt) { prompt in
+            Button("为该账户创建 Archive 文件夹") { store.confirmCreateArchiveFolder(prompt) }
+            Button("此账户禁用存档", role: .destructive) { store.confirmDisableArchive(prompt) }
+            Button("取消", role: .cancel) {}
+        } message: { prompt in
+            Text("「\(prompt.accountLabel)」没有存档文件夹。请选择如何处理此账户的存档操作。")
+        }
         .onAppear { Task { @MainActor in store.restoreFromTrayBackgroundMode() } }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             store.rebuildDateSections()

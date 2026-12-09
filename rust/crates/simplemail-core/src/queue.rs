@@ -106,14 +106,14 @@ fn archive_operation(db: &Connection, account: &str) -> StoreResult<Operation> {
         [account],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if transport == "gmail_api" {
-        return Ok(Operation::Archive { to_folder_id: None });
-    }
     if mode == "disabled" {
         return Err(ArchiveError::Disabled {
             account_id: account.into(),
         }
         .into());
+    }
+    if transport == "gmail_api" {
+        return Ok(Operation::Archive { to_folder_id: None });
     }
     let archive = folder_by_role(db, account, FolderRole::Archive)?.ok_or_else(|| {
         ArchiveError::FolderMissing {
@@ -707,6 +707,7 @@ impl QueueProcessor {
             }
             recount_account(db, &self.account_id)
         })?;
+        self.events.emit(MailEvent::AccountsUpdated);
         self.events.emit(MailEvent::FoldersUpdated {
             account_id: self.account_id.clone(),
         });
@@ -714,15 +715,23 @@ impl QueueProcessor {
     }
 
     pub async fn disable_archive(&self) -> StoreResult<()> {
+        self.set_archive_mode("disabled").await
+    }
+
+    pub async fn set_archive_mode(&self, mode: &str) -> StoreResult<()> {
+        if !matches!(mode, "auto" | "disabled") {
+            return Err("Archive mode must be auto or disabled".into());
+        }
         let runtime = self.store.runtime(&self.account_id);
         let _gate = runtime.gate.write().await;
-        let db = self.store.write_db()?;
-        db.execute(
-            "UPDATE accounts SET archive_mode='disabled',updated_at=?2
-             WHERE id=?1 AND transport<>'gmail_api'",
-            params![self.account_id, now()],
+        let changed = self.store.write_db()?.execute(
+            "UPDATE accounts SET archive_mode=?2,updated_at=?3 WHERE id=?1",
+            params![self.account_id, mode, now()],
         )?;
-        drop(db);
+        if changed == 0 {
+            return Err("Account no longer exists".into());
+        }
+        self.events.emit(MailEvent::AccountsUpdated);
         self.events.emit(MailEvent::FoldersUpdated {
             account_id: self.account_id.clone(),
         });

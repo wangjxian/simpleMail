@@ -475,6 +475,7 @@ impl SimpleMailEngine {
         state.stop_account(&a.id).await;
         let current = state.account(&a.id)?;
         a.sent_autosave = current.sent_autosave;
+        a.archive_mode = current.archive_mode;
         a.gmail_history_id = current.gmail_history_id;
         a.initial_sync_done_at = current.initial_sync_done_at;
         let result = (|| {

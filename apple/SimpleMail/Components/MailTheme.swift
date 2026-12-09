@@ -215,6 +215,19 @@ enum MailDateFormatter {
         Date(timeIntervalSince1970: Double(epochSeconds))
             .formatted(.dateTime.year().month().day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "zh-Hans")))
     }
+
+    static func wakeTimestamp(for epochSeconds: Int64, now: Date = .now) -> String {
+        let date = Date(timeIntervalSince1970: Double(epochSeconds))
+        let calendar = Calendar.current
+        let locale = Locale(identifier: "zh-Hans")
+        if !calendar.isDate(date, equalTo: now, toGranularity: .year) { return detailTimestamp(for: epochSeconds) }
+        let time = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(locale))
+        if calendar.isDate(date, inSameDayAs: now) { return "今天 \(time)" }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now),
+           calendar.isDate(date, inSameDayAs: tomorrow) { return "明天 \(time)" }
+        let day = date.formatted(.dateTime.month(.defaultDigits).day(.defaultDigits).locale(locale))
+        return "\(day) \(time)"
+    }
 }
 
 // MARK: - Attachment Icons

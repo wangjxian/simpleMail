@@ -13,8 +13,8 @@ struct MessageDetailView: View {
                 bulk
             } else if let detail = store.detail {
                 ReadingPane(detail: detail)
-                    .allowsHitTesting(store.selection == [detail.summary.id])
-                    .accessibilityHidden(store.selection != [detail.summary.id])
+                    .allowsHitTesting(store.currentDetail != nil)
+                    .accessibilityHidden(store.currentDetail == nil)
                     .opacity(store.detailLoading ? 0.45 : 1)
                     .overlay(alignment: .topTrailing) {
                         if store.detailLoading {
@@ -72,8 +72,8 @@ struct MessageDetailView: View {
         .focusEffectDisabled()
         .focused($paneFocused)
         .onKeyPress(phases: .down) { key in
-            guard paneFocused, store.inlineCompose == nil else { return .ignored }
-            return mailKey(key, store: store)
+            guard paneFocused else { return .ignored }
+            return mailKey(key, store: store, reading: true)
         }
     }
 
@@ -96,9 +96,9 @@ struct MessageDetailView: View {
     }
 
     private var bulk: some View {
-        let selected = store.messages.filter { store.selection.contains($0.id) }
+        let selected = store.selectedMessages
         let account = selected.first?.accountId
-        let sameAccount = selected.allSatisfy { $0.accountId == account }
+        let sameAccount = account != nil && selected.count == store.selection.count && selected.allSatisfy { $0.accountId == account }
         let canArchive = !selected.isEmpty && selected.count == store.selection.count
             && selected.allSatisfy { store.supportsArchive($0.accountId) }
 
@@ -114,7 +114,7 @@ struct MessageDetailView: View {
             }
 
             VStack(spacing: 4) {
-                Text("已选择 \(store.selection.count) 封邮件")
+                Text(store.groupedThreads ? "已选择 \(store.selection.count) 个会话" : "已选择 \(store.selection.count) 封邮件")
                     .font(.system(size: 18, weight: .bold))
                 Text("可对所选邮件执行批量整理操作")
                     .font(.system(size: 12.5))
@@ -124,7 +124,7 @@ struct MessageDetailView: View {
             HStack(spacing: 8) {
                 if canArchive {
                     Button {
-                        store.run { try store.engine?.archiveMessages(messageIds: Array(store.selection)) }
+                        store.withListActionIDs(selected) { store.archive(ids: $0) }
                     } label: {
                         Label("归档", systemImage: "archivebox")
                     }
@@ -135,9 +135,7 @@ struct MessageDetailView: View {
                     if sameAccount, let account {
                         ForEach(store.folders[account] ?? [], id: \.id) { folder in
                             Button(Mailbox.folderTitle(folder, accounts: store.accounts)) {
-                                store.run {
-                                    try store.engine?.moveMessages(messageIds: Array(store.selection), toFolderId: folder.id)
-                                }
+                                store.withListActionIDs(selected) { store.move(ids: $0, to: folder.id) }
                             }
                         }
                     }
@@ -149,16 +147,33 @@ struct MessageDetailView: View {
                 .disabled(!sameAccount)
 
                 Menu {
-                    Button("标为已读", systemImage: "envelope.open") { read(true) }
-                    Button("标为未读", systemImage: "envelope.badge") { read(false) }
+                    Button("标为已读", systemImage: "envelope.open") {
+                        store.withListActionIDs(selected) { store.markRead($0, isRead: true) }
+                    }
+                    Button("标为未读", systemImage: "envelope.badge") {
+                        store.withListActionIDs(selected) { store.markRead($0, isRead: false) }
+                    }
                 } label: {
                     Label("已读状态", systemImage: "envelope")
                 }
                 .menuStyle(.borderedButton)
                 .fixedSize()
 
+                if store.mailbox.role == "snoozed" && !store.showingSearchResults {
+                    Button("提前唤醒", systemImage: "alarm") {
+                        store.withListActionIDs(selected) { store.unsnooze(messageIDs: $0) }
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    Button("推迟…", systemImage: "clock") {
+                        store.withListActionIDs(selected) { store.snoozePickerMessageIDs = $0 }
+                    }
+                    .buttonStyle(.bordered)
+                    .help("推迟所选邮件 (H)")
+                }
+
                 Button(role: .destructive) {
-                    store.run { try store.engine?.trashMessages(messageIds: Array(store.selection)) }
+                    store.withListActionIDs(selected) { store.trash(ids: $0) }
                 } label: {
                     Label("删除", systemImage: "trash")
                 }
@@ -174,9 +189,6 @@ struct MessageDetailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func read(_ value: Bool) {
-        store.markRead(Array(store.selection), isRead: value)
-    }
 }
 
 // MARK: - Reading Pane
@@ -224,6 +236,32 @@ private struct ReadingPane: View {
     private var sender: String { detail.summary.fromName.isEmpty ? detail.summary.fromAddr : detail.summary.fromName }
 
     var body: some View {
+        VStack(spacing: 0) {
+            let messages = store.threadMessages
+            let index = messages.count > 1 ? messages.firstIndex { $0.id == detail.summary.id } : nil
+            if let index { collapsedStrip(messages[..<index], anchor: .bottom) }
+            // The active card keeps its identity as messages move above or below it.
+            readingCard.id("active-message")
+            if let index { collapsedStrip(messages.dropFirst(index + 1), anchor: .top) }
+        }
+        .background(MailTheme.Colors.surfaceCanvas)
+        .toolbar { readingToolbar }
+        .translationTask(languagePack) { @Sendable [detail] session in
+            do {
+                try await session.prepareTranslation()
+                let feedback = await session.isReady ? nil : "语言包仍在下载，完成后可重试"
+                await finishLanguagePack(for: detail, feedback: feedback)
+            } catch {
+                await finishLanguagePack(for: detail, feedback: "语言包下载未完成，请重试")
+            }
+        }
+        .onChange(of: detail.summary.id) { resetMessageScopedState() }
+        .onChange(of: store.selection) { resetSelectionScopedState() }
+        .onChange(of: remoteImages) { remoteImagesFailed = false }
+        .onDisappear { resetMessageScopedState() }
+    }
+
+    private var readingCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
 
@@ -242,6 +280,7 @@ private struct ReadingPane: View {
                     reloadToken: remoteImageRetry,
                     remoteImageLoadFailed: { remoteImagesFailed = $0 }
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             if !detail.attachments.isEmpty {
@@ -251,20 +290,64 @@ private struct ReadingPane: View {
             }
         }
         .background(MailTheme.Colors.surfaceCanvas)
-        .toolbar { readingToolbar }
-        .translationTask(languagePack) { @Sendable [detail] session in
-            do {
-                try await session.prepareTranslation()
-                let feedback = await session.isReady ? nil : "语言包仍在下载，完成后可重试"
-                await finishLanguagePack(for: detail, feedback: feedback)
-            } catch {
-                await finishLanguagePack(for: detail, feedback: "语言包下载未完成，请重试")
+    }
+
+    @ViewBuilder
+    private func collapsedStrip(_ messages: ArraySlice<FfiMessageSummary>, anchor: UnitPoint) -> some View {
+        if messages.count > 3 {
+            ScrollView {
+                LazyVStack(spacing: 0) { collapsedMessages(messages) }
             }
+            .defaultScrollAnchor(anchor)
+            .frame(maxHeight: 150)
+        } else {
+            collapsedMessages(messages)
         }
-        .onChange(of: detail.summary.id) { resetMessageScopedState() }
-        .onChange(of: store.selection) { resetSelectionScopedState() }
-        .onChange(of: remoteImages) { remoteImagesFailed = false }
-        .onDisappear { resetMessageScopedState() }
+    }
+
+    private func collapsedMessages(_ messages: ArraySlice<FfiMessageSummary>) -> some View {
+        ForEach(messages, id: \.id) { summary in
+            Button { store.expandThreadMessage(summary) } label: {
+                HStack(spacing: 8) {
+                    SenderAvatar(name: summary.fromName, email: summary.fromAddr, size: 24)
+                    Text(summary.fromName.isEmpty ? summary.fromAddr : summary.fromName)
+                        .fontWeight(summary.isRead ? .medium : .semibold)
+                        .lineLimit(1)
+                        .frame(maxWidth: 135, alignment: .leading)
+                    if !summary.isRead {
+                        Circle().fill(MailTheme.Colors.accent)
+                            .frame(width: 6, height: 6)
+                            .accessibilityLabel("未读")
+                    }
+                    Text(summary.snippet.isEmpty ? (summary.subject.isEmpty ? "无主题" : summary.subject) : summary.snippet)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if summary.hasAttachments {
+                        Image(systemName: "paperclip")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("有附件")
+                    }
+                    Text(MailDateFormatter.listTimestamp(for: summary.receivedAt))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                    Image(systemName: "chevron.down")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(MailTheme.Colors.surfaceSubtle, in: RoundedRectangle(cornerRadius: MailTheme.Radius.sm))
+                .overlay(RoundedRectangle(cornerRadius: MailTheme.Radius.sm).strokeBorder(MailTheme.Colors.hairline, lineWidth: 0.75))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 3)
+            .accessibilityHint("展开邮件")
+        }
     }
 
     private func resetMessageScopedState() {
@@ -288,7 +371,7 @@ private struct ReadingPane: View {
     }
 
     private func finishLanguagePack(for detail: FfiMessageDetail, feedback: String?) {
-        guard !Task.isCancelled, languagePack != nil, store.selection == [detail.summary.id] else { return }
+        guard !Task.isCancelled, languagePack != nil, store.currentDetail?.summary.id == detail.summary.id else { return }
         languagePack = nil
         languagePackFeedback = feedback
         if feedback == nil, case .languagePackMissing = store.translations[detail.summary.id] {
@@ -306,7 +389,7 @@ private struct ReadingPane: View {
         let summary = detail.summary
         let isRead = store.detailIsRead
         let isStarred = store.detailIsStarred
-        let interactive = store.selection == [detail.summary.id] && !store.detailLoading
+        let interactive = store.currentDetail?.summary.id == summary.id
 
         ToolbarSpacer(.flexible, placement: .automatic)
 
@@ -338,7 +421,7 @@ private struct ReadingPane: View {
         ToolbarItemGroup(placement: .automatic) {
             if store.supportsArchive(summary.accountId) {
                 Button {
-                    store.run { try store.engine?.archiveMessages(messageIds: [summary.id]) }
+                    store.archive(ids: [summary.id])
                 } label: {
                     Label("归档", systemImage: "archivebox")
                 }
@@ -346,8 +429,18 @@ private struct ReadingPane: View {
                 .disabled(!interactive)
             }
 
+            if summary.snoozeWakeAt != nil {
+                Button("提前唤醒", systemImage: "alarm") { store.unsnooze(messageIDs: [summary.id]) }
+                    .help("提前唤醒")
+                    .disabled(!interactive)
+            } else {
+                Button("推迟…", systemImage: "clock") { store.snoozePickerMessageIDs = [summary.id] }
+                    .help("推迟邮件 (H)")
+                    .disabled(!interactive)
+            }
+
             Button {
-                store.run { try store.engine?.trashMessages(messageIds: [summary.id]) }
+                store.trash(ids: [summary.id])
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -394,15 +487,12 @@ private struct ReadingPane: View {
             ToolbarSpacer(.fixed, placement: .automatic)
 
             ToolbarItem(placement: .automatic) {
-                Button {
-                    paperOverride = (detail.summary.id, !lightPaper)
-                } label: {
-                    Label(
-                        lightPaper ? "以深色查看邮件" : "以浅色纸张查看",
-                        systemImage: lightPaper ? "moon" : "sun.max"
-                    )
+                Menu("更多", systemImage: "ellipsis.circle") {
+                    Button(lightPaper ? "以深色查看邮件" : "以浅色纸张查看", systemImage: lightPaper ? "moon" : "sun.max") {
+                        paperOverride = (detail.summary.id, !lightPaper)
+                    }
                 }
-                .help(lightPaper ? "以深色查看邮件" : "以浅色纸张查看")
+                .help("邮件显示选项")
                 .disabled(!interactive)
             }
         }
@@ -650,21 +740,26 @@ private struct ReadingPane: View {
                 .overlay(MailTheme.Colors.hairline)
 
             VStack(alignment: .leading, spacing: 4) {
-                popoverAction("复制邮箱地址", systemImage: "doc.on.doc") {
+                popoverAction("复制邮箱", systemImage: "doc.on.doc") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(detail.summary.fromAddr, forType: .string)
                     store.showToast("已复制邮箱地址")
                     showSender = false
                 }
-                popoverAction("始终信任远程图片", systemImage: "shield.checkered") {
-                    trust()
+                popoverAction("筛选此人所有邮件", systemImage: "line.3.horizontal.decrease") {
+                    store.filterBySender(email: detail.summary.fromAddr, name: detail.summary.fromName)
+                    showSender = false
+                }
+                let focused = detail.senderFocusOverride ?? detail.summary.isFocused
+                popoverAction(focused ? "移至其他" : "加入重点白名单", systemImage: "tray") {
+                    store.setSenderFocusOverride(email: detail.summary.fromAddr, focused: !focused)
                     showSender = false
                 }
                 Divider()
                     .overlay(MailTheme.Colors.hairline)
                     .padding(.vertical, 2)
-                popoverAction("阻止此发件人", systemImage: "hand.raised", destructive: true) {
-                    store.run { try store.engine?.setSenderBlocked(email: detail.summary.fromAddr, blocked: true) }
+                popoverAction(detail.senderBlocked ? "取消阻止" : "阻止此发件人", systemImage: "hand.raised", destructive: !detail.senderBlocked) {
+                    store.setSenderBlocked(email: detail.summary.fromAddr, blocked: !detail.senderBlocked)
                     showSender = false
                 }
             }
@@ -845,7 +940,7 @@ private struct ReadingPane: View {
 
     private func isCurrentAttachmentSession(_ session: UUID) -> Bool {
         session == attachmentSession && store.isMainWindowVisible && store.inlineCompose == nil
-            && store.selection == [detail.summary.id] && store.detail?.summary.id == detail.summary.id
+            && store.currentDetail?.summary.id == detail.summary.id
     }
 
     private func download(_ attachment: FfiAttachment, session: UUID) async throws -> URL? {

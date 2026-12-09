@@ -48,6 +48,7 @@ pub struct FfiUnifiedCounts {
     pub sent: i64,
     pub trash: i64,
     pub junk: i64,
+    /// Total scheduled messages, including messages already read.
     pub snoozed: i64,
 }
 
@@ -486,7 +487,10 @@ impl SimpleMailEngine {
             sent: counts.sent,
             trash: counts.trash,
             junk: counts.junk,
-            snoozed: counts.snoozed,
+            snoozed: store
+                .unified_counts(FolderRole::Snoozed)
+                .map_err(failure)?
+                .total,
         })
     }
 
@@ -685,10 +689,20 @@ impl SimpleMailEngine {
     }
 
     pub async fn disable_archive(&self, account_id: String) -> Result<(), MailError> {
-        self.state()?
+        self.set_account_archive_mode(account_id, "disabled".into())
+            .await
+    }
+
+    pub async fn set_account_archive_mode(
+        &self,
+        account_id: String,
+        mode: String,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        state
             .tasks(&account_id)?
             .queue
-            .disable_archive()
+            .set_archive_mode(&mode)
             .await
             .map_err(failure)
     }
@@ -725,6 +739,18 @@ impl SimpleMailEngine {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    pub fn thread_member_ids(
+        &self,
+        message_ids: Vec<i64>,
+        scope: MessageListScope,
+    ) -> Result<Vec<i64>, MailError> {
+        let (folder, role) = scope.store_scope()?;
+        self.state()?
+            .store
+            .thread_member_ids(&message_ids, folder, role)
+            .map_err(failure)
     }
 
     pub fn search_local(
