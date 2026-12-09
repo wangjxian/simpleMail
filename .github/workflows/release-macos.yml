@@ -1,0 +1,262 @@
+name: Build and Package macOS App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label (e.g. 0.2.0 or m2; defaults to git short SHA)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish to GitHub Releases (requires version tag or creates tag on HEAD)'
+        type: boolean
+        required: false
+        default: false
+      run_tests:
+        description: 'Run Rust fmt, clippy, and workspace tests before packaging'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-macos:
+    name: Build Signed Universal macOS App
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and validate secrets
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_B64" ] || [ -z "$CERT_PASS" ] || [ -z "$TEAM_ID" ]; then
+            echo "::error::Missing required signing secrets. Configure APPLE_CERT_P12_BASE64, APPLE_CERT_PASSWORD, and APPLE_TEAM_ID in Repository Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            RAW_VERSION="$REF_NAME"
+            PUBLISH="true"
+            RELEASE_TAG="$REF_NAME"
+          else
+            if [ -n "$INPUT_VERSION" ]; then
+              RAW_VERSION="$INPUT_VERSION"
+            else
+              RAW_VERSION="dev-$(git rev-parse --short HEAD)"
+            fi
+            PUBLISH="$INPUT_PUBLISH"
+            RELEASE_TAG="$RAW_VERSION"
+          fi
+
+          # Sanitize filename component (allow alphanumerics, dot, dash, underscore).
+          SAFE_VERSION="$(printf '%s' "$RAW_VERSION" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          MARKETING_VERSION="$(printf '%s' "$RAW_VERSION" | sed 's/^v//')"
+          if ! printf '%s' "$MARKETING_VERSION" | grep -Eq '^[0-9]+(\.[0-9]+){1,2}$'; then
+            MARKETING_VERSION=""
+          fi
+
+          {
+            echo "version=$SAFE_VERSION"
+            echo "release_tag=$RELEASE_TAG"
+            echo "marketing_version=$MARKETING_VERSION"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved version=$SAFE_VERSION release_tag=$RELEASE_TAG publish=$PUBLISH"
+
+      - name: Inspect Xcode and SDK environment
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E "macOS|macosx" || true
+
+      - name: Install Rust toolchain with macOS universal targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            rust -> target
+            rust -> target/apple
+
+      - name: Run Rust formatting, Clippy, and tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+        env:
+          RUST_TEST_THREADS: '1'
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path rust/Cargo.toml --all --check
+          cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --locked --workspace
+
+      - name: Build universal SimpleMailCore XCFramework and Swift bindings
+        run: cargo xtask build-apple
+
+      - name: Import Apple Development certificate into temporary keychain
+        id: keychain
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/simplemail-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/apple-development.p12"
+          KEYCHAIN_PASS="$(uuidgen)"
+
+          echo "::add-mask::$KEYCHAIN_PASS"
+          printf '%s' "$APPLE_CERT_P12_BASE64" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$APPLE_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASS" \
+            "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          rm -f "$CERT_PATH"
+          echo "path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed universal Release SimpleMail.app
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEYCHAIN_PATH: ${{ steps.keychain.outputs.path }}
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ -n "$MARKETING_VERSION" ]; then
+            EXTRA_ARGS+=("MARKETING_VERSION=$MARKETING_VERSION")
+          fi
+          xcodebuild \
+            -project apple/SimpleMail/SimpleMail.xcodeproj \
+            -scheme SimpleMail \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath apple/DerivedData \
+            ARCHS='arm64 x86_64' \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Development" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH" \
+            "${EXTRA_ARGS[@]}" \
+            build
+
+      - name: Verify signature, universal architectures, and Release entitlements
+        run: |
+          set -euo pipefail
+          APP="apple/DerivedData/Build/Products/Release/SimpleMail.app"
+          codesign --verify --deep --strict "$APP"
+
+          ARCHS="$(lipo -archs "$APP/Contents/MacOS/SimpleMail")"
+          echo "Binary architectures: $ARCHS"
+          printf '%s\n' "$ARCHS" | grep -qw arm64
+          printf '%s\n' "$ARCHS" | grep -qw x86_64
+
+          python3 - "$APP" <<'PY'
+          import plistlib, subprocess, sys
+          from pathlib import Path
+
+          app = sys.argv[1]
+          expected = plistlib.loads(Path("apple/SimpleMail/App/SimpleMail.entitlements").read_bytes())
+          signed = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", app])
+          actual = plistlib.loads(signed)
+          if actual != expected:
+              raise SystemExit(f"Release entitlements mismatch: expected {expected}, got {actual}")
+          print("Release entitlements verified:", sorted(actual.keys()))
+          PY
+
+      - name: Package DMG, ZIP, and SHA256SUMS
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP="apple/DerivedData/Build/Products/Release/SimpleMail.app"
+          STAGING="$RUNNER_TEMP/dmg-staging"
+          rm -rf "$STAGING" dist
+          mkdir -p "$STAGING" dist
+
+          cp -R "$APP" "$STAGING/SimpleMail.app"
+          ln -s /Applications "$STAGING/Applications"
+
+          DMG="dist/SimpleMail-${VERSION}-macos-universal.dmg"
+          ZIP="dist/SimpleMail-${VERSION}-macos-universal.zip"
+
+          hdiutil create \
+            -volname "SimpleMail" \
+            -srcfolder "$STAGING" \
+            -ov -format UDZO \
+            "$DMG"
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+
+          (cd dist && shasum -a 256 "SimpleMail-${VERSION}-macos-universal.dmg" "SimpleMail-${VERSION}-macos-universal.zip" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimpleMail-${{ steps.meta.outputs.version }}-macos-universal
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ steps.meta.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --target "$COMMIT_SHA" \
+              --title "SimpleMail $RELEASE_TAG" \
+              --generate-notes
+          fi
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.keychain.outputs.path }}
+        run: |
+          rm -f "$RUNNER_TEMP/apple-development.p12"
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || rm -f "$KEYCHAIN_PATH"
+          fi
