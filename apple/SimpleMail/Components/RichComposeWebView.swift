@@ -39,6 +39,8 @@ struct RichComposeWebView: NSViewRepresentable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "compose")
         let web = EditorWebView(frame: .zero, configuration: configuration)
+        web.setValue(false, forKey: "drawsBackground")
+        web.useUnobscuredViewport()
         web.attach = attach
         web.registerForDraggedTypes([.fileURL])
         web.navigationDelegate = context.coordinator
@@ -46,10 +48,46 @@ struct RichComposeWebView: NSViewRepresentable {
         web.loadHTMLString("""
         <!doctype html><meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src sm-cid: data:; style-src 'unsafe-inline';">
-        <style>body{margin:0;font:15px -apple-system;line-height:1.5}
-        #editor{box-sizing:border-box;min-height:100vh;padding:14px;outline:none;overflow-wrap:anywhere}
-        img{max-width:100%;height:auto}blockquote{border-left:2px solid #888;padding-left:10px}</style>
-        <div id="editor" contenteditable="true" role="textbox" aria-label="邮件正文"></div>
+        <style>
+        :root { color-scheme: light dark; }
+        html, body {
+            margin: 0;
+            padding: 0;
+            background: transparent;
+            color: #0F172A;
+            font: 14.5px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+            -webkit-font-smoothing: antialiased;
+        }
+        #editor {
+            box-sizing: border-box;
+            min-height: 100vh;
+            padding: 20px 24px 36px;
+            outline: none;
+            overflow-wrap: anywhere;
+            caret-color: #2563EB;
+        }
+        #editor.is-empty::before {
+            content: attr(data-placeholder);
+            color: rgba(100, 116, 139, 0.65);
+            pointer-events: none;
+        }
+        img { max-width: 100%; height: auto; border-radius: 4px; }
+        a { color: #2563EB; }
+        blockquote {
+            margin: 12px 0;
+            padding: 2px 0 2px 14px;
+            border-left: 3px solid rgba(37, 99, 235, 0.35);
+            color: rgba(15, 23, 42, 0.68);
+        }
+        @media (prefers-color-scheme: dark) {
+            html, body { color: #E5E7EB; }
+            #editor { caret-color: #60A5FA; }
+            #editor.is-empty::before { color: rgba(148, 163, 184, 0.55); }
+            a { color: #60A5FA; }
+            blockquote { border-left-color: rgba(96, 165, 250, 0.45); color: rgba(229, 231, 235, 0.68); }
+        }
+        </style>
+        <div id="editor" contenteditable="true" role="textbox" aria-label="邮件正文" data-placeholder="输入邮件正文…"></div>
         """, baseURL: nil)
         return web
     }
@@ -104,7 +142,13 @@ struct RichComposeWebView: NSViewRepresentable {
             webView.callAsyncJavaScript("""
             const editor = document.getElementById('editor');
             editor.innerHTML = html;
-            const send = () => window.webkit.messageHandlers.compose.postMessage(editor.innerHTML);
+            const updatePlaceholder = () =>
+                editor.classList.toggle('is-empty', editor.textContent.trim() === '' && !editor.querySelector('img'));
+            updatePlaceholder();
+            const send = () => {
+                updatePlaceholder();
+                window.webkit.messageHandlers.compose.postMessage(editor.innerHTML);
+            };
             let selection;
             document.addEventListener('selectionchange', () => {
                 const current = window.getSelection();

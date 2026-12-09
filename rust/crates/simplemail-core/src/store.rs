@@ -490,8 +490,14 @@ impl MailStore {
     }
 
     pub fn delete_account(&self, id: &str) -> StoreResult<()> {
-        self.execute("DELETE FROM accounts WHERE id=?1", [id])?;
-        Ok(())
+        self.write(|db| {
+            db.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+            db.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [gmail_bootstrap_key(id)],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn set_sent_autosave(&self, id: &str, value: Option<bool>) -> StoreResult<()> {
@@ -953,15 +959,27 @@ impl MailStore {
     }
 
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> StoreResult<()> {
-        self.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-            params![key,serde_json::to_string(value)?])?;
-        Ok(())
+        write_setting(&*self.write_db()?, key, value)
     }
 
     pub fn delete_setting(&self, key: &str) -> StoreResult<()> {
         self.execute("DELETE FROM settings WHERE key=?1", [key])?;
         Ok(())
     }
+}
+
+pub(crate) fn gmail_bootstrap_key(account_id: &str) -> String {
+    format!("gmail_bootstrap:{account_id}")
+}
+
+pub(crate) fn write_setting<T: Serialize>(
+    db: &Connection,
+    key: &str,
+    value: &T,
+) -> StoreResult<()> {
+    db.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        params![key,serde_json::to_string(value)?])?;
+    Ok(())
 }
 
 fn message_list_query(

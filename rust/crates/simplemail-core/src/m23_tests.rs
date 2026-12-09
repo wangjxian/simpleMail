@@ -459,6 +459,49 @@ async fn waiting_outbox_survives_runner_abort_and_database_reopen() -> StoreResu
 }
 
 #[tokio::test]
+async fn outbox_sends_new_mail_and_reply_from_a_saved_draft() -> StoreResult<()> {
+    let temp = TestDir::new()?;
+    let store = MailStore::open_in_memory()?;
+    store.insert_account(&account("test", "imap"))?;
+    let server = Arc::new(Server::default());
+    let (events, _) = broadcast::channel(16);
+    let runner = OutboxRunner::new(
+        store.clone(),
+        LocalCache::new(&temp.0).await?,
+        "test".into(),
+        server.clone(),
+        Arc::new(events),
+    );
+    for is_reply in [false, true] {
+        let mut payload = payload();
+        if is_reply {
+            payload.in_reply_to = Some("parent@example.test".into());
+            payload.references_hdr = Some("<root@example.test> parent@example.test".into());
+        }
+        let draft = save_local_draft(&store, None, "test", &payload)?;
+        let saved = load_local_draft(&store, draft.id, "test")?.unwrap();
+        let item = runner.enqueue_send(Some(draft.id), saved, 0).await?;
+        let raw = fs::read_to_string(&item.mime_path)?;
+        assert_eq!(raw.contains("In-Reply-To: <parent@example.test>"), is_reply);
+        assert_eq!(
+            raw.contains("References: <root@example.test> <parent@example.test>"),
+            is_reply
+        );
+        runner.tick().await?;
+        assert_eq!(store.outbox_item(item.id)?.unwrap().state, "sent");
+        assert!(store.draft(draft.id)?.is_none());
+    }
+    assert_eq!(server.send_count.load(Ordering::SeqCst), 2);
+    let mut invalid = payload();
+    invalid.in_reply_to = Some("<parent@example.test".into());
+    assert!(compose_message(&invalid, false).is_err());
+    invalid.in_reply_to = None;
+    invalid.references_hdr = Some("parent@example.test\r\nBcc: injected@example.test".into());
+    assert!(compose_message(&invalid, false).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn outbox_recall_claim_recovery_and_failed_actions_are_guarded() -> StoreResult<()> {
     let temp = TestDir::new()?;
     let store = MailStore::open_in_memory()?;

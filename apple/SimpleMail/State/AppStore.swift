@@ -6,10 +6,13 @@ import SwiftUI
 enum Mailbox: Hashable {
     case unified(String)
     case folder(Int64, String, String?)
+    case accountOutbox(String)
 
     var accountID: String? {
-        if case let .folder(_, account, _) = self { return account }
-        return nil
+        switch self {
+        case let .folder(_, account, _), let .accountOutbox(account): account
+        case .unified: nil
+        }
     }
 
     var showsAccountBadges: Bool { accountID == nil }
@@ -17,6 +20,7 @@ enum Mailbox: Hashable {
     var role: String? {
         switch self {
         case let .unified(role), let .folder(_, _, role?): role
+        case .accountOutbox: "outbox"
         case .folder: nil
         }
     }
@@ -24,6 +28,11 @@ enum Mailbox: Hashable {
 
 enum ReadingTranslation {
     case idle, translating, translated(FfiTranslationOutcome), sameLanguage, failed(String)
+    case languagePackMissing(source: String, target: String)
+}
+
+func languageName(_ code: String) -> String {
+    Locale(identifier: "zh-Hans").localizedString(forIdentifier: code) ?? code
 }
 
 @MainActor @Observable
@@ -154,6 +163,8 @@ final class AppStore {
     private(set) var selection: Set<Int64> = []
     private(set) var selectedAccountID: String?
     private(set) var detail: FfiMessageDetail?
+    private(set) var detailIsRead = false
+    private(set) var detailIsStarred = false
     private(set) var detailLoading = false
     private(set) var detailError: String?
     let translations = TranslationMemoryCache()
@@ -280,8 +291,7 @@ final class AppStore {
         olderMessagesAvailable = true
         drafts = []
         outbox = []
-        translationGeneration += 1
-        translations.removeAll()
+        clearTranslations()
         engine?.releaseMemory()
     }
 
@@ -303,8 +313,12 @@ final class AppStore {
     }
 
     private func fallbackFromMissingFolder() -> Bool {
-        guard case let .folder(id, account, _) = mailbox,
-              folders[account]?.contains(where: { $0.id == id }) != true else { return false }
+        let missing = switch mailbox {
+        case let .folder(id, account, _): folders[account]?.contains(where: { $0.id == id }) != true
+        case let .accountOutbox(account): !accounts.contains(where: { $0.id == account })
+        case .unified: false
+        }
+        guard missing else { return false }
         mailbox = .unified("inbox")
         return true
     }
@@ -337,10 +351,11 @@ final class AppStore {
     }
 
     private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) throws {
-        guard mailbox.role != "outbox", mailbox != .unified("drafts") else { return }
-        let scope: MessageListScope = switch mailbox {
-        case let .unified(role): .unified(role: role)
-        case let .folder(id, _, _): .folder(folderId: id)
+        let scope: MessageListScope
+        switch mailbox {
+        case let .unified(role) where role != "drafts" && role != "outbox": scope = .unified(role: role)
+        case let .folder(id, _, role) where role != "outbox": scope = .folder(folderId: id)
+        default: return
         }
         let pageSize = 150
         let windowLimit = UInt32(min(max(messages.count, pageSize), pageSize * 3))
@@ -464,6 +479,9 @@ final class AppStore {
         if pending.drafts && mailbox.role == "drafts" { run { drafts = try engine.listDrafts(accountId: mailbox.accountID) } }
         if pending.outbox && mailbox.role == "outbox" { refreshOutbox() }
         if pending.messages == mailbox { run { try refreshMessages(engine) } }
+        if let detail, pending.folders.contains(detail.summary.accountId) {
+            run { try updateDetailFlags(engine, id: detail.summary.id) }
+        }
     }
 
     func isExpanded(_ key: String) -> Bool { expanded[key] ?? (key != "favorites") }
@@ -509,7 +527,10 @@ final class AppStore {
                 let loaded = try await engine.loadMessageDetail(accountId: account, messageId: id)
                 guard !Task.isCancelled, selection == [id] else { return }
                 detail = loaded
-                if !loaded.summary.isRead { run { try engine.markMessagesRead(messageIds: [id], isRead: true) } }
+                detailIsRead = loaded.summary.isRead
+                detailIsStarred = loaded.summary.isStarred
+                run { try updateDetailFlags(engine, id: id) }
+                if !detailIsRead { markRead([id], isRead: true) }
             } catch {
                 guard !Task.isCancelled else { return }
                 detail = nil
@@ -517,6 +538,28 @@ final class AppStore {
             }
             detailLoading = false
             detailTask = nil
+        }
+    }
+
+    private func updateDetailFlags(_ engine: SimpleMailEngine, id: Int64) throws {
+        guard let summary = try engine.messageSummary(messageId: id) else { return }
+        if detailIsRead != summary.isRead { detailIsRead = summary.isRead }
+        if detailIsStarred != summary.isStarred { detailIsStarred = summary.isStarred }
+    }
+
+    func markRead(_ ids: [Int64], isRead: Bool) {
+        guard let engine else { return }
+        run {
+            try engine.markMessagesRead(messageIds: ids, isRead: isRead)
+            if let id = detail?.summary.id, ids.contains(id) { detailIsRead = isRead }
+        }
+    }
+
+    func setStarred(_ ids: [Int64], isStarred: Bool) {
+        guard let engine else { return }
+        run {
+            try engine.setMessagesStarred(messageIds: ids, isStarred: isStarred)
+            if let id = detail?.summary.id, ids.contains(id) { detailIsStarred = isStarred }
         }
     }
 
@@ -539,6 +582,11 @@ final class AppStore {
         }
     }
 
+    func clearTranslations() {
+        translationGeneration += 1
+        translations.removeAll()
+    }
+
     func translate(_ detail: FfiMessageDetail) {
         guard isMainWindowVisible, let engine else { return }
         let id = detail.summary.id
@@ -547,7 +595,7 @@ final class AppStore {
             translations[id] = .idle
         case .translating, .sameLanguage:
             break
-        case .idle, .failed:
+        case .idle, .failed, .languagePackMissing:
             translations[id] = .translating
             let generation = translationGeneration
             Task {
@@ -558,6 +606,8 @@ final class AppStore {
                     case .alreadyTargetLanguage: translations[id] = .sameLanguage
                     case .translated: translations[id] = .translated(result)
                     }
+                } catch MailError.LanguagePackMissing(let source, let target) {
+                    if generation == translationGeneration { translations[id] = .languagePackMissing(source: source, target: target) }
                 } catch {
                     if generation == translationGeneration { translations[id] = .failed(message(for: error)) }
                 }
@@ -648,7 +698,7 @@ func message(for error: any Error) -> String {
     if let error = error as? MailError {
         switch error {
         case let .Failed(message): return message
-        case let .LanguagePackMissing(source, target): return "请先在翻译设置下载语言包（\(source) → \(target)）"
+        case let .LanguagePackMissing(source, target): return "需要下载语言包（\(languageName(source)) → \(languageName(target))）"
         }
     }
     return error.localizedDescription

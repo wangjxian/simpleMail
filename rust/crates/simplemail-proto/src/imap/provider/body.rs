@@ -108,14 +108,6 @@ pub(super) async fn raw<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     uid: u32,
 ) -> ProviderResult<Vec<u8>> {
     let size = message_size(session, uid).await?;
-    raw_with_size(session, uid, size).await
-}
-
-async fn raw_with_size<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
-    session: &mut Session<T>,
-    uid: u32,
-    size: u32,
-) -> ProviderResult<Vec<u8>> {
     check_size(size.into())?;
     let bytes = checked_fetch(
         session,
@@ -448,15 +440,14 @@ pub(super) async fn fetch<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     uid: u32,
 ) -> ProviderResult<BodySource> {
-    let size = message_size(session, uid).await?;
     let (headers, tree) = structure(session, uid).await?;
     let Some(tree) = tree else {
-        return raw_with_size(session, uid, size).await.map(BodySource::Raw);
+        return raw(session, uid).await.map(BodySource::Raw);
     };
     let mut attachments = Vec::new();
     let content = match fetch_part(session, uid, tree, &mut attachments).await {
         Err(ProviderError::Permanent(reason)) if reason == COMMAND_REJECTED => {
-            return raw_with_size(session, uid, size).await.map(BodySource::Raw);
+            return raw(session, uid).await.map(BodySource::Raw);
         }
         result => result?,
     };

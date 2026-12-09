@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use simplemail_mime::{
     BlockSegment, attachment_bytes, cid_key, csp_header, parse_and_sanitize,
     rehydrate_plain_segments, rehydrate_tagged_translation, sanitize_filename,
+    sanitized_prefers_light_paper,
 };
 
 fn encoded(encoding: &'static Encoding, value: &str) -> Vec<u8> {
@@ -14,6 +15,146 @@ fn encoded(encoding: &'static Encoding, value: &str) -> Vec<u8> {
 
 fn html_message(html: &str) -> Vec<u8> {
     format!("Subject: Safe\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}").into_bytes()
+}
+
+#[test]
+fn paper_preference_uses_raw_markup_and_dark_mode_opt_in() {
+    let newsletter = r##"<meta name=color-scheme content="light dark"><style>@media (prefers-color-scheme: dark){.t{color:#eee!important}}</style><table bgcolor=#fff><tr><td><p class=t style="color:#222222">Hello</p></td></tr></table>"##;
+    let parsed = parse_and_sanitize(&html_message(newsletter));
+    assert!(parsed.prefers_light_paper);
+    assert!(sanitized_prefers_light_paper(&parsed.html));
+    assert!(parsed.html.contains("#222222"));
+    assert!(!parsed.html.contains("color-scheme"));
+    assert!(!parsed.html.contains("#eee"));
+
+    for (raw, expected) in [
+        ("<p>Hello</p>", false),
+        ("<body bgcolor='#fff'>Hello</body>", true),
+        (
+            "<table background='https://example.test/bg.png'>Hello</table>",
+            true,
+        ),
+        ("<style>p { color: #123; }</style><p>Hello</p>", true),
+        ("<p style='COLOR: #123'>color-scheme: dark</p>", true),
+        (
+            "<p style='border-color: red'>&lt;style&gt; or bgcolor</p>",
+            false,
+        ),
+        ("<style>p { border-color: red; }</style><p>Hello</p>", false),
+        (
+            "<meta name='color-scheme' content='light dark'><body bgcolor='#fff'>Hello</body>",
+            false,
+        ),
+        (
+            "<meta name='color-scheme' content='light'><body bgcolor='#fff'>Hello</body>",
+            true,
+        ),
+        (
+            "<style>:root { color-scheme: dark; }</style><p>Hello</p>",
+            false,
+        ),
+        (
+            "<style>@media screen and (prefers-color-scheme: DARK) { p { color: #fff; } }</style>",
+            false,
+        ),
+        (
+            "<p style='background-color: #fff; color-scheme: light dark'>Hello</p>",
+            true,
+        ),
+        (
+            "<meta name=color-scheme content='light dark'><p style='border-color:red'>Hello</p>",
+            false,
+        ),
+    ] {
+        let parsed = parse_and_sanitize(&html_message(raw));
+        assert_eq!(parsed.prefers_light_paper, expected, "{raw}");
+        assert!(!parsed.html.contains("<style"));
+        assert!(!parsed.html.contains("bgcolor="));
+    }
+}
+
+#[test]
+fn paper_preference_uses_the_contrast_of_surviving_colors() {
+    for (raw, expected, cached_expected) in [
+        (
+            r##"<table bgcolor="#111111"><tr><td style="color:#ffffff">White</td></tr></table>"##,
+            false,
+            false,
+        ),
+        (
+            r##"<div style="background:#111111;color:#f5f5f5">White</div>"##,
+            false,
+            false,
+        ),
+        (
+            r##"<div style="background-color:#111111;color:#ffffff">White</div>"##,
+            false,
+            false,
+        ),
+        (
+            r##"<div style="background-color:#111111;color:#fff">White <span style="color:inherit">inherited</span></div>"##,
+            false,
+            false,
+        ),
+        (
+            "<table bgcolor=111111><tr><td>Dark</td></tr></table>",
+            false,
+            false,
+        ),
+        (
+            "<div style='background: #111 no-repeat'>Dark</div>",
+            false,
+            false,
+        ),
+        (
+            "<table bgcolor='#ffffff'><tr><td><img src='https://example.test/logo.png'></td></tr></table>",
+            true,
+            false,
+        ),
+        ("<font color='WHITE'>White</font>", false, false),
+        ("<font color='#333f'>Dark</font>", true, true),
+        ("<div style='color:#f5f5f580'>White</div>", false, false),
+        ("<div style='color:#1110'>Transparent</div>", false, false),
+        (
+            "<div style='color:rgba(0,0,0,0)'>Transparent</div>",
+            false,
+            false,
+        ),
+        (
+            "<div style='color:rgba(100%,100%,100%,0.5)'>White</div>",
+            false,
+            false,
+        ),
+        (
+            "<div style='color:rgb(245 245 245 / 80%)'>White</div>",
+            false,
+            false,
+        ),
+        ("<div style='color:rgb(34,34,34)'>Dark</div>", true, true),
+        (
+            "<div style='color:hsl(0,0%,10%)'>Unclassified</div>",
+            true,
+            true,
+        ),
+        (
+            "<div style='background-color:silver;color:lightgrey'>Light background</div>",
+            true,
+            true,
+        ),
+    ] {
+        let parsed = parse_and_sanitize(&html_message(raw));
+        assert_eq!(
+            parsed.prefers_light_paper, expected,
+            "{raw}: {}",
+            parsed.html
+        );
+        assert_eq!(
+            sanitized_prefers_light_paper(&parsed.html),
+            cached_expected,
+            "{raw}: {}",
+            parsed.html
+        );
+    }
 }
 
 #[test]

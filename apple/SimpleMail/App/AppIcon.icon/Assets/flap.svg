@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="env"><rect x="172" y="300" width="680" height="460" rx="92"/></clipPath>
+    <linearGradient id="flap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#DDE7FF"/>
+      <stop offset="1" stop-color="#BFD0FA"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#env)">
+    <path d="M118 286 L466 552 Q512 588 558 552 L906 286 Z" fill="url(#flap)"/>
+  </g>
+</svg>

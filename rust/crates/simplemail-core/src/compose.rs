@@ -118,12 +118,10 @@ pub(crate) fn compose(
         builder = builder.keep_bcc();
     }
     if let Some(value) = &payload.in_reply_to {
-        validate_message_ids(value)?;
-        builder = builder.in_reply_to(value.clone());
+        builder = builder.in_reply_to(format_reply_message_ids(value)?);
     }
     if let Some(value) = &payload.references_hdr {
-        validate_message_ids(value)?;
-        builder = builder.references(value.clone());
+        builder = builder.references(format_reply_message_ids(value)?);
     }
     if payload.importance != Importance::Normal {
         let priority = if payload.importance == Importance::High {
@@ -242,16 +240,25 @@ fn validate_header(value: &str) -> StoreResult<()> {
     Ok(())
 }
 
-fn validate_message_ids(value: &str) -> StoreResult<()> {
+fn format_reply_message_ids(value: &str) -> StoreResult<String> {
     validate_header(value)?;
-    if value.trim().is_empty()
-        || !value.split_ascii_whitespace().all(|id| {
-            id.strip_prefix('<')
-                .and_then(|id| id.strip_suffix('>'))
-                .is_some_and(|inner| inner.contains('@') && !inner.contains(['<', '>']))
-        })
-    {
+    let mut formatted = Vec::new();
+    for id in value.split_ascii_whitespace() {
+        let inner = id
+            .strip_prefix('<')
+            .and_then(|id| id.strip_suffix('>'))
+            .unwrap_or(id);
+        if inner.contains(['<', '>'])
+            || !inner
+                .split_once('@')
+                .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
+        {
+            return Err("invalid reply Message-ID header".into());
+        }
+        formatted.push(format!("<{inner}>"));
+    }
+    if formatted.is_empty() {
         return Err("invalid reply Message-ID header".into());
     }
-    Ok(())
+    Ok(formatted.join(" "))
 }

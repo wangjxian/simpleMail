@@ -415,7 +415,11 @@ impl SimpleMailEngine {
                             Err(broadcast::error::RecvError::Closed) => break,
                             _ => continue,
                         };
-                        let secrets = settings.bark_enabled.then(|| state.bark_secrets().ok()).flatten();
+                        let secrets = if settings.bark_enabled {
+                            state.bark_secrets(settings.bark_algorithm).ok()
+                        } else {
+                            None
+                        };
                         for (account, ids) in batches {
                             let (dispatcher, store, settings, secrets) = (dispatcher.clone(), state.store.clone(), settings.clone(), secrets.clone());
                             pending.spawn(async move {

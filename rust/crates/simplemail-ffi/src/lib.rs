@@ -53,6 +53,14 @@ impl std::fmt::Display for MailError {
 }
 impl std::error::Error for MailError {}
 
+impl From<uniffi::UnexpectedUniFFICallbackError> for MailError {
+    fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Failed {
+            message: error.reason,
+        }
+    }
+}
+
 fn failure(error: impl std::fmt::Display) -> MailError {
     MailError::Failed {
         message: error.to_string(),

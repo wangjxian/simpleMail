@@ -98,6 +98,8 @@ impl fmt::Display for TranslateError {
 impl std::error::Error for TranslateError {}
 
 pub trait AppleLocalTranslator: Send + Sync {
+    fn detect_source_language(&self, text: &str) -> Option<String>;
+
     fn translate_texts<'a>(
         &'a self,
         source_lang: &'a str,
@@ -144,6 +146,24 @@ pub struct TranslationRequest<'a> {
     pub engine: TranslationEngine<'a>,
     pub target_lang: &'a str,
     pub translate_subject: bool,
+}
+
+impl TranslationRequest<'_> {
+    fn source_language(&self, plain_text: &str, subject: &str) -> Option<String> {
+        let sample = language_sample(plain_text, subject);
+        if sample.trim().is_empty() {
+            return None;
+        }
+        detect_sample(&sample)
+            .map(str::to_owned)
+            .or_else(|| match &self.engine {
+                TranslationEngine::Apple(engine) => engine
+                    .detect_source_language(&sample)
+                    .map(|language| language.trim().to_owned())
+                    .filter(|language| !language.is_empty()),
+                _ => None,
+            })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,7 +218,8 @@ impl TranslationRouter {
             return Ok(result(payload, label, true));
         }
 
-        let source = detect_language(&body.plain_text, subject);
+        let source = request.source_language(&body.plain_text, subject);
+        let source = source.as_deref();
         if let Some(source) = source.filter(|source| same_language(source, &target)) {
             return Ok(TranslationResult::AlreadyTargetLanguage {
                 detected_lang: source.into(),
@@ -234,7 +255,8 @@ impl TranslationRouter {
         request: &TranslationRequest<'_>,
         sample_text: &str,
     ) -> Result<String, TranslateError> {
-        let source = detect_language(sample_text, "");
+        let source = request.source_language(sample_text, "");
+        let source = source.as_deref();
         let target = target_language(request.target_lang)?;
         if source.is_some_and(|source| same_language(source, &target)) {
             return Ok(sample_text.into());
@@ -646,25 +668,73 @@ fn target_language(target: &str) -> Result<String, TranslateError> {
 }
 
 fn same_language(source: &str, target: &str) -> bool {
-    let (base, variant) = target.split_once('-').unwrap_or((target, ""));
-    if base == "zh" {
-        return match variant.split('-').next().unwrap_or_default() {
-            "Hant" | "TW" | "HK" | "MO" => source == "zh-Hant",
-            "Hans" | "CN" | "SG" => source == "zh-Hans",
-            "" => source == "zh" || source.starts_with("zh-"),
-            _ => source.starts_with("zh-"),
-        };
+    let (source_base, source_subtags) = source.split_once('-').unwrap_or((source, ""));
+    let (target_base, target_subtags) = target.split_once('-').unwrap_or((target, ""));
+    if source_base.is_empty() || !source_base.eq_ignore_ascii_case(target_base) {
+        return false;
     }
-    source.eq_ignore_ascii_case(base)
+    !source_base.eq_ignore_ascii_case("zh")
+        || chinese_script(source_subtags) == chinese_script(target_subtags)
+}
+
+fn chinese_script(subtags: &str) -> Option<&'static str> {
+    let mut region = None;
+    for subtag in subtags.split('-').take_while(|subtag| subtag.len() > 1) {
+        match subtag.to_ascii_lowercase().as_str() {
+            "hans" => return Some("Hans"),
+            "hant" => return Some("Hant"),
+            "cn" | "sg" => region = Some("Hans"),
+            "tw" | "hk" | "mo" => region = Some("Hant"),
+            _ => {}
+        }
+    }
+    region
 }
 
 pub fn detect_language(plain_text: &str, subject: &str) -> Option<&'static str> {
-    let sample = format!(
-        "{} {}",
-        &plain_text[..plain_text.floor_char_boundary(4000)],
-        &subject[..subject.floor_char_boundary(1000)]
-    );
-    let info = whatlang::detect(&sample)?;
+    detect_sample(&language_sample(plain_text, subject))
+}
+
+fn language_sample(plain_text: &str, subject: &str) -> String {
+    let mut sample = String::new();
+    for (text, budget) in [(plain_text, 4000), (subject, 1000)] {
+        let limit = sample.len() + budget;
+        for word in text.split(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>')) {
+            if word.is_empty() || is_url_or_email(word) {
+                continue;
+            }
+            let end = word.floor_char_boundary(limit - sample.len() - 1);
+            sample.push_str(&word[..end]);
+            sample.push(' ');
+            if end < word.len() || sample.len() == limit {
+                break;
+            }
+        }
+    }
+    sample
+}
+
+fn is_url_or_email(word: &str) -> bool {
+    let address = word.trim_matches(|ch: char| ch.is_ascii_punctuation());
+    if address.split_once(':').is_some_and(|(scheme, _)| {
+        ["http", "https", "mailto"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+    }) {
+        return true;
+    }
+    address.is_ascii()
+        && address.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && domain.contains('.')
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        })
+}
+
+fn detect_sample(sample: &str) -> Option<&'static str> {
+    let info = whatlang::detect(sample)?;
     if info.lang() == Lang::Cmn {
         let (mut simplified, mut traditional) = (0, 0);
         for ch in sample.chars() {
@@ -752,4 +822,68 @@ pub fn detect_language(plain_text: &str, subject: &str) -> Option<&'static str> 
         "zul" => "zu",
         code => code,
     })
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn same_language_compares_primary_subtags_and_chinese_scripts() {
+        for (source, target, same) in [
+            ("en-US", "en", true),
+            ("en-US", "EN-gb", true),
+            ("pt-BR", "pt-BR", true),
+            ("en-US", "pt-PT", false),
+            ("zh-SG", "ZH-hans-CN", true),
+            ("zh-Hant-CN", "zh-MO", true),
+            ("zh-HK", "zh-TW", true),
+            ("zh-CN", "zh-Hant-HK", false),
+            ("zh-Hant", "zh", false),
+            ("zh", "ZH", true),
+            ("th", "zh", false),
+        ] {
+            assert_eq!(same_language(source, target), same);
+            assert_eq!(same_language(target, source), same);
+        }
+    }
+
+    struct Detector(&'static str);
+
+    impl AppleLocalTranslator for Detector {
+        fn detect_source_language(&self, text: &str) -> Option<String> {
+            assert!(
+                !text.trim().is_empty(),
+                "empty sample reached Apple detector"
+            );
+            Some(self.0.into())
+        }
+
+        fn translate_texts<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, TranslateError>> + Send + 'a>>
+        {
+            unreachable!("only language detection is used")
+        }
+    }
+
+    #[test]
+    fn source_language_skips_empty_samples_and_trims_apple_codes() {
+        for (code, expected) in [("  zh-HK\n", Some("zh-HK")), (" \t", None)] {
+            let detector = Detector(code);
+            let request = TranslationRequest {
+                engine: TranslationEngine::Apple(&detector),
+                target_lang: "en",
+                translate_subject: false,
+            };
+            assert_eq!(
+                request.source_language(" \n ", "https://example.test"),
+                None
+            );
+            assert_eq!(request.source_language("12345", "").as_deref(), expected);
+        }
+    }
 }

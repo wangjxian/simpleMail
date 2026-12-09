@@ -8,38 +8,62 @@ struct AccountsSettingsView: View {
     @State private var removing: FfiAccount?
 
     var body: some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text("邮箱账户").font(.headline)
-                Spacer()
-                Button("添加邮箱", systemImage: "plus") { editing = nil; adding = true }
-            }
-            .padding([.horizontal, .top], 14)
-            List(store.accounts, id: \.id) { account in
-                HStack {
-                    VStack(alignment: .leading) {
-                        HStack(spacing: 6) {
-                            Circle().fill(store.accountColors[account.id] ?? .secondary).frame(width: 8, height: 8)
-                                .accessibilityHidden(true)
-                            Text(account.displayName.isEmpty ? account.email : account.displayName).fontWeight(.semibold)
-                        }
-                        Text("\(account.email) · \(account.transport == "gmail_api" ? "OAuth2" : "IMAP / SMTP")")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if let error = store.accountErrors[account.id] { Text(error).foregroundStyle(.orange).font(.caption) }
-                    }
-                    Spacer()
-                    Text(store.proxies.first(where: { $0.id == account.proxyId })?.name ?? "直连").foregroundStyle(.secondary)
-                    Text(status(account)).font(.caption).foregroundStyle(.secondary)
-                    Button("编辑") { editing = account; adding = true }
-                    Button("同步") { store.perform { try await store.engine?.syncAccount(accountId: account.id) } }.disabled(account.syncPaused)
-                    Button("移除", role: .destructive) { removing = account }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("邮箱管理")
+                        .font(.system(size: 18, weight: .bold))
+                    Text("用授权码直连或 OAuth2 授权接入邮箱，已读、星标与归档操作自动写回服务器")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless).padding(.vertical, 4)
+                Spacer()
+                Button {
+                    editing = nil
+                    adding = true
+                } label: {
+                    Label("添加邮箱", systemImage: "plus")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .overlay { if store.accounts.isEmpty { ContentUnavailableView("尚未添加邮箱", systemImage: "tray") } }
+            .padding(.horizontal, 22)
+            .padding(.top, 20)
+            .padding(.bottom, 16)
+
+            Divider()
+                .overlay(MailTheme.Colors.hairline)
+
+            if store.accounts.isEmpty {
+                MailEmptyState(
+                    icon: "tray",
+                    title: "尚未添加邮箱",
+                    subtitle: "点击右上角「添加邮箱」接入你的第一个收件箱"
+                ) {
+                    Button("添加第一个邮箱") {
+                        editing = nil
+                        adding = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(store.accounts, id: \.id) { account in
+                            accountCard(account)
+                        }
+                    }
+                    .padding(20)
+                }
+            }
         }
+        .background(MailTheme.Colors.surfaceCanvas)
         .sheet(isPresented: $adding) { AddAccountSheet(account: editing) }
-        .confirmationDialog("移除本机邮箱账户？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+        .confirmationDialog(
+            "移除本机邮箱账户？",
+            isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+            titleVisibility: .visible
+        ) {
             Button("移除账户", role: .destructive) {
                 if let account = removing {
                     store.perform {
@@ -48,16 +72,126 @@ struct AccountsSettingsView: View {
                     }
                 }
             }
-        } message: { Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。") }
+        } message: {
+            Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。")
+        }
     }
 
-    private func status(_ account: FfiAccount) -> String {
-        if account.syncPaused { return "已暂停" }
+    private func accountCard(_ account: FfiAccount) -> some View {
+        let color = store.accountColors[account.id] ?? MailTheme.Colors.accent
+        let proxyName = store.proxies.first(where: { $0.id == account.proxyId })?.name ?? "直连"
+        let info = statusMeta(account)
+        let badgeID = account.transport == "gmail_api" ? "google-oauth" : account.profileId
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ProviderBadge(id: badgeID, size: 36)
+                    .overlay(alignment: .bottomTrailing) {
+                        Circle()
+                            .fill(color)
+                            .strokeBorder(MailTheme.Colors.surfaceElevated, lineWidth: 1.5)
+                            .frame(width: 10, height: 10)
+                            .accessibilityHidden(true)
+                    }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        Text(account.displayName.isEmpty ? account.email : account.displayName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                        Text(account.transport == "gmail_api" ? "OAuth2" : "IMAP / SMTP")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(MailTheme.Colors.surfaceMuted, in: Capsule())
+                    }
+                    Text(account.email)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    Label(proxyName, systemImage: account.proxyId == nil ? "bolt.horizontal" : "network")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(MailTheme.Colors.surfaceMuted, in: Capsule())
+
+                    HStack(spacing: 4) {
+                        if store.statuses[account.id] == .syncing && !account.syncPaused {
+                            ProgressView().controlSize(.mini).scaleEffect(0.68)
+                        } else {
+                            Circle()
+                                .fill(info.color)
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        }
+                        Text(info.text)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(info.color)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(info.color.opacity(0.11), in: Capsule())
+                }
+
+                Divider()
+                    .frame(height: 18)
+
+                HStack(spacing: 4) {
+                    HoverIconButton(label: "立即同步", systemImage: "arrow.clockwise") {
+                        store.perform { try await store.engine?.syncAccount(accountId: account.id) }
+                    }
+                    .disabled(account.syncPaused)
+
+                    HoverIconButton(label: "编辑账户", systemImage: "pencil") {
+                        editing = account
+                        adding = true
+                    }
+
+                    HoverIconButton(label: "移除账户", systemImage: "trash", hoverTint: MailTheme.Colors.danger) {
+                        removing = account
+                    }
+                }
+            }
+
+            if let error = store.accountErrors[account.id] {
+                HStack(spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MailTheme.Colors.warning)
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MailTheme.Colors.warning)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(MailTheme.Colors.warningSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+        }
+        .padding(14)
+        .background(MailTheme.Colors.surfaceElevated, in: RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous)
+                .strokeBorder(MailTheme.Colors.hairline, lineWidth: 1)
+        )
+    }
+
+    private func statusMeta(_ account: FfiAccount) -> (text: String, color: Color) {
+        if account.syncPaused { return ("已暂停", .secondary) }
         switch store.statuses[account.id] {
-        case .syncing: return "同步中"
-        case .backingOff: return "正在重试"
-        case .authRequired: return "需要授权"
-        default: return "待命"
+        case .syncing: return ("同步中", MailTheme.Colors.accent)
+        case .backingOff: return ("正在重试", MailTheme.Colors.warning)
+        case .authRequired: return ("需要授权", MailTheme.Colors.warning)
+        default: return ("待命", MailTheme.Colors.success)
         }
     }
 }

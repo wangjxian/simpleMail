@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -28,6 +28,7 @@ struct Data {
     phase: u8,
     checks: HashMap<String, usize>,
     batch_sizes: Vec<usize>,
+    first_batch_ids: HashSet<String>,
     profiles: usize,
     initial_pages: usize,
     refresh_calls: usize,
@@ -35,6 +36,8 @@ struct Data {
     invalid_grant: bool,
     offline: bool,
     throttled_metadata: bool,
+    transient_metadata: bool,
+    expired_metadata_auth: bool,
     bad_metadata: bool,
     fail_next_modify: bool,
     modify_calls: usize,
@@ -162,6 +165,12 @@ fn metadata(data: &mut Data, id: &str) -> (u16, Value) {
             json!({"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}),
         );
     }
+    if data.transient_metadata && id == "m65" {
+        return (500, json!({"error":"retry later"}));
+    }
+    if data.expired_metadata_auth && id == "m74" {
+        return (401, json!({"error":"expired credentials"}));
+    }
     if data.bad_metadata {
         return (400, json!({"error":"bad metadata request"}));
     }
@@ -247,8 +256,16 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
                 .split('?')
                 .next()
                 .unwrap();
+            if data.batch_sizes.is_empty() {
+                data.first_batch_ids.insert(message.to_owned());
+            }
             let (status, result) = metadata(data, message);
-            output.push_str(&format!("--{BOUNDARY}\r\nContent-Type: application/http\r\nContent-ID: <response-{id}>\r\n\r\nHTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n\r\n{result}\r\n"));
+            let retry = if status == 403 {
+                "Retry-After: 87\r\n"
+            } else {
+                ""
+            };
+            output.push_str(&format!("--{BOUNDARY}\r\nContent-Type: application/http\r\nContent-ID: <response-{id}>\r\n\r\nHTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\n{retry}\r\n{result}\r\n"));
             size += 1;
         }
         data.batch_sizes.push(size);
@@ -506,12 +523,14 @@ async fn raw_and_native_attachment_downloads_refresh_and_classify_errors() -> Re
             Err(ProviderError::Permanent(_))
         ));
     }
-    for id in ["throttled", "unavailable"] {
-        assert!(matches!(
-            provider.fetch_attachment(&location, id).await,
-            Err(ProviderError::Transient(_))
-        ));
-    }
+    assert!(matches!(
+        provider.fetch_attachment(&location, "throttled").await,
+        Err(ProviderError::RateLimited(_))
+    ));
+    assert!(matches!(
+        provider.fetch_attachment(&location, "unavailable").await,
+        Err(ProviderError::Transient(_))
+    ));
     Ok(())
 }
 
@@ -557,7 +576,10 @@ async fn gmail_loads_body_and_inline_cid_before_requesting_a_native_attachment()
 }
 
 fn store() -> Result<Arc<MailStore>> {
-    let store = Arc::new(MailStore::open_in_memory()?);
+    gmail_store(MailStore::open_in_memory()?)
+}
+
+fn gmail_store(store: MailStore) -> Result<Arc<MailStore>> {
     store.insert_account(&Account {
         id: "gmail".into(),
         email: "fixture@example.test".into(),
@@ -566,7 +588,7 @@ fn store() -> Result<Arc<MailStore>> {
         keychain_ref: "fixture:reference".into(),
         ..Default::default()
     })?;
-    Ok(store)
+    Ok(Arc::new(store))
 }
 
 #[tokio::test]
@@ -579,6 +601,14 @@ async fn paginated_window_batch_partial_failures_history_and_expired_cursor() ->
         .with_gmail_retry(Duration::from_millis(2), Duration::from_millis(10));
     let initial = sync.sync_account("gmail", &gmail).await?;
     assert!(initial.new_message_ids.is_empty());
+    let updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            MailEvent::MessagesUpdated { folder_ids, .. } => Some(folder_ids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 6);
+    assert_eq!(updates.last(), Some(&initial.folder_ids));
     assert_eq!(
         store.account("gmail")?.unwrap().gmail_history_id.as_deref(),
         Some("100")
@@ -599,7 +629,8 @@ async fn paginated_window_batch_partial_failures_history_and_expired_cursor() ->
     {
         let mut data = mock.data.lock().unwrap();
         assert_eq!(data.initial_pages, 3);
-        assert_eq!(data.batch_sizes, [50, 50, 50, 50, 1]);
+        assert_eq!(data.batch_sizes[..20], [10; 20]);
+        assert_eq!(data.batch_sizes[20..], [1]);
         assert_eq!(data.checks["m6"], 2);
         assert_eq!(data.checks["m7"], 1);
         data.phase = 1;
@@ -800,34 +831,132 @@ async fn gmail_permanent_write_error_refreshes_live_message_then_replays_remaini
 }
 
 #[tokio::test]
-async fn throttled_gmail_window_preserves_fetched_chunks_and_commits_cursor_after_success()
--> Result<()> {
+async fn transient_bootstrap_stops_before_next_chunk_and_keeps_progress() -> Result<()> {
+    let mut data = seeded(80);
+    data.phase = 2;
+    data.transient_metadata = true;
+    let mock = Mock::new(data).await?;
+    let gmail = mock.gmail("fixture")?;
+    let store = gmail_store(MailStore::open_in_memory()?)?;
+    let (events, mut rx) = broadcast::channel(128);
+    let sync = SyncCoordinator::new(store.clone(), Arc::new(events))
+        .with_gmail_retry(Duration::from_millis(1), Duration::from_millis(2));
+    assert!(matches!(
+        sync.sync_account("gmail", &gmail).await,
+        Err(ProviderError::Transient(_))
+    ));
+    let inbox = store.folder_by_role("gmail", FolderRole::Inbox)?.unwrap();
+    assert_eq!(inbox.total_count, 19);
+    assert!(store.account("gmail")?.unwrap().gmail_history_id.is_none());
+    let updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            MailEvent::MessagesUpdated { folder_ids, .. } => Some(folder_ids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert!(updates.iter().all(|folders| folders.contains(&inbox.id)));
+    {
+        let mut data = mock.data.lock().unwrap();
+        assert_eq!(data.batch_sizes, [10, 10, 1, 1]);
+        assert!(!data.checks.contains_key("m59"));
+        data.transient_metadata = false;
+    }
+    sync.sync_account("gmail", &gmail).await?;
+    assert_eq!(store.folder(inbox.id)?.unwrap().total_count, 80);
+    let data = mock.data.lock().unwrap();
+    assert_eq!(data.checks["m79"], 1);
+    assert_eq!(data.checks["m64"], 1);
+    assert_eq!(data.checks["m65"], 4);
+    assert_eq!(data.profiles, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_metadata_reports_expired_auth_over_rate_limiting() -> Result<()> {
+    let mut data = seeded(80);
+    data.phase = 2;
+    data.throttled_metadata = true;
+    data.expired_metadata_auth = true;
+    let mock = Mock::new(data).await?;
+    let gmail = mock.gmail("fixture")?;
+    let store = gmail_store(MailStore::open_in_memory()?)?;
+    let (events, _) = broadcast::channel(128);
+    let sync = SyncCoordinator::new(store.clone(), Arc::new(events));
+    assert!(matches!(
+        sync.sync_account("gmail", &gmail).await,
+        Err(ProviderError::AuthExpired(_))
+    ));
+    assert_eq!(
+        store
+            .folder_by_role("gmail", FolderRole::Inbox)?
+            .unwrap()
+            .total_count,
+        8
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rate_limited_gmail_resumes_without_refetching_completed_messages() -> Result<()> {
     let mut data = seeded(80);
     data.phase = 3;
     data.throttled_metadata = true;
+    data.messages.insert("sent1".into(), ["SENT".into()].into());
     let mock = Mock::new(data).await?;
     let gmail = mock.gmail("fixture")?;
     assert!(matches!(
         gmail.profile().await,
-        Err(ProviderError::Transient(_))
+        Err(ProviderError::RateLimited(_))
     ));
     mock.data.lock().unwrap().phase = 2;
-    let store = store()?;
+    let path = std::env::temp_dir().join(format!(
+        "simplemail-gmail-bootstrap-{}-{}",
+        std::process::id(),
+        mock.origin.rsplit_once(':').unwrap().1
+    ));
+    std::fs::create_dir(&path)?;
+    let database = path.join("mail.sqlite");
+    let store = gmail_store(MailStore::open(&database)?)?;
     let (events, mut rx) = broadcast::channel(128);
-    let sync = SyncCoordinator::new(store.clone(), Arc::new(events))
+    let events = Arc::new(events);
+    let sync = SyncCoordinator::new(store.clone(), events.clone())
         .with_gmail_retry(Duration::from_millis(5), Duration::from_millis(20));
-    let start = tokio::time::Instant::now();
-    assert!(
-        matches!(sync.sync_account("gmail",&gmail).await,Err(ProviderError::Transient(message))
-        if message.contains("rate limit"))
+    assert_eq!(
+        sync.sync_account("gmail", &gmail).await,
+        Err(ProviderError::RateLimited(Duration::from_secs(87)))
     );
-    assert!(start.elapsed() >= Duration::from_millis(15));
     let inbox = store.folder_by_role("gmail", FolderRole::Inbox)?.unwrap();
-    assert_eq!(inbox.total_count, 79);
-    assert_eq!(mock.data.lock().unwrap().checks["m75"], 3);
+    let sent = store.folder_by_role("gmail", FolderRole::Sent)?.unwrap();
+    assert_eq!(inbox.total_count, 9);
+    assert_eq!(sent.total_count, 0);
+    assert!(matches!(
+        sync.sync_folder("gmail", inbox.id, &gmail).await,
+        Err(ProviderError::RateLimited(delay)) if delay > Duration::from_secs(80)
+    ));
+    {
+        let data = mock.data.lock().unwrap();
+        assert!(data.first_batch_ids.contains("m79"));
+        assert!(!data.first_batch_ids.contains("m0"));
+        assert_eq!(data.batch_sizes, [10]);
+        assert_eq!(data.checks["m75"], 1);
+        assert_eq!(data.profiles, 2);
+    }
     assert_eq!(store.account("gmail")?.unwrap().gmail_history_id, None);
     assert_eq!(store.account("gmail")?.unwrap().initial_sync_done_at, None);
-    mock.data.lock().unwrap().throttled_metadata = false;
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(
+        |event| matches!(event, MailEvent::MessagesUpdated { folder_ids, .. } if folder_ids.contains(&inbox.id))
+    ));
+    {
+        let mut data = mock.data.lock().unwrap();
+        data.throttled_metadata = false;
+        data.phase = 1;
+    }
+    drop(sync);
+    drop(store);
+    let store = Arc::new(MailStore::open(&database)?);
+    let sync = SyncCoordinator::new(store.clone(), events)
+        .with_gmail_retry(Duration::from_millis(5), Duration::from_millis(20));
     assert!(
         sync.sync_account("gmail", &gmail)
             .await?
@@ -835,6 +964,13 @@ async fn throttled_gmail_window_preserves_fetched_chunks_and_commits_cursor_afte
             .is_empty()
     );
     assert_eq!(store.folder(inbox.id)?.unwrap().total_count, 80);
+    assert_eq!(store.folder(sent.id)?.unwrap().total_count, 1);
+    {
+        let data = mock.data.lock().unwrap();
+        assert_eq!(data.profiles, 2);
+        assert_eq!(data.checks["m79"], 1);
+        assert_eq!(data.checks["m75"], 2);
+    }
     assert_eq!(
         store.account("gmail")?.unwrap().gmail_history_id.as_deref(),
         Some("400")
@@ -850,6 +986,11 @@ async fn throttled_gmail_window_preserves_fetched_chunks_and_commits_cursor_afte
         std::iter::from_fn(|| rx.try_recv().ok())
             .all(|event| !matches!(event, MailEvent::NewMessages { .. }))
     );
+    assert!(store.setting::<Value>("gmail_bootstrap:gmail")?.is_none());
+    drop(sync);
+    drop(store);
+    std::fs::remove_file(database)?;
+    std::fs::remove_dir(path)?;
     Ok(())
 }
 

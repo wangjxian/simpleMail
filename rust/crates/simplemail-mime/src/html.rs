@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
 };
 
@@ -9,7 +9,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use lol_html::{HtmlRewriter, RewriteStrSettings, Settings, element, rewrite_str};
+use lol_html::{HtmlRewriter, RewriteStrSettings, Settings, element, rewrite_str, text};
 use mail_parser::decoders::html::{add_html_token, html_to_text};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,8 @@ use crate::{
 
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTML_DEPTH: usize = 512;
+const LIGHT_FOREGROUND: f64 = 0.65;
+const LIGHT_BACKGROUND: f64 = 0.5;
 
 pub struct ComposedBody {
     pub plain: String,
@@ -126,7 +128,10 @@ pub const fn csp_header(allow_remote_images: bool) -> &'static str {
     }
 }
 
-pub(crate) fn prepare(html: &str, ids: impl Iterator<Item = String>) -> (String, PrivacyReport) {
+pub(crate) fn prepare(
+    html: &str,
+    ids: impl Iterator<Item = String>,
+) -> (String, PrivacyReport, bool) {
     let mut aliases = HashMap::new();
     let cids = ids
         .filter_map(|id| {
@@ -145,9 +150,12 @@ pub(crate) fn prepare(html: &str, ids: impl Iterator<Item = String>) -> (String,
         return (
             paragraphs(&text.replace('\n', "\n\n")),
             PrivacyReport::default(),
+            false,
         );
     };
     let html = sanitize_with_aliases(&prepared, cids, aliases, None);
+    let light_paper =
+        sanitized_paper_preference(&html).unwrap_or_else(|| raw_prefers_light_paper(&prepared));
     let report = RefCell::new(PrivacyReport::default());
     let mut rewriter = HtmlRewriter::new(
         Settings {
@@ -184,7 +192,336 @@ pub(crate) fn prepare(html: &str, ids: impl Iterator<Item = String>) -> (String,
         .and_then(|()| rewriter.end());
     let mut report = report.into_inner();
     report.has_remote_images = report.remote_image_count > 0;
-    (html, report)
+    (html, report, light_paper)
+}
+
+pub fn sanitized_prefers_light_paper(html: &str) -> bool {
+    sanitized_paper_preference(html).unwrap_or_default()
+}
+
+fn sanitized_paper_preference(html: &str) -> Option<bool> {
+    if !html.contains(" style=\"") && !html.contains("<font ") {
+        return None;
+    }
+    let preference = Cell::new(None);
+    let record = |value: &str, background: bool| {
+        let light = match color_luminance(value) {
+            ColorLuminance::Transparent => return,
+            ColorLuminance::Unknown => !background,
+            ColorLuminance::Known(value) if background => value > LIGHT_BACKGROUND,
+            ColorLuminance::Known(value) => value < LIGHT_FOREGROUND,
+        };
+        preference.set(Some(preference.get().unwrap_or_default() || light));
+    };
+    let mut rewriter = HtmlRewriter::new(
+        Settings {
+            element_content_handlers: vec![element!("[style], font[color]", |el| {
+                if preference.get() == Some(true) {
+                    return Ok(());
+                }
+                if let Some(style) = el.get_attribute("style") {
+                    let style = unescape(&style);
+                    for (name, value) in style.split(';').filter_map(|rule| rule.split_once(':')) {
+                        let value = value.split('!').next().unwrap_or_default();
+                        match name.trim() {
+                            "color" => record(value, false),
+                            "background-color" => record(value, true),
+                            _ => {}
+                        }
+                    }
+                }
+                if el.tag_name() == "font"
+                    && let Some(color) = el.get_attribute("color")
+                {
+                    record(&unescape(&color), false);
+                }
+                Ok(())
+            })],
+            ..Settings::default()
+        },
+        |_: &[u8]| {},
+    );
+    let _ = rewriter
+        .write(html.as_bytes())
+        .and_then(|()| rewriter.end());
+    preference.get()
+}
+
+fn raw_prefers_light_paper(html: &str) -> bool {
+    if html.len() > MAX_HTML_BYTES {
+        return false;
+    }
+    let designed = Cell::new(false);
+    let dark = Cell::new(false);
+    let mut stylesheet = String::new();
+    let supports_dark = |value: &str| {
+        value
+            .split_ascii_whitespace()
+            .any(|word| word.eq_ignore_ascii_case("dark"))
+    };
+    let mut rewriter = HtmlRewriter::new(
+        Settings {
+            element_content_handlers: vec![
+                element!(
+                    "body[background], table[background], td[background], th[background], [bgcolor], font[color]",
+                    |el| {
+                        let themed_background = ["bgcolor", "background"].iter().any(|attr| {
+                            el.get_attribute(attr).is_some_and(|value| {
+                                let value = unescape(&value);
+                                let value = value.trim();
+                                let luminance = if *attr == "bgcolor"
+                                    && value.len() == 6
+                                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                {
+                                    color_luminance(&format!("#{value}"))
+                                } else {
+                                    color_luminance(value)
+                                };
+                                match luminance {
+                                    ColorLuminance::Known(value) => value > LIGHT_BACKGROUND,
+                                    ColorLuminance::Unknown => true,
+                                    ColorLuminance::Transparent => false,
+                                }
+                            })
+                        });
+                        let themed_font = el.tag_name() == "font"
+                            && el.get_attribute("color").is_some_and(|value| {
+                                !matches!(
+                                    color_luminance(&unescape(&value)),
+                                    ColorLuminance::Transparent
+                                )
+                            });
+                        designed.set(designed.get() || themed_background || themed_font);
+                        Ok(())
+                    }
+                ),
+                element!("[style]", |el| {
+                    let style = unescape(&el.get_attribute("style").unwrap_or_default());
+                    if has_design_colors(&style) {
+                        designed.set(true);
+                    }
+                    dark.set(
+                        dark.get() || property(&style, "color-scheme").is_some_and(supports_dark),
+                    );
+                    Ok(())
+                }),
+                element!("meta", |el| {
+                    if el.get_attribute("name").is_some_and(|name| {
+                        ["color-scheme", "supported-color-schemes"]
+                            .iter()
+                            .any(|key| name.trim().eq_ignore_ascii_case(key))
+                    }) && el
+                        .get_attribute("content")
+                        .is_some_and(|value| supports_dark(&unescape(&value)))
+                    {
+                        dark.set(true);
+                    }
+                    Ok(())
+                }),
+                text!("style", |chunk| {
+                    stylesheet.push_str(chunk.as_str());
+                    if chunk.last_in_text_node() {
+                        stylesheet.push('\n');
+                    }
+                    Ok(())
+                }),
+            ],
+            ..Settings::default()
+        },
+        |_: &[u8]| {},
+    );
+    let _ = rewriter
+        .write(html.as_bytes())
+        .and_then(|()| rewriter.end());
+    let mut comment_free = String::new();
+    let mut css = stylesheet.as_str();
+    while let Some((before, comment)) = css.split_once("/*") {
+        comment_free.push_str(before);
+        comment_free.push(' ');
+        css = comment.split_once("*/").map_or("", |(_, after)| after);
+    }
+    comment_free.push_str(css);
+    for rule in comment_free.split(['{', '}']) {
+        if property(rule, "color-scheme").is_some_and(supports_dark)
+            || rule
+                .trim_start()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("@media"))
+                && rule
+                    .split('(')
+                    .skip(1)
+                    .filter_map(|part| part.split_once(')'))
+                    .any(|(query, _)| {
+                        query.split_once(':').is_some_and(|(name, value)| {
+                            name.trim().eq_ignore_ascii_case("prefers-color-scheme")
+                                && value.trim().eq_ignore_ascii_case("dark")
+                        })
+                    })
+        {
+            return false;
+        }
+        if has_design_colors(rule) {
+            designed.set(true);
+        }
+    }
+    designed.get() && !dark.get()
+}
+
+fn has_design_colors(style: &str) -> bool {
+    property(style, "color")
+        .is_some_and(|value| !matches!(color_luminance(value), ColorLuminance::Transparent))
+        || ["background", "background-color", "background-image"]
+            .iter()
+            .any(|name| {
+                property(style, name).is_some_and(|value| match color_luminance(value) {
+                    ColorLuminance::Known(value) => value > LIGHT_BACKGROUND,
+                    ColorLuminance::Transparent => false,
+                    ColorLuminance::Unknown => {
+                        let value = value.to_ascii_lowercase();
+                        value.contains("url(") || value.contains("gradient(")
+                            || value.split_ascii_whitespace().any(|token| {
+                                matches!(color_luminance(token), ColorLuminance::Known(light) if light > LIGHT_BACKGROUND)
+                            })
+                    }
+                })
+            })
+}
+
+enum ColorLuminance {
+    Transparent,
+    Known(f64),
+    Unknown,
+}
+
+fn color_luminance(value: &str) -> ColorLuminance {
+    let value = value.trim();
+    if value.is_empty()
+        || [
+            "transparent",
+            "currentcolor",
+            "inherit",
+            "initial",
+            "unset",
+            "revert",
+            "revert-layer",
+        ]
+        .iter()
+        .any(|keyword| value.eq_ignore_ascii_case(keyword))
+    {
+        return ColorLuminance::Transparent;
+    }
+    let Some([red, green, blue, alpha]) = color_components(value) else {
+        return ColorLuminance::Unknown;
+    };
+    if alpha == 0.0 {
+        return ColorLuminance::Transparent;
+    }
+    let linear = |channel: f64| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    ColorLuminance::Known(0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue))
+}
+
+fn color_components(value: &str) -> Option<[f64; 4]> {
+    if let Some(hex) = value.strip_prefix('#') {
+        let (bits, count) = match hex.len() {
+            3 | 4 => (4, hex.len()),
+            6 | 8 => (8, hex.len() / 2),
+            _ => return None,
+        };
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut number = u32::from_str_radix(hex, 16).ok()?;
+        let mask = (1 << bits) - 1;
+        let mut rgba = [1.0; 4];
+        for channel in rgba[..count].iter_mut().rev() {
+            *channel = f64::from(number & mask) / f64::from(mask);
+            number >>= bits;
+        }
+        return Some(rgba);
+    }
+    if let Some((name, arguments)) = value.split_once('(') {
+        if !name.eq_ignore_ascii_case("rgb") && !name.eq_ignore_ascii_case("rgba") {
+            return None;
+        }
+        let arguments = arguments.strip_suffix(')')?;
+        let (channels, alpha) = if arguments.contains(',') {
+            let mut components = arguments.split(',').map(str::trim);
+            let channels = [components.next()?, components.next()?, components.next()?];
+            let alpha = components.next();
+            if components.next().is_some() {
+                return None;
+            }
+            (channels, alpha)
+        } else {
+            let (rgb, alpha) = arguments
+                .split_once('/')
+                .map_or((arguments, None), |(rgb, alpha)| (rgb, Some(alpha.trim())));
+            let mut components = rgb.split_ascii_whitespace();
+            let channels = [components.next()?, components.next()?, components.next()?];
+            if components.next().is_some() {
+                return None;
+            }
+            (channels, alpha)
+        };
+        let [red, green, blue] = channels;
+        return Some([
+            css_component(red, 255.0)?,
+            css_component(green, 255.0)?,
+            css_component(blue, 255.0)?,
+            match alpha {
+                Some(value) => css_component(value, 1.0)?,
+                None => 1.0,
+            },
+        ]);
+    }
+
+    // shortcut: common CSS names only, expand when more names need explicit luminance.
+    let rgb: u32 = match value.to_ascii_lowercase().as_str() {
+        "white" => 0xffffff,
+        "whitesmoke" => 0xf5f5f5,
+        "snow" => 0xfffafa,
+        "ivory" => 0xfffff0,
+        "aliceblue" => 0xf0f8ff,
+        "ghostwhite" => 0xf8f8ff,
+        "antiquewhite" => 0xfaebd7,
+        "beige" => 0xf5f5dc,
+        "linen" => 0xfaf0e6,
+        "lightyellow" => 0xffffe0,
+        "lightcyan" => 0xe0ffff,
+        "gainsboro" => 0xdcdcdc,
+        "lightgray" | "lightgrey" => 0xd3d3d3,
+        "silver" => 0xc0c0c0,
+        "darkgray" | "darkgrey" => 0xa9a9a9,
+        "gray" | "grey" => 0x808080,
+        "dimgray" | "dimgrey" => 0x696969,
+        "slategray" | "slategrey" => 0x708090,
+        "darkslategray" | "darkslategrey" => 0x2f4f4f,
+        "black" => 0x000000,
+        "red" => 0xff0000,
+        "green" => 0x008000,
+        "blue" => 0x0000ff,
+        "navy" => 0x000080,
+        "yellow" => 0xffff00,
+        "aqua" | "cyan" => 0x00ffff,
+        "lime" => 0x00ff00,
+        _ => return None,
+    };
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Some([r, g, b, 255].map(|channel| f64::from(channel) / 255.0))
+}
+
+fn css_component(value: &str, scale: f64) -> Option<f64> {
+    let (number, scale) = value
+        .strip_suffix('%')
+        .map_or((value, scale), |number| (number, 100.0));
+    let number = number.parse::<f64>().ok()?;
+    number.is_finite().then(|| (number / scale).clamp(0.0, 1.0))
 }
 
 pub(crate) fn sanitize(html: &str, cids: HashSet<String>) -> String {

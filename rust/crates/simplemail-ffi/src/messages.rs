@@ -1,5 +1,6 @@
 use crate::{
     core::{
+        cache::CURRENT_PAPER_VERSION,
         provider::{FolderRole, MailAddress, MailEvent},
         queue::Operation,
         store::{CachedFolder, CachedMessage, Contact, MessagePageCursor as StorePageCursor},
@@ -163,6 +164,7 @@ pub struct FfiMessageDetail {
     pub cc: Vec<FfiAddress>,
     pub rfc_message_id: Option<String>,
     pub html: String,
+    pub prefers_light_paper: bool,
     pub plain_text: String,
     pub has_remote_images: bool,
     pub tracker_count: u32,
@@ -471,6 +473,15 @@ impl SimpleMailEngine {
         })
     }
 
+    pub fn message_summary(&self, message_id: i64) -> Result<Option<FfiMessageSummary>, MailError> {
+        Ok(self
+            .state()?
+            .store
+            .message(message_id)
+            .map_err(failure)?
+            .map(Into::into))
+    }
+
     pub fn mark_messages_read(
         &self,
         message_ids: Vec<i64>,
@@ -545,6 +556,13 @@ impl SimpleMailEngine {
             cc: addresses(&message.cc_json),
             rfc_message_id: message.rfc_message_id.clone(),
             summary: message.into(),
+            prefers_light_paper: loaded
+                .body
+                .prefers_light_paper
+                .filter(|_| loaded.body.paper_version >= CURRENT_PAPER_VERSION)
+                .unwrap_or_else(|| {
+                    simplemail_mime::sanitized_prefers_light_paper(&loaded.body.html)
+                }),
             html: loaded.body.html,
             plain_text: loaded.body.plain_text,
             has_remote_images: loaded.body.privacy.has_remote_images,

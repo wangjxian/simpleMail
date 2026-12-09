@@ -1,149 +1,305 @@
 // !$*UTF8*$!
 {
-    archiveVersion = 1;
-    classes = {};
-    objectVersion = 56;
-    objects = {
-        A00000000000000000000001 = {
-            isa = PBXProject;
-            attributes = {
-                LastSwiftUpdateCheck = 2700;
-                LastUpgradeCheck = 2700;
-            };
-            buildConfigurationList = A00000000000000000000010;
-            compatibilityVersion = "Xcode 14.0";
-            developmentRegion = en;
-            hasScannedForEncodings = 0;
-            knownRegions = (en, Base);
-            mainGroup = A00000000000000000000002;
-            packageReferences = (A00000000000000000000020);
-            productRefGroup = A00000000000000000000003;
-            projectDirPath = "";
-            projectRoot = "";
-            targets = (A00000000000000000000004);
-        };
-        A00000000000000000000002 = {
-            isa = PBXGroup;
-            children = (
-                A00000000000000000000030, A00000000000000000000031, A00000000000000000000032,
-                A00000000000000000000033,
-                A00000000000000000000036, A00000000000000000000037, A00000000000000000000038,
-                A00000000000000000010000, A00000000000000000010001, A00000000000000000010002,
-                A00000000000000000010003, A00000000000000000010004, A00000000000000000010005,
-                A00000000000000000010006, A00000000000000000010007, A00000000000000000010008,
-                A00000000000000000010009, A0000000000000000001000A, A0000000000000000001000B,
-                A0000000000000000001000C, A0000000000000000001000D, A0000000000000000001000E,
-                A0000000000000000001000F, A00000000000000000010010, A00000000000000000010011,
-                A00000000000000000010012, A00000000000000000010013, A00000000000000000010014,
-                A00000000000000000000003
-            );
-            sourceTree = "<group>";
-        };
-        A00000000000000000000003 = {
-            isa = PBXGroup;
-            children = (A00000000000000000000005);
-            name = Products;
-            sourceTree = "<group>";
-        };
-        A00000000000000000000004 = {
-            isa = PBXNativeTarget;
-            buildConfigurationList = A00000000000000000000011;
-            buildPhases = (A00000000000000000000006, A00000000000000000000007);
-            buildRules = ();
-            dependencies = ();
-            name = SimpleMail;
-            packageProductDependencies = (A00000000000000000000021);
-            productName = SimpleMail;
-            productReference = A00000000000000000000005;
-            productType = "com.apple.product-type.application";
-        };
-        A00000000000000000000005 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = SimpleMail.app; sourceTree = BUILT_PRODUCTS_DIR; };
-        A00000000000000000000006 = {
-            isa = PBXSourcesBuildPhase;
-            files = (
-                A00000000000000000000040, A00000000000000000000041, A00000000000000000000042, A00000000000000000000043,
-                A00000000000000000020000, A00000000000000000020001, A00000000000000000020002,
-                A00000000000000000020003, A00000000000000000020004, A00000000000000000020005,
-                A00000000000000000020006, A00000000000000000020007, A00000000000000000020008,
-                A00000000000000000020009, A0000000000000000002000A, A0000000000000000002000B,
-                A0000000000000000002000C, A0000000000000000002000D, A0000000000000000002000E,
-                A0000000000000000002000F, A00000000000000000020010, A00000000000000000020011,
-                A00000000000000000020012, A00000000000000000020013, A00000000000000000020014
-            );
-        };
-        A00000000000000000000007 = { isa = PBXFrameworksBuildPhase; files = (A00000000000000000000022); };
-        A00000000000000000000010 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000012, A00000000000000000000013); defaultConfigurationName = Release; };
-        A00000000000000000000011 = { isa = XCConfigurationList; buildConfigurations = (A00000000000000000000014, A00000000000000000000015); defaultConfigurationName = Release; };
-        A00000000000000000000012 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = macosx; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; name = Debug; };
-        A00000000000000000000013 = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = macosx; SWIFT_COMPILATION_MODE = wholemodule; }; name = Release; };
-        A00000000000000000000014 = {
-            isa = XCBuildConfiguration;
-            baseConfigurationReference = A00000000000000000000036;
-            buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; };
-            name = Debug;
-        };
-        A00000000000000000000015 = {
-            isa = XCBuildConfiguration;
-            baseConfigurationReference = A00000000000000000000036;
-            buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; };
-            name = Release;
-        };
-        A00000000000000000000020 = { isa = XCLocalSwiftPackageReference; relativePath = ../Packages/SimpleMailCore; };
-        A00000000000000000000021 = { isa = XCSwiftPackageProductDependency; package = A00000000000000000000020; productName = SimpleMailCore; };
-        A00000000000000000000022 = { isa = PBXBuildFile; productRef = A00000000000000000000021; };
-        A00000000000000000000030 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/SimpleMailApp.swift; sourceTree = "<group>"; };
-        A00000000000000000000031 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/KeychainStore.swift; sourceTree = "<group>"; };
-        A00000000000000000000032 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/SystemProxyBridge.swift; sourceTree = "<group>"; };
-        A00000000000000000000033 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/OAuthSession.swift; sourceTree = "<group>"; };
-        A00000000000000000000036 = { isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App/Build.xcconfig; sourceTree = "<group>"; };
-        A00000000000000000000037 = { isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App/SimpleMail.entitlements; sourceTree = "<group>"; };
-        A00000000000000000000038 = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/Info.plist; sourceTree = "<group>"; };
-        A00000000000000000000040 = { isa = PBXBuildFile; fileRef = A00000000000000000000030; };
-        A00000000000000000000041 = { isa = PBXBuildFile; fileRef = A00000000000000000000031; };
-        A00000000000000000000042 = { isa = PBXBuildFile; fileRef = A00000000000000000000032; };
-        A00000000000000000000043 = { isa = PBXBuildFile; fileRef = A00000000000000000000033; };
-        A00000000000000000010000 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/MailWebView.swift; sourceTree = "<group>"; };
-        A00000000000000000020000 = { isa = PBXBuildFile; fileRef = A00000000000000000010000; };
-        A00000000000000000010001 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/QuickLookPreview.swift; sourceTree = "<group>"; };
-        A00000000000000000020001 = { isa = PBXBuildFile; fileRef = A00000000000000000010001; };
-        A00000000000000000010002 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/RecipientTokenField.swift; sourceTree = "<group>"; };
-        A00000000000000000020002 = { isa = PBXBuildFile; fileRef = A00000000000000000010002; };
-        A00000000000000000010003 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/RichComposeWebView.swift; sourceTree = "<group>"; };
-        A00000000000000000020003 = { isa = PBXBuildFile; fileRef = A00000000000000000010003; };
-        A00000000000000000010004 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AppleTranslationBridge.swift; sourceTree = "<group>"; };
-        A00000000000000000020004 = { isa = PBXBuildFile; fileRef = A00000000000000000010004; };
-        A00000000000000000010005 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NetworkMonitor.swift; sourceTree = "<group>"; };
-        A00000000000000000020005 = { isa = PBXBuildFile; fileRef = A00000000000000000010005; };
-        A00000000000000000010006 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NotificationBridge.swift; sourceTree = "<group>"; };
-        A00000000000000000020006 = { isa = PBXBuildFile; fileRef = A00000000000000000010006; };
-        A00000000000000000010007 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/QuarantineHelper.swift; sourceTree = "<group>"; };
-        A00000000000000000020007 = { isa = PBXBuildFile; fileRef = A00000000000000000010007; };
-        A00000000000000000010008 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/AppStore.swift; sourceTree = "<group>"; };
-        A00000000000000000020008 = { isa = PBXBuildFile; fileRef = A00000000000000000010008; };
-        A00000000000000000010009 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/ComposeDraftState.swift; sourceTree = "<group>"; };
-        A00000000000000000020009 = { isa = PBXBuildFile; fileRef = A00000000000000000010009; };
-        A0000000000000000001000A = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/ComposeView.swift; sourceTree = "<group>"; };
-        A0000000000000000002000A = { isa = PBXBuildFile; fileRef = A0000000000000000001000A; };
-        A0000000000000000001000B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/MainWorkspaceView.swift; sourceTree = "<group>"; };
-        A0000000000000000002000B = { isa = PBXBuildFile; fileRef = A0000000000000000001000B; };
-        A0000000000000000001000C = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/MessageDetailView.swift; sourceTree = "<group>"; };
-        A0000000000000000002000C = { isa = PBXBuildFile; fileRef = A0000000000000000001000C; };
-        A0000000000000000001000D = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/MessageListView.swift; sourceTree = "<group>"; };
-        A0000000000000000002000D = { isa = PBXBuildFile; fileRef = A0000000000000000001000D; };
-        A0000000000000000001000E = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/AccountsSettingsView.swift; sourceTree = "<group>"; };
-        A0000000000000000002000E = { isa = PBXBuildFile; fileRef = A0000000000000000001000E; };
-        A0000000000000000001000F = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/AddAccountSheet.swift; sourceTree = "<group>"; };
-        A0000000000000000002000F = { isa = PBXBuildFile; fileRef = A0000000000000000001000F; };
-        A00000000000000000010010 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/GeneralProxySettingsView.swift; sourceTree = "<group>"; };
-        A00000000000000000020010 = { isa = PBXBuildFile; fileRef = A00000000000000000010010; };
-        A00000000000000000010011 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/NotificationSettingsView.swift; sourceTree = "<group>"; };
-        A00000000000000000020011 = { isa = PBXBuildFile; fileRef = A00000000000000000010011; };
-        A00000000000000000010012 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/SettingsView.swift; sourceTree = "<group>"; };
-        A00000000000000000020012 = { isa = PBXBuildFile; fileRef = A00000000000000000010012; };
-        A00000000000000000010013 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/TranslationSettingsView.swift; sourceTree = "<group>"; };
-        A00000000000000000020013 = { isa = PBXBuildFile; fileRef = A00000000000000000010013; };
-        A00000000000000000010014 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/SidebarView.swift; sourceTree = "<group>"; };
-        A00000000000000000020014 = { isa = PBXBuildFile; fileRef = A00000000000000000010014; };
-    };
-    rootObject = A00000000000000000000001;
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A00000000000000000000022 /* SimpleMailCore in Frameworks */ = {isa = PBXBuildFile; productRef = A00000000000000000000021 /* SimpleMailCore */; };
+		A00000000000000000000040 /* App/SimpleMailApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000030 /* App/SimpleMailApp.swift */; };
+		A00000000000000000000041 /* Platform/KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000031 /* Platform/KeychainStore.swift */; };
+		A00000000000000000000042 /* Platform/SystemProxyBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000032 /* Platform/SystemProxyBridge.swift */; };
+		A00000000000000000000043 /* Platform/OAuthSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000033 /* Platform/OAuthSession.swift */; };
+		A00000000000000000020000 /* Components/MailWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010000 /* Components/MailWebView.swift */; };
+		A00000000000000000020001 /* Components/QuickLookPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010001 /* Components/QuickLookPreview.swift */; };
+		A00000000000000000020002 /* Components/RecipientTokenField.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010002 /* Components/RecipientTokenField.swift */; };
+		A00000000000000000020003 /* Components/RichComposeWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010003 /* Components/RichComposeWebView.swift */; };
+		A00000000000000000020004 /* Platform/AppleTranslationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */; };
+		A00000000000000000020005 /* Platform/NetworkMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010005 /* Platform/NetworkMonitor.swift */; };
+		A00000000000000000020006 /* Platform/NotificationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010006 /* Platform/NotificationBridge.swift */; };
+		A00000000000000000020007 /* Platform/QuarantineHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010007 /* Platform/QuarantineHelper.swift */; };
+		A00000000000000000020008 /* State/AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010008 /* State/AppStore.swift */; };
+		A00000000000000000020009 /* State/ComposeDraftState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010009 /* State/ComposeDraftState.swift */; };
+		A0000000000000000002000A /* Views/macOS/ComposeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000A /* Views/macOS/ComposeView.swift */; };
+		A0000000000000000002000B /* Views/macOS/MainWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000B /* Views/macOS/MainWorkspaceView.swift */; };
+		A0000000000000000002000C /* Views/macOS/MessageDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000C /* Views/macOS/MessageDetailView.swift */; };
+		A0000000000000000002000D /* Views/macOS/MessageListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000D /* Views/macOS/MessageListView.swift */; };
+		A0000000000000000002000E /* Views/macOS/Settings/AccountsSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000E /* Views/macOS/Settings/AccountsSettingsView.swift */; };
+		A0000000000000000002000F /* Views/macOS/Settings/AddAccountSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000F /* Views/macOS/Settings/AddAccountSheet.swift */; };
+		A00000000000000000020010 /* Views/macOS/Settings/GeneralProxySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010010 /* Views/macOS/Settings/GeneralProxySettingsView.swift */; };
+		A00000000000000000020011 /* Views/macOS/Settings/NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010011 /* Views/macOS/Settings/NotificationSettingsView.swift */; };
+		A00000000000000000020012 /* Views/macOS/Settings/SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010012 /* Views/macOS/Settings/SettingsView.swift */; };
+		A00000000000000000020013 /* Views/macOS/Settings/TranslationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010013 /* Views/macOS/Settings/TranslationSettingsView.swift */; };
+		A00000000000000000020014 /* Views/macOS/SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010014 /* Views/macOS/SidebarView.swift */; };
+		A00000000000000000020015 /* Components/MailTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010015 /* Components/MailTheme.swift */; };
+		A00000000000000000020016 /* App/AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010016 /* App/AppIcon.icon */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A00000000000000000000005 /* SimpleMail.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = SimpleMail.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000030 /* App/SimpleMailApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/SimpleMailApp.swift; sourceTree = "<group>"; };
+		A00000000000000000000031 /* Platform/KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/KeychainStore.swift; sourceTree = "<group>"; };
+		A00000000000000000000032 /* Platform/SystemProxyBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/SystemProxyBridge.swift; sourceTree = "<group>"; };
+		A00000000000000000000033 /* Platform/OAuthSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/OAuthSession.swift; sourceTree = "<group>"; };
+		A00000000000000000000036 /* App/Build.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App/Build.xcconfig; sourceTree = "<group>"; };
+		A00000000000000000000037 /* App/SimpleMail.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App/SimpleMail.entitlements; sourceTree = "<group>"; };
+		A00000000000000000000038 /* App/Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/Info.plist; sourceTree = "<group>"; };
+		A00000000000000000010000 /* Components/MailWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/MailWebView.swift; sourceTree = "<group>"; };
+		A00000000000000000010001 /* Components/QuickLookPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/QuickLookPreview.swift; sourceTree = "<group>"; };
+		A00000000000000000010002 /* Components/RecipientTokenField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/RecipientTokenField.swift; sourceTree = "<group>"; };
+		A00000000000000000010003 /* Components/RichComposeWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/RichComposeWebView.swift; sourceTree = "<group>"; };
+		A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AppleTranslationBridge.swift; sourceTree = "<group>"; };
+		A00000000000000000010005 /* Platform/NetworkMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NetworkMonitor.swift; sourceTree = "<group>"; };
+		A00000000000000000010006 /* Platform/NotificationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NotificationBridge.swift; sourceTree = "<group>"; };
+		A00000000000000000010007 /* Platform/QuarantineHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/QuarantineHelper.swift; sourceTree = "<group>"; };
+		A00000000000000000010008 /* State/AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/AppStore.swift; sourceTree = "<group>"; };
+		A00000000000000000010009 /* State/ComposeDraftState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/ComposeDraftState.swift; sourceTree = "<group>"; };
+		A0000000000000000001000A /* Views/macOS/ComposeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/ComposeView.swift; sourceTree = "<group>"; };
+		A0000000000000000001000B /* Views/macOS/MainWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/MainWorkspaceView.swift; sourceTree = "<group>"; };
+		A0000000000000000001000C /* Views/macOS/MessageDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/MessageDetailView.swift; sourceTree = "<group>"; };
+		A0000000000000000001000D /* Views/macOS/MessageListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/MessageListView.swift; sourceTree = "<group>"; };
+		A0000000000000000001000E /* Views/macOS/Settings/AccountsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/AccountsSettingsView.swift; sourceTree = "<group>"; };
+		A0000000000000000001000F /* Views/macOS/Settings/AddAccountSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/AddAccountSheet.swift; sourceTree = "<group>"; };
+		A00000000000000000010010 /* Views/macOS/Settings/GeneralProxySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/GeneralProxySettingsView.swift; sourceTree = "<group>"; };
+		A00000000000000000010011 /* Views/macOS/Settings/NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/NotificationSettingsView.swift; sourceTree = "<group>"; };
+		A00000000000000000010012 /* Views/macOS/Settings/SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/SettingsView.swift; sourceTree = "<group>"; };
+		A00000000000000000010013 /* Views/macOS/Settings/TranslationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/Settings/TranslationSettingsView.swift; sourceTree = "<group>"; };
+		A00000000000000000010014 /* Views/macOS/SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/SidebarView.swift; sourceTree = "<group>"; };
+		A00000000000000000010015 /* Components/MailTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/MailTheme.swift; sourceTree = "<group>"; };
+		A00000000000000000010016 /* App/AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = App/AppIcon.icon; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A00000000000000000000007 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000022 /* SimpleMailCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A00000000000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000030 /* App/SimpleMailApp.swift */,
+				A00000000000000000000031 /* Platform/KeychainStore.swift */,
+				A00000000000000000000032 /* Platform/SystemProxyBridge.swift */,
+				A00000000000000000000033 /* Platform/OAuthSession.swift */,
+				A00000000000000000000036 /* App/Build.xcconfig */,
+				A00000000000000000000037 /* App/SimpleMail.entitlements */,
+				A00000000000000000000038 /* App/Info.plist */,
+				A00000000000000000010016 /* App/AppIcon.icon */,
+				A00000000000000000010000 /* Components/MailWebView.swift */,
+				A00000000000000000010015 /* Components/MailTheme.swift */,
+				A00000000000000000010001 /* Components/QuickLookPreview.swift */,
+				A00000000000000000010002 /* Components/RecipientTokenField.swift */,
+				A00000000000000000010003 /* Components/RichComposeWebView.swift */,
+				A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */,
+				A00000000000000000010005 /* Platform/NetworkMonitor.swift */,
+				A00000000000000000010006 /* Platform/NotificationBridge.swift */,
+				A00000000000000000010007 /* Platform/QuarantineHelper.swift */,
+				A00000000000000000010008 /* State/AppStore.swift */,
+				A00000000000000000010009 /* State/ComposeDraftState.swift */,
+				A0000000000000000001000A /* Views/macOS/ComposeView.swift */,
+				A0000000000000000001000B /* Views/macOS/MainWorkspaceView.swift */,
+				A0000000000000000001000C /* Views/macOS/MessageDetailView.swift */,
+				A0000000000000000001000D /* Views/macOS/MessageListView.swift */,
+				A0000000000000000001000E /* Views/macOS/Settings/AccountsSettingsView.swift */,
+				A0000000000000000001000F /* Views/macOS/Settings/AddAccountSheet.swift */,
+				A00000000000000000010010 /* Views/macOS/Settings/GeneralProxySettingsView.swift */,
+				A00000000000000000010011 /* Views/macOS/Settings/NotificationSettingsView.swift */,
+				A00000000000000000010012 /* Views/macOS/Settings/SettingsView.swift */,
+				A00000000000000000010013 /* Views/macOS/Settings/TranslationSettingsView.swift */,
+				A00000000000000000010014 /* Views/macOS/SidebarView.swift */,
+				A00000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A00000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A00000000000000000000005 /* SimpleMail.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A00000000000000000000004 /* SimpleMail */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A00000000000000000000011 /* Build configuration list for PBXNativeTarget "SimpleMail" */;
+			buildPhases = (
+				A00000000000000000000006 /* Sources */,
+				A00000000000000000000007 /* Frameworks */,
+				A00000000000000000000008 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SimpleMail;
+			packageProductDependencies = (
+				A00000000000000000000021 /* SimpleMailCore */,
+			);
+			productName = SimpleMail;
+			productReference = A00000000000000000000005 /* SimpleMail.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+			};
+			buildConfigurationList = A00000000000000000000010 /* Build configuration list for PBXProject "SimpleMail" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A00000000000000000000002;
+			packageReferences = (
+				A00000000000000000000020 /* XCLocalSwiftPackageReference "../Packages/SimpleMailCore" */,
+			);
+			productRefGroup = A00000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A00000000000000000000004 /* SimpleMail */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A00000000000000000000008 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000020016 /* App/AppIcon.icon in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A00000000000000000000006 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A00000000000000000000040 /* App/SimpleMailApp.swift in Sources */,
+				A00000000000000000000041 /* Platform/KeychainStore.swift in Sources */,
+				A00000000000000000000042 /* Platform/SystemProxyBridge.swift in Sources */,
+				A00000000000000000000043 /* Platform/OAuthSession.swift in Sources */,
+				A00000000000000000020000 /* Components/MailWebView.swift in Sources */,
+				A00000000000000000020001 /* Components/QuickLookPreview.swift in Sources */,
+				A00000000000000000020002 /* Components/RecipientTokenField.swift in Sources */,
+				A00000000000000000020003 /* Components/RichComposeWebView.swift in Sources */,
+				A00000000000000000020004 /* Platform/AppleTranslationBridge.swift in Sources */,
+				A00000000000000000020005 /* Platform/NetworkMonitor.swift in Sources */,
+				A00000000000000000020006 /* Platform/NotificationBridge.swift in Sources */,
+				A00000000000000000020007 /* Platform/QuarantineHelper.swift in Sources */,
+				A00000000000000000020008 /* State/AppStore.swift in Sources */,
+				A00000000000000000020009 /* State/ComposeDraftState.swift in Sources */,
+				A0000000000000000002000A /* Views/macOS/ComposeView.swift in Sources */,
+				A0000000000000000002000B /* Views/macOS/MainWorkspaceView.swift in Sources */,
+				A0000000000000000002000C /* Views/macOS/MessageDetailView.swift in Sources */,
+				A0000000000000000002000D /* Views/macOS/MessageListView.swift in Sources */,
+				A0000000000000000002000E /* Views/macOS/Settings/AccountsSettingsView.swift in Sources */,
+				A0000000000000000002000F /* Views/macOS/Settings/AddAccountSheet.swift in Sources */,
+				A00000000000000000020010 /* Views/macOS/Settings/GeneralProxySettingsView.swift in Sources */,
+				A00000000000000000020011 /* Views/macOS/Settings/NotificationSettingsView.swift in Sources */,
+				A00000000000000000020012 /* Views/macOS/Settings/SettingsView.swift in Sources */,
+				A00000000000000000020013 /* Views/macOS/Settings/TranslationSettingsView.swift in Sources */,
+				A00000000000000000020014 /* Views/macOS/SidebarView.swift in Sources */,
+				A00000000000000000020015 /* Components/MailTheme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A00000000000000000000012 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		A00000000000000000000013 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		A00000000000000000000014 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A00000000000000000000036 /* App/Build.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		A00000000000000000000015 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A00000000000000000000036 /* App/Build.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A00000000000000000000010 /* Build configuration list for PBXProject "SimpleMail" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000000000000000000012 /* Debug */,
+				A00000000000000000000013 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A00000000000000000000011 /* Build configuration list for PBXNativeTarget "SimpleMail" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A00000000000000000000014 /* Debug */,
+				A00000000000000000000015 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A00000000000000000000020 /* XCLocalSwiftPackageReference "../Packages/SimpleMailCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Packages/SimpleMailCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A00000000000000000000021 /* SimpleMailCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A00000000000000000000020 /* XCLocalSwiftPackageReference "../Packages/SimpleMailCore" */;
+			productName = SimpleMailCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A00000000000000000000001 /* Project object */;
 }

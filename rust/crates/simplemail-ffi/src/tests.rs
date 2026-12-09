@@ -6,6 +6,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+const SHORT_ENGLISH: &str = "This is a sample email for testing.";
+
 #[derive(Clone, Default)]
 struct Bridge(Arc<Mutex<HashMap<String, String>>>);
 
@@ -40,6 +42,10 @@ impl SystemNotificationBridge for Bridge {
 }
 #[async_trait::async_trait]
 impl AppleTranslatorBridge for Bridge {
+    fn detect_source_language(&self, text: String) -> Option<String> {
+        (text.trim() == SHORT_ENGLISH).then(|| "en".into())
+    }
+
     async fn translate_texts(
         &self,
         source_lang: String,
@@ -185,21 +191,38 @@ async fn lifecycle_persists_settings_and_sweeps_orphan_outbox() {
     std::fs::write(&orphan, b"orphan").unwrap();
     let engine = fixture.open(&bridge).await;
     assert!(!orphan.exists());
+    let old_client = "fixture-old.apps.googleusercontent.com";
+    let new_client = "fixture-new.apps.googleusercontent.com";
+    engine
+        .state()
+        .unwrap()
+        .store
+        .set_setting(
+            "general",
+            &serde_json::json!({"recall_delay_secs": 18, "google_client_id": old_client}),
+        )
+        .unwrap();
+    let previous = engine.get_general_settings().unwrap();
+    assert_eq!(previous.recall_delay_secs, 18);
+    assert_eq!(previous.google_client_id, old_client);
     let general = FfiGeneralSettings {
         recall_delay_secs: 24,
-        ..Default::default()
+        google_client_id: format!(" {new_client}\n"),
+        ..previous
     };
     engine.save_general_settings(general).await.unwrap();
+    let mut invalid = engine.get_general_settings().unwrap();
+    invalid.google_client_id = "not-a-client-id".into();
+    assert!(engine.save_general_settings(invalid).await.is_err());
     let translation = FfiTranslationSettings {
         target_lang: "ja".into(),
         ..Default::default()
     };
     engine.save_translation_settings(translation).unwrap();
     assert!(matches!(
-        engine
-            .test_translation("This English sentence has enough words to detect English.".into())
-            .await,
-        Err(MailError::LanguagePackMissing { .. })
+        engine.test_translation(SHORT_ENGLISH.into()).await,
+        Err(MailError::LanguagePackMissing { source_lang, target_lang })
+            if source_lang == "en" && target_lang == "ja"
     ));
     let notification = FfiNotificationSettings {
         system_enabled: true,
@@ -212,13 +235,121 @@ async fn lifecycle_persists_settings_and_sweeps_orphan_outbox() {
     assert!(engine.list_accounts().is_err());
     drop(engine);
     let engine = fixture.open(&bridge).await;
-    assert_eq!(engine.get_general_settings().unwrap().recall_delay_secs, 24);
+    let saved = engine.get_general_settings().unwrap();
+    assert_eq!(saved.recall_delay_secs, 24);
+    assert_eq!(saved.google_client_id, new_client);
     assert_eq!(engine.get_translation_settings().unwrap().target_lang, "ja");
     assert!(engine.get_notification_settings().unwrap().system_enabled);
     assert_eq!(
         engine.get_notification_settings().unwrap().dnd_start_minute,
         100
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn bark_standard_mode_accepts_an_https_server_and_device_key_only() {
+    let bridge = Bridge::default();
+    let fixture = Fixture::new();
+    let engine = fixture.open(&bridge).await;
+    bridge
+        .set_secret(
+            "notification:bark:device_key".into(),
+            "fixture-device".into(),
+        )
+        .unwrap();
+    let mut settings = FfiNotificationSettings {
+        bark_enabled: true,
+        bark_algorithm: "none".into(),
+        bark_server_url: "https://bark.example.test/push".into(),
+        ..Default::default()
+    };
+    engine.save_notification_settings(settings.clone()).unwrap();
+
+    let state = engine.state().unwrap();
+    let config = state.notification_config(&engine).unwrap();
+    assert!(config.bark_enabled);
+    assert_eq!(
+        config.bark_algorithm,
+        simplemail_notify::BarkAlgorithm::None
+    );
+    let secrets = state.bark_secrets(config.bark_algorithm).unwrap();
+    assert_eq!(secrets.device_key, "fixture-device");
+    assert!(secrets.encryption_key.is_empty());
+    assert!(
+        state
+            .bark_secrets(simplemail_notify::BarkAlgorithm::Aes256Cbc)
+            .is_err()
+    );
+
+    settings.bark_server_url = "http://bark.example.test/push".into();
+    assert!(engine.save_notification_settings(settings).is_err());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn gmail_reauthorization_rebinds_the_refresh_token_to_the_new_client() {
+    let bridge = Bridge::default();
+    let fixture = Fixture::new();
+    let engine = fixture.open(&bridge).await;
+    let state = engine.state().unwrap();
+    let old_key = "account:gmail:oauth_refresh";
+    let original = core::store::Account {
+        id: "gmail".into(),
+        email: "reader@example.test".into(),
+        transport: "gmail_api".into(),
+        provider_id: "gmail".into(),
+        oauth_client_id: Some("previous.apps.googleusercontent.com".into()),
+        keychain_ref: old_key.into(),
+        sync_paused: true,
+        gmail_history_id: Some("42".into()),
+        initial_sync_done_at: Some(123),
+        ..Default::default()
+    };
+    state.store.insert_account(&original).unwrap();
+    bridge
+        .set_secret(old_key.into(), "old-refresh".into())
+        .unwrap();
+    assert!(
+        engine
+            .reauthorize_gmail(
+                "gmail".into(),
+                "invalid".into(),
+                "new-refresh".into(),
+                "access".into()
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(state.account("gmail").unwrap(), original);
+    assert_eq!(
+        bridge.get_secret(old_key.into()).unwrap().as_deref(),
+        Some("old-refresh")
+    );
+
+    let client = "fixed.apps.googleusercontent.com";
+    engine
+        .reauthorize_gmail(
+            "gmail".into(),
+            client.into(),
+            "new-refresh".into(),
+            "access".into(),
+        )
+        .await
+        .unwrap();
+    let updated = state.account("gmail").unwrap();
+    assert_eq!(updated.oauth_client_id.as_deref(), Some(client));
+    assert_eq!(
+        bridge
+            .get_secret(updated.keychain_ref.clone())
+            .unwrap()
+            .as_deref(),
+        Some("new-refresh")
+    );
+    assert_eq!(bridge.get_secret(old_key.into()).unwrap(), None);
+    assert_eq!(updated.gmail_history_id, original.gmail_history_id);
+    assert_eq!(updated.initial_sync_done_at, original.initial_sync_done_at);
+    assert!(updated.sync_paused);
     engine.shutdown().await;
 }
 

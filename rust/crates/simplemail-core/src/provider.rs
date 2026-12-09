@@ -3,9 +3,12 @@ use std::{fmt, future::Future, pin::Pin, time::Duration};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
+pub const MAX_GMAIL_RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderError {
     Transient(String),
+    RateLimited(Duration),
     AuthExpired(String),
     Permanent(String),
     MailboxUnavailable(String),
@@ -23,6 +26,11 @@ impl fmt::Display for ProviderError {
             | Self::MailboxUnavailable(s)
             | Self::AmbiguousMessage(s)
             | Self::Other(s) => f.write_str(s),
+            Self::RateLimited(delay) => write!(
+                f,
+                "Gmail request rate limit exceeded (retry in {}s)",
+                delay.as_secs().max(1)
+            ),
             Self::HistoryExpired => f.write_str("Gmail history cursor expired"),
         }
     }
@@ -32,6 +40,8 @@ impl std::error::Error for ProviderError {}
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = ProviderResult<T>> + Send + 'a>>;
+
+pub const GMAIL_METADATA_BATCH_SIZE: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendOutcome {

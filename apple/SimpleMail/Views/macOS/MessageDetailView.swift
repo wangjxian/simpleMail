@@ -1,6 +1,7 @@
 import AppKit
 import SimpleMailCore
 import SwiftUI
+import Translation
 
 struct MessageDetailView: View {
     @Environment(AppStore.self) private var store
@@ -14,29 +15,61 @@ struct MessageDetailView: View {
                 ReadingPane(detail: detail)
                     .allowsHitTesting(store.selection == [detail.summary.id])
                     .accessibilityHidden(store.selection != [detail.summary.id])
-                    .opacity(store.detailLoading ? 0.35 : 1)
+                    .opacity(store.detailLoading ? 0.45 : 1)
                     .overlay(alignment: .topTrailing) {
                         if store.detailLoading {
-                            ProgressView().controlSize(.small).padding(8)
-                                .background(.regularMaterial, in: Capsule()).padding(8)
-                                .accessibilityLabel("正在加载邮件")
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("加载中")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay(Capsule().strokeBorder(MailTheme.Colors.hairline, lineWidth: 0.75))
+                            .padding(12)
+                            .accessibilityLabel("正在加载邮件")
                         }
                     }
             } else if store.detailLoading {
-                ProgressView("正在加载邮件…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在加载邮件…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = store.detailError, let id = store.selection.first {
-                ContentUnavailableView {
-                    Label("无法加载邮件", systemImage: "exclamationmark.triangle")
-                } description: { Text(error) } actions: {
+                MailEmptyState(
+                    icon: "exclamationmark.triangle",
+                    title: "无法加载邮件",
+                    subtitle: error
+                ) {
                     if let account = store.selectedAccountID {
-                        Button("重试") { store.loadDetail(account: account, id: id) }
+                        Button("重新加载") { store.loadDetail(account: account, id: id) }
+                            .buttonStyle(.borderedProminent)
                     }
                 }
             } else {
-                ContentUnavailableView("选择一封邮件", systemImage: "envelope.open")
+                MailEmptyState(
+                    icon: "envelope.open",
+                    title: "选择一封邮件阅读",
+                    subtitle: "点击列表中的邮件，或使用键盘快速浏览与回复"
+                ) {
+                    HStack(spacing: 12) {
+                        shortcutHint("J / K", "切换")
+                        shortcutHint("C", "新邮件")
+                        shortcutHint("R", "回复")
+                        shortcutHint("T", "翻译")
+                    }
+                    .padding(.top, 4)
+                }
             }
         }
+        .background(MailTheme.Colors.surfaceCanvas)
         .focusable()
+        .focusEffectDisabled()
         .focused($paneFocused)
         .onKeyPress(phases: .down) { key in
             guard paneFocused, store.inlineCompose == nil else { return .ignored }
@@ -44,51 +77,126 @@ struct MessageDetailView: View {
         }
     }
 
+    private func shortcutHint(_ key: String, _ title: String) -> some View {
+        HStack(spacing: 5) {
+            Text(key)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(MailTheme.Colors.surfaceMuted, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(MailTheme.Colors.hairline, lineWidth: 0.5)
+                )
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
     private var bulk: some View {
         let selected = store.messages.filter { store.selection.contains($0.id) }
         let account = selected.first?.accountId
         let sameAccount = selected.allSatisfy { $0.accountId == account }
-        return VStack(spacing: 15) {
-            Image(systemName: "envelope.stack").font(.system(size: 38)).foregroundStyle(.secondary)
-            Text("已选择 \(store.selection.count) 封邮件").font(.title2.bold())
-            HStack {
-                if selected.allSatisfy({ store.supportsArchive($0.accountId) }) {
-                    Button("归档") { store.run { try store.engine?.archiveMessages(messageIds: Array(store.selection)) } }
+        let canArchive = !selected.isEmpty && selected.count == store.selection.count
+            && selected.allSatisfy { store.supportsArchive($0.accountId) }
+
+        return VStack(spacing: 20) {
+            ZStack {
+                Circle()
+                    .fill(MailTheme.Colors.accentSoft)
+                    .frame(width: 64, height: 64)
+                Image(systemName: "envelope.stack.fill")
+                    .font(.system(size: 26))
+                    .foregroundStyle(MailTheme.Colors.accent)
+                    .accessibilityHidden(true)
+            }
+
+            VStack(spacing: 4) {
+                Text("已选择 \(store.selection.count) 封邮件")
+                    .font(.system(size: 18, weight: .bold))
+                Text("可对所选邮件执行批量整理操作")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 8) {
+                if canArchive {
+                    Button {
+                        store.run { try store.engine?.archiveMessages(messageIds: Array(store.selection)) }
+                    } label: {
+                        Label("归档", systemImage: "archivebox")
+                    }
+                    .buttonStyle(.bordered)
                 }
-                Button("删除") { store.run { try store.engine?.trashMessages(messageIds: Array(store.selection)) } }
-                Menu("移动") {
+
+                Menu {
                     if sameAccount, let account {
                         ForEach(store.folders[account] ?? [], id: \.id) { folder in
-                            Button(folder.name) { store.run {
-                                try store.engine?.moveMessages(messageIds: Array(store.selection), toFolderId: folder.id)
-                            } }
+                            Button(Mailbox.folderTitle(folder, accounts: store.accounts)) {
+                                store.run {
+                                    try store.engine?.moveMessages(messageIds: Array(store.selection), toFolderId: folder.id)
+                                }
+                            }
                         }
                     }
+                } label: {
+                    Label("移动到", systemImage: "folder")
                 }
-                .fixedSize().disabled(!sameAccount)
-                Menu("已读状态") {
-                    Button("标为已读") { read(true) }
-                    Button("标为未读") { read(false) }
-                }
+                .menuStyle(.borderedButton)
                 .fixedSize()
+                .disabled(!sameAccount)
+
+                Menu {
+                    Button("标为已读", systemImage: "envelope.open") { read(true) }
+                    Button("标为未读", systemImage: "envelope.badge") { read(false) }
+                } label: {
+                    Label("已读状态", systemImage: "envelope")
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+
+                Button(role: .destructive) {
+                    store.run { try store.engine?.trashMessages(messageIds: Array(store.selection)) }
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                .buttonStyle(.bordered)
             }
         }
+        .padding(32)
+        .background(MailTheme.Colors.surfaceSubtle, in: RoundedRectangle(cornerRadius: MailTheme.Radius.lg, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: MailTheme.Radius.lg, style: .continuous)
+                .strokeBorder(MailTheme.Colors.hairline, lineWidth: 1)
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func read(_ value: Bool) {
-        store.run { try store.engine?.markMessagesRead(messageIds: Array(store.selection), isRead: value) }
+        store.markRead(Array(store.selection), isRead: value)
     }
 }
+
+// MARK: - Reading Pane
 
 private struct ReadingPane: View {
     @Environment(AppStore.self) private var store
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.colorScheme) private var colorScheme
     let detail: FfiMessageDetail
     @State private var showSender = false
+    @State private var senderHovered = false
     @State private var allRecipients = false
+    /// nil uses the message's automatic preference.
+    @State private var paperOverride: (messageID: Int64, light: Bool)?
     @State private var allowOnceMessageID: Int64?
     @State private var trustedOverride: (messageID: Int64, trusted: Bool)?
+    @State private var remoteImagesFailed = false
+    @State private var remoteImageRetry = 0
+    @State private var languagePack: TranslationSession.Configuration?
+    @State private var languagePackFeedback: String?
     @State private var downloads: [Int64: URL] = [:]
     @State private var downloading: Set<Int64> = []
     @State private var selectedAttachments: Set<Int64> = []
@@ -108,47 +216,68 @@ private struct ReadingPane: View {
         let trusted = trustedOverride?.messageID == id ? trustedOverride?.trusted : nil
         return allowOnceMessageID == id || (trusted ?? detail.senderTrusted) || !store.blockRemoteImages
     }
+    /// In dark mode the automatic preference follows the colors retained by the message.
+    private var lightPaper: Bool {
+        let preferredPaper = paperOverride?.messageID == detail.summary.id ? paperOverride?.light : nil
+        return colorScheme == .dark && (preferredPaper ?? detail.prefersLightPaper)
+    }
     private var sender: String { detail.summary.fromName.isEmpty ? detail.summary.fromAddr : detail.summary.fromName }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if detail.hasRemoteImages && !remoteImages {
-                HStack {
-                    Label("已拦截远程图片与追踪像素", systemImage: "shield.lefthalf.filled")
-                    Spacer(minLength: 4)
-                    Button("显示图片") { allowOnceMessageID = detail.summary.id }
-                    Button("始终信任此发件人", action: trust)
-                }
-                .padding(9).background(.quaternary)
-            }
-            if case let .failed(error) = translation {
-                HStack {
-                    Label(error, systemImage: "exclamationmark.circle")
-                    Spacer()
-                    Button("重试") { store.translate(detail) }
-                    Button("去设置") { store.settingsTab = .translation; openSettings() }
-                }
-                .padding(9).background(.orange.opacity(0.12))
-            }
+
+            banners
+
             Divider()
+                .overlay(MailTheme.Colors.hairline)
+
             if let engine = store.engine {
-                MailWebView(engine: engine, detail: detail, showRemoteImages: remoteImages, blocks: translated?.blocks)
+                MailWebView(
+                    engine: engine,
+                    detail: detail,
+                    showRemoteImages: remoteImages,
+                    blocks: translated?.blocks,
+                    preferLightPaper: lightPaper,
+                    reloadToken: remoteImageRetry,
+                    remoteImageLoadFailed: { remoteImagesFailed = $0 }
+                )
             }
-            if !detail.attachments.isEmpty { attachments }
+
+            if !detail.attachments.isEmpty {
+                Divider()
+                    .overlay(MailTheme.Colors.hairline)
+                attachments
+            }
+        }
+        .background(MailTheme.Colors.surfaceCanvas)
+        .toolbar { readingToolbar }
+        .translationTask(languagePack) { @Sendable [detail] session in
+            do {
+                try await session.prepareTranslation()
+                let feedback = await session.isReady ? nil : "语言包仍在下载，完成后可重试"
+                await finishLanguagePack(for: detail, feedback: feedback)
+            } catch {
+                await finishLanguagePack(for: detail, feedback: "语言包下载未完成，请重试")
+            }
         }
         .onChange(of: detail.summary.id) { resetMessageScopedState() }
         .onChange(of: store.selection) { resetSelectionScopedState() }
+        .onChange(of: remoteImages) { remoteImagesFailed = false }
         .onDisappear { resetMessageScopedState() }
     }
 
     private func resetMessageScopedState() {
         allowOnceMessageID = nil
         trustedOverride = nil
+        remoteImagesFailed = false
+        paperOverride = nil
         resetSelectionScopedState()
     }
 
     private func resetSelectionScopedState() {
+        languagePack = nil
+        languagePackFeedback = nil
         showSender = false
         allRecipients = false
         downloads = [:]
@@ -158,74 +287,409 @@ private struct ReadingPane: View {
         preview.dismiss()
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button(sender, systemImage: "person.crop.circle") { showSender.toggle() }
-                    .buttonStyle(.plain).fontWeight(.semibold)
-                    .popover(isPresented: $showSender) { senderCard }
-                Spacer()
-                actions
-            }
-            Text(verbatim: translated?.subject ?? (detail.summary.subject.isEmpty ? "无主题" : detail.summary.subject))
-                .font(.title2.bold()).textSelection(.enabled)
-            if let translated {
-                Text("已译为\(languageName(translated.target)) · \(translated.engine)")
-                    .font(.caption2).foregroundStyle(.tertiary)
-            }
-            HStack(alignment: .top) {
-                let recipients = detail.to + detail.cc
-                Text("到：\((allRecipients ? recipients : Array(recipients.prefix(2))).map { $0.name.isEmpty ? $0.email : $0.name }.joined(separator: "、"))")
-                    .lineLimit(allRecipients ? nil : 1)
-                if recipients.count > 2 {
-                    Button(allRecipients ? "收起" : "等 \(recipients.count) 人 ▾") { allRecipients.toggle() }
-                        .buttonStyle(.link)
-                }
-                if let accountName = store.accountNames[detail.summary.accountId] {
-                    HStack(spacing: 4) {
-                        Circle().fill(store.accountColors[detail.summary.accountId] ?? .secondary).frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                        Text(accountName).lineLimit(1)
-                    }
-                    .help(accountName)
-                }
-                Spacer()
-                Text(Date(timeIntervalSince1970: Double(detail.summary.receivedAt)), format: .dateTime.year().month().day().hour().minute())
-            }
-            .font(.caption).foregroundStyle(.secondary)
+    private func finishLanguagePack(for detail: FfiMessageDetail, feedback: String?) {
+        guard !Task.isCancelled, languagePack != nil, store.selection == [detail.summary.id] else { return }
+        languagePack = nil
+        languagePackFeedback = feedback
+        if feedback == nil, case .languagePackMissing = store.translations[detail.summary.id] {
+            store.translate(detail)
         }
-        .padding(14)
     }
 
-    private var actions: some View {
-        HStack(spacing: 8) {
-            switch translation {
-            case .translating: ProgressView().controlSize(.small).help("正在翻译")
-            case .sameLanguage: Text("已是目标语言").font(.caption).foregroundStyle(.secondary)
-            default:
-                Button(translated == nil ? "翻译" : "查看原文", systemImage: "globe") { store.translate(detail) }.help("翻译 / 查看原文")
+    // MARK: Window Toolbar Actions
+
+    /// Reading actions live in the window toolbar above the detail column (as in Mail),
+    /// grouped by intent. Disabled while another message is loading so a click can never
+    /// act on the dimmed, outgoing message.
+    @ToolbarContentBuilder
+    private var readingToolbar: some ToolbarContent {
+        let summary = detail.summary
+        let isRead = store.detailIsRead
+        let isStarred = store.detailIsStarred
+        let interactive = store.selection == [detail.summary.id] && !store.detailLoading
+
+        ToolbarSpacer(.flexible, placement: .automatic)
+
+        ToolbarItemGroup(placement: .automatic) {
+            Button {
+                store.markRead([summary.id], isRead: !isRead)
+            } label: {
+                Label(isRead ? "标为未读" : "标为已读", systemImage: isRead ? "envelope.badge" : "envelope.open")
             }
-            Button("回复", systemImage: "arrowshape.turn.up.left") { store.respond(to: detail, mode: .reply) }.labelStyle(.iconOnly).help("回复")
-            Button("全部回复", systemImage: "arrowshape.turn.up.left.2") { store.respond(to: detail, mode: .all) }.labelStyle(.iconOnly).help("全部回复")
-            Button("转发", systemImage: "arrowshape.turn.up.right") { store.respond(to: detail, mode: .forward) }.labelStyle(.iconOnly).help("转发")
+            .help(isRead ? "标为未读 (U)" : "标为已读")
+            .disabled(!interactive)
+
+            Button {
+                store.setStarred([summary.id], isStarred: !isStarred)
+            } label: {
+                Label {
+                    Text(isStarred ? "取消星标" : "添加星标")
+                } icon: {
+                    Image(systemName: isStarred ? "star.fill" : "star")
+                        .foregroundStyle(isStarred ? AnyShapeStyle(MailTheme.Colors.star) : AnyShapeStyle(.primary))
+                }
+            }
+            .help(isStarred ? "取消星标 (S)" : "添加星标 (S)")
+            .disabled(!interactive)
         }
-        .buttonStyle(.borderless)
+
+        ToolbarSpacer(.fixed, placement: .automatic)
+
+        ToolbarItemGroup(placement: .automatic) {
+            if store.supportsArchive(summary.accountId) {
+                Button {
+                    store.run { try store.engine?.archiveMessages(messageIds: [summary.id]) }
+                } label: {
+                    Label("归档", systemImage: "archivebox")
+                }
+                .help("归档 (E)")
+                .disabled(!interactive)
+            }
+
+            Button {
+                store.run { try store.engine?.trashMessages(messageIds: [summary.id]) }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .help("删除 (⌫)")
+            .disabled(!interactive)
+        }
+
+        ToolbarSpacer(.fixed, placement: .automatic)
+
+        ToolbarItem(placement: .automatic) {
+            translationControl
+                .disabled(!interactive)
+        }
+
+        ToolbarSpacer(.fixed, placement: .automatic)
+
+        ToolbarItemGroup(placement: .automatic) {
+            Button {
+                store.respond(to: detail, mode: .reply)
+            } label: {
+                Label("回复", systemImage: "arrowshape.turn.up.left")
+            }
+            .help("回复 (R)")
+            .disabled(!interactive)
+
+            Button {
+                store.respond(to: detail, mode: .all)
+            } label: {
+                Label("全部回复", systemImage: "arrowshape.turn.up.left.2")
+            }
+            .help("全部回复 (A)")
+            .disabled(!interactive)
+
+            Button {
+                store.respond(to: detail, mode: .forward)
+            } label: {
+                Label("转发", systemImage: "arrowshape.turn.up.right")
+            }
+            .help("转发 (F)")
+            .disabled(!interactive)
+        }
+
+        if colorScheme == .dark {
+            ToolbarSpacer(.fixed, placement: .automatic)
+
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    paperOverride = (detail.summary.id, !lightPaper)
+                } label: {
+                    Label(
+                        lightPaper ? "以深色查看邮件" : "以浅色纸张查看",
+                        systemImage: lightPaper ? "moon" : "sun.max"
+                    )
+                }
+                .help(lightPaper ? "以深色查看邮件" : "以浅色纸张查看")
+                .disabled(!interactive)
+            }
+        }
     }
+
+    @ViewBuilder
+    private var translationControl: some View {
+        switch translation {
+        case .translating:
+            Button {} label: {
+                Label {
+                    Text("翻译中…")
+                } icon: {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .labelStyle(.titleAndIcon)
+            .disabled(true)
+            .help("正在翻译邮件")
+        case .sameLanguage:
+            Button {} label: {
+                Label("已是目标语言", systemImage: "checkmark.circle")
+            }
+            .labelStyle(.titleAndIcon)
+            .disabled(true)
+            .help("邮件已是目标语言，无需翻译")
+        default:
+            Button {
+                store.translate(detail)
+            } label: {
+                Label {
+                    Text(translated == nil ? "翻译" : "查看原文")
+                } icon: {
+                    Image(systemName: "globe")
+                        .foregroundStyle(translated == nil ? AnyShapeStyle(.primary) : AnyShapeStyle(MailTheme.Colors.accent))
+                }
+            }
+            .labelStyle(.titleAndIcon)
+            .help("翻译 / 查看原文 (T)")
+            .disabled(languagePack != nil)
+        }
+    }
+
+    // MARK: Editorial Email Header
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: translated?.subject ?? (detail.summary.subject.isEmpty ? "无主题" : detail.summary.subject))
+                    .font(.system(size: 19, weight: .bold))
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+
+                if let translated {
+                    HStack(spacing: 5) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .accessibilityHidden(true)
+                        Text("已译为\(languageName(translated.target)) · \(translated.engine)")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(MailTheme.Colors.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(MailTheme.Colors.accentSoft, in: Capsule())
+                }
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                SenderAvatar(name: detail.summary.fromName, email: detail.summary.fromAddr, size: 38)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Button {
+                            showSender.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(sender)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                if !detail.summary.fromName.isEmpty {
+                                    Text(detail.summary.fromAddr)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                senderHovered ? MailTheme.Colors.hoverFill : .clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .padding(.leading, -6)
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { senderHovered = $0 }
+                        .popover(isPresented: $showSender, arrowEdge: .bottom) { senderCard }
+
+                        Spacer(minLength: 8)
+
+                        Text(MailDateFormatter.detailTimestamp(for: detail.summary.receivedAt))
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        let recipients = detail.to + detail.cc
+                        if !recipients.isEmpty {
+                            let displayed = (allRecipients ? recipients : Array(recipients.prefix(2)))
+                                .map { $0.name.isEmpty ? $0.email : $0.name }
+                                .joined(separator: "、")
+                            Text("收件人：\(displayed)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(allRecipients ? nil : 1)
+                            if recipients.count > 2 {
+                                Button(allRecipients ? "收起" : "等 \(recipients.count) 人") {
+                                    allRecipients.toggle()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(MailTheme.Colors.accent)
+                            }
+                        }
+
+                        if let accountName = store.accountNames[detail.summary.accountId] {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(store.accountColors[detail.summary.accountId] ?? .secondary)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                                Text(accountName)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(MailTheme.Colors.surfaceMuted, in: Capsule())
+                            .help(accountName)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, 14)
+    }
+
+    // MARK: Contextual Banners
+
+    @ViewBuilder
+    private var banners: some View {
+        let showRemoteBanner = detail.hasRemoteImages && !remoteImages
+        let showRemoteFailure = detail.hasRemoteImages && remoteImages && remoteImagesFailed
+        let showLangPackBanner: Bool = {
+            if case .languagePackMissing = translation { return true }
+            return false
+        }()
+        let showTranslationError: Bool = {
+            if case .failed = translation { return true }
+            return false
+        }()
+
+        if showRemoteBanner || showRemoteFailure || showLangPackBanner || showTranslationError {
+            VStack(spacing: 8) {
+                if showRemoteBanner {
+                    let msg = detail.trackerCount > 0
+                        ? "已拦截远程图片与 \(detail.trackerCount) 个追踪像素"
+                        : "已拦截远程图片与追踪像素"
+                    MailBanner(icon: "shield.lefthalf.filled", message: msg, tone: .neutral) {
+                        Button("显示图片") { allowOnceMessageID = detail.summary.id }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("始终信任此发件人", action: trust)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                } else if showRemoteFailure {
+                    MailBanner(icon: "photo", message: "有远程图片加载失败", tone: .warning) {
+                        Button("重试") {
+                            remoteImagesFailed = false
+                            remoteImageRetry += 1
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                if case let .languagePackMissing(source, target) = translation {
+                    MailBanner(
+                        icon: "arrow.down.circle.fill",
+                        message: languagePackFeedback ?? "需要下载系统语言包（\(languageName(source)) → \(languageName(target))）",
+                        tone: .warning
+                    ) {
+                        Button(languagePack == nil ? "下载语言包" : "正在准备…") {
+                            languagePackFeedback = nil
+                            languagePack = TranslationSession.Configuration(
+                                source: Locale.Language(identifier: source),
+                                target: Locale.Language(identifier: target)
+                            )
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(languagePack != nil)
+                    }
+                } else if case let .failed(error) = translation {
+                    MailBanner(icon: "exclamationmark.triangle.fill", message: error, tone: .warning) {
+                        Button("重试") { store.translate(detail) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("去设置") { store.settingsTab = .translation; openSettings() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.bottom, 12)
+        }
+    }
+
+    // MARK: Sender Popover Card
 
     private var senderCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(detail.summary.fromAddr).fontWeight(.semibold).textSelection(.enabled)
-            Button("复制邮箱") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(detail.summary.fromAddr, forType: .string)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                SenderAvatar(name: detail.summary.fromName, email: detail.summary.fromAddr, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    if !detail.summary.fromName.isEmpty {
+                        Text(detail.summary.fromName)
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    Text(detail.summary.fromAddr)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
-            Button("始终信任远程图片", action: trust)
-            Button("阻止此发件人") {
-                store.run { try store.engine?.setSenderBlocked(email: detail.summary.fromAddr, blocked: true) }
-                showSender = false
+
+            Divider()
+                .overlay(MailTheme.Colors.hairline)
+
+            VStack(alignment: .leading, spacing: 4) {
+                popoverAction("复制邮箱地址", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(detail.summary.fromAddr, forType: .string)
+                    store.showToast("已复制邮箱地址")
+                    showSender = false
+                }
+                popoverAction("始终信任远程图片", systemImage: "shield.checkered") {
+                    trust()
+                    showSender = false
+                }
+                Divider()
+                    .overlay(MailTheme.Colors.hairline)
+                    .padding(.vertical, 2)
+                popoverAction("阻止此发件人", systemImage: "hand.raised", destructive: true) {
+                    store.run { try store.engine?.setSenderBlocked(email: detail.summary.fromAddr, blocked: true) }
+                    showSender = false
+                }
             }
         }
-        .padding()
+        .padding(14)
+        .frame(minWidth: 250)
+    }
+
+    private func popoverAction(_ title: String, systemImage: String, destructive: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12.5))
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                Spacer()
+            }
+            .foregroundStyle(destructive ? MailTheme.Colors.danger : .primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     private func trust() {
@@ -235,21 +699,41 @@ private struct ReadingPane: View {
         }
     }
 
+    // MARK: Attachments Dock
+
     private var attachments: some View {
-        ScrollView(.horizontal) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                ForEach(detail.attachments, id: \.id) { attachment in
-                    if let url = downloads[attachment.id] {
-                        chip(attachment).draggable(url)
-                    } else {
-                        chip(attachment)
+                Label("附件 (\(detail.attachments.count))", systemImage: "paperclip")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("点击预览 · 可另存到指定位置")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(detail.attachments, id: \.id) { attachment in
+                        if let url = downloads[attachment.id] {
+                            attachmentCard(attachment).draggable(url)
+                        } else {
+                            attachmentCard(attachment)
+                        }
                     }
                 }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 12)
             }
-            .padding(10)
+            .scrollIndicators(.never)
         }
+        .background(MailTheme.Colors.surfaceSubtle)
         .background(QuickLookAnchor(preview: preview).frame(width: 0, height: 0))
         .focusable()
+        .focusEffectDisabled()
         .focused($attachmentFocused)
         .onKeyPress(.space) {
             let selected = detail.attachments.filter { selectedAttachments.contains($0.id) }
@@ -259,23 +743,91 @@ private struct ReadingPane: View {
         }
     }
 
-    private func chip(_ attachment: FfiAttachment) -> some View {
-        Button {
+    private func attachmentCard(_ attachment: FfiAttachment) -> some View {
+        let visual = AttachmentVisual.icon(for: attachment.filename, mimeType: attachment.mimeType)
+        let selected = selectedAttachments.contains(attachment.id)
+        let isDownloading = downloading.contains(attachment.id)
+        let cachedURL = downloads[attachment.id]
+        let fileType = (attachment.filename as NSString).pathExtension.uppercased()
+        let size = ByteCountFormatter.string(fromByteCount: attachment.size, countStyle: .file)
+
+        let previewButton = Button {
             if NSEvent.modifierFlags.contains(.command) {
                 if selectedAttachments.remove(attachment.id) == nil { selectedAttachments.insert(attachment.id) }
-            } else { selectedAttachments = [attachment.id] }
-            attachmentFocused = true
-            open(attachment)
+                attachmentFocused = true
+            } else {
+                selectedAttachments = [attachment.id]
+                attachmentFocused = true
+                previewFiles([attachment])
+            }
         } label: {
-            Label("\(attachment.filename) · \(ByteCountFormatter.string(fromByteCount: attachment.size, countStyle: .file))",
-                  systemImage: downloading.contains(attachment.id) ? "ellipsis" : "paperclip")
-                .padding(6)
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(visual.tint.opacity(0.13))
+                        .frame(width: 30, height: 30)
+                    if isDownloading {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: visual.symbol)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(visual.tint)
+                            .accessibilityHidden(true)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(attachment.filename)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 160, alignment: .leading)
+                    HStack(spacing: 4) {
+                        Text(fileType.isEmpty ? size : "\(fileType) · \(size)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        if cachedURL != nil {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(MailTheme.Colors.success)
+                                .accessibilityLabel("已缓存")
+                        }
+                    }
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(selectedAttachments.contains(attachment.id) ? Color.accentColor.opacity(0.2) : .secondary.opacity(0.12), in: Capsule())
+        .help("预览 \(attachment.filename)")
+        .accessibilityLabel("预览 \(attachment.filename)")
+
+        return HStack(spacing: 4) {
+            previewButton
+            HoverIconButton(label: "另存为…", systemImage: "square.and.arrow.down", size: 24, iconSize: 12) {
+                saveAttachment(attachment)
+            }
+            .accessibilityLabel("另存 \(attachment.filename)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            selected ? MailTheme.Colors.accentSoft : MailTheme.Colors.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous)
+                .strokeBorder(selected ? MailTheme.Colors.accent : MailTheme.Colors.hairline, lineWidth: selected ? 1.25 : 0.75)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous))
+        .disabled(isDownloading)
         .contextMenu {
-            Button("快速查看") { previewFiles([attachment]) }
-            Button("另存为…") { open(attachment, saveAs: true) }
+            Button("快速查看", systemImage: "eye") { previewFiles([attachment]) }
+            Button("另存为…", systemImage: "square.and.arrow.down") { saveAttachment(attachment) }
+            if let cachedURL, FileManager.default.fileExists(atPath: cachedURL.path) {
+                Button("在访达中显示缓存", systemImage: "folder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([cachedURL])
+                }
+            }
         }
     }
 
@@ -299,7 +851,7 @@ private struct ReadingPane: View {
     private func download(_ attachment: FfiAttachment, session: UUID) async throws -> URL? {
         guard isCurrentAttachmentSession(session) else { return nil }
         guard let engine = store.engine else { throw AppError("邮件资料库尚未打开") }
-        downloading.insert(attachment.id)
+        guard downloading.insert(attachment.id).inserted else { return nil }
         defer { if isCurrentAttachmentSession(session) { downloading.remove(attachment.id) } }
         let path: String
         do {
@@ -315,32 +867,26 @@ private struct ReadingPane: View {
         return url
     }
 
-    private func open(_ attachment: FfiAttachment, saveAs: Bool = false) {
-        guard !downloading.contains(attachment.id) else { return }
+    private func saveAttachment(_ attachment: FfiAttachment) {
         let session = attachmentSession
         store.perform {
             guard let url = try await download(attachment, session: session) else { return }
-            if saveAs {
-                let panel = NSSavePanel()
-                panel.nameFieldStringValue = attachment.filename
-                if panel.runModal() == .OK, let output = panel.url {
-                    if FileManager.default.fileExists(atPath: output.path) {
-                        let files = FileManager.default
-                        let temporary = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: output, create: true)
-                        defer { try? files.removeItem(at: temporary) }
-                        let copy = temporary.appendingPathComponent(url.lastPathComponent)
-                        try files.copyItem(at: url, to: copy)
-                        _ = try files.replaceItemAt(output, withItemAt: copy)
-                    } else {
-                        try FileManager.default.copyItem(at: url, to: output)
-                    }
-                    try QuarantineHelper.apply(to: output)
-                }
+            let files = FileManager.default
+            let panel = NSSavePanel()
+            panel.directoryURL = files.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            panel.nameFieldStringValue = attachment.filename
+            guard await panel.begin() == .OK, let output = panel.url else { return }
+            if files.fileExists(atPath: output.path) {
+                let temporary = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: output, create: true)
+                defer { try? files.removeItem(at: temporary) }
+                let copy = temporary.appendingPathComponent(url.lastPathComponent)
+                try files.copyItem(at: url, to: copy)
+                _ = try files.replaceItemAt(output, withItemAt: copy)
+            } else {
+                try files.copyItem(at: url, to: output)
             }
+            try QuarantineHelper.apply(to: output)
+            store.showToast("附件已保存至「\(output.deletingLastPathComponent().lastPathComponent)」")
         }
     }
-}
-
-func languageName(_ code: String) -> String {
-    Locale(identifier: "zh-Hans").localizedString(forIdentifier: code) ?? code
 }

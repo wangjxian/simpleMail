@@ -365,6 +365,7 @@ async fn list_mailboxes(
 }
 
 const RICH_FETCH: &str = "(UID FLAGS INTERNALDATE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)])";
+const HEADER_FETCH: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)])";
 
 // The async-imap FETCH/SEARCH streams stop at the tag without exposing its status.
 async fn read_command<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -545,6 +546,7 @@ async fn sync_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     folder: &str,
     cursor: ImapCursor,
+    fetch: &str,
 ) -> ProviderResult<ImapDelta> {
     let caps = session.capabilities().await.map_err(protocol_error)?;
     let condstore = has(&caps, "CONDSTORE");
@@ -587,11 +589,13 @@ async fn sync_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         mailbox.exists.saturating_sub(SYNC_WINDOW as u32 - 1).max(1),
         mailbox.exists
     );
+    let parse_error = (fetch == RICH_FETCH).then_some(body::UNPARSEABLE_STRUCTURE);
     if reset {
         let mut known = Vec::new();
-        delta.messages = checked_fetch(
+        delta.messages = checked_fetch_with_parse_error(
             session,
-            &format!("FETCH {recent} {RICH_FETCH}"),
+            &format!("FETCH {recent} {fetch}"),
+            parse_error,
             |uid, attrs| {
                 known.push(uid);
                 fetch_metadata(uid, attrs).map(|data| (uid, data))
@@ -604,9 +608,10 @@ async fn sync_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let next = cursor.uid_next.expect("reset checked");
     let remote_next = mailbox.uid_next.expect("reset checked");
     if remote_next > next {
-        delta.messages = checked_fetch(
+        delta.messages = checked_fetch_with_parse_error(
             session,
-            &format!("UID FETCH {next}:{} {RICH_FETCH}", remote_next - 1),
+            &format!("UID FETCH {next}:{} {fetch}", remote_next - 1),
+            parse_error,
             |uid, attrs| {
                 if (next..remote_next).contains(&uid) {
                     fetch_metadata(uid, attrs).map(|data| (uid, data))
@@ -1064,10 +1069,21 @@ impl MailProvider for ImapProvider {
         folder: &'a str,
         cursor: ImapCursor,
     ) -> ProviderFuture<'a, ImapDelta> {
-        let folder = folder.to_owned();
-        Box::pin(self.with_session(move |session| {
-            Box::pin(async move { sync_folder(session, &folder, cursor).await })
-        }))
+        Box::pin(async move {
+            let run = |fetch: &'static str| {
+                let folder = folder.to_owned();
+                self.with_session(move |session| {
+                    Box::pin(async move { sync_folder(session, &folder, cursor, fetch).await })
+                })
+            };
+            match run(RICH_FETCH).await {
+                // Retry on a fresh session. Attachment indicators are filled when the message opens.
+                Err(ProviderError::Other(reason)) if reason == body::UNPARSEABLE_STRUCTURE => {
+                    run(HEADER_FETCH).await
+                }
+                result => result,
+            }
+        })
     }
 
     fn set_read<'a>(&'a self, loc: &'a MessageLocation, value: bool) -> ProviderFuture<'a, ()> {
@@ -1378,7 +1394,6 @@ mod tests {
         );
         let structure_command = "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])";
         let (mut client, server) = scripted(vec![
-            ("UID FETCH 9 (UID RFC822.SIZE)".into(), "* 1 FETCH (UID 9 RFC822.SIZE 104857999)\r\n".into()),
             (structure_command.into(), structure.clone()),
             ("UID FETCH 9 (UID BODY.PEEK[1.MIME] BODY.PEEK[1])".into(),
                 format!("* 1 FETCH (UID 9 BODY[1.MIME] {{{}}}\r\n{mime} BODY[1] {{5}}\r\nhello)\r\n", mime.len())),
@@ -1419,22 +1434,22 @@ mod tests {
         let structure_command = "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])";
         let (mut client, server) = scripted(vec![
             (
-                "UID FETCH 9 (UID RFC822.SIZE)".into(),
-                format!("* 1 FETCH (UID 9 RFC822.SIZE {})\r\n", raw.len()),
-            ),
-            (
                 structure_command.into(),
                 "* 1 FETCH (UID 9 BODYSTRUCTURE (INVALID))\r\n".into(),
+            ),
+            (
+                "UID FETCH 9 (UID RFC822.SIZE)".into(),
+                format!("* 1 FETCH (UID 9 RFC822.SIZE {})\r\n", raw.len()),
             ),
             (
                 "UID FETCH 9 (UID BODY.PEEK[])".into(),
                 format!("* 1 FETCH (UID 9 BODY[] {{{}}}\r\n{raw})\r\n", raw.len()),
             ),
+            (structure_command.into(), String::new()),
             (
                 "UID FETCH 9 (UID RFC822.SIZE)".into(),
                 "* 1 FETCH (UID 9 RFC822.SIZE 104857601)\r\n".into(),
             ),
-            (structure_command.into(), String::new()),
         ])
         .await;
         assert!(
@@ -1453,11 +1468,11 @@ mod tests {
         let raw = "Subject: Fallback\r\n\r\nhello";
         for (status, size) in [("BAD", raw.len()), ("NO", raw.len()), ("NO", 104857601)] {
             let mut script = vec![
-                ("UID FETCH 9 (UID RFC822.SIZE)".into(), format!("* 1 FETCH (UID 9 RFC822.SIZE {size})\r\n")),
                 ("UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])".into(),
                  "* 1 FETCH (UID 9 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 5 1))\r\n".into()),
                 ("UID FETCH 9 (UID BODY.PEEK[1.MIME] BODY.PEEK[1])".into(),
                  format!("tagged: {status} MIME section unsupported")),
+                ("UID FETCH 9 (UID RFC822.SIZE)".into(), format!("* 1 FETCH (UID 9 RFC822.SIZE {size})\r\n")),
             ];
             if size == raw.len() {
                 script.push((
@@ -1486,16 +1501,10 @@ mod tests {
     #[tokio::test]
     async fn reports_unparseable_responses_only_during_bodystructure_fetch() -> crate::Result<()> {
         let malformed = "* nonsense\r\n";
-        let (mut client, server) = scripted(vec![
-            (
-                "UID FETCH 9 (UID RFC822.SIZE)".into(),
-                "* 1 FETCH (UID 9 RFC822.SIZE 200)\r\n".into(),
-            ),
-            (
-                "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])".into(),
-                malformed.into(),
-            ),
-        ])
+        let (mut client, server) = scripted(vec![(
+            "UID FETCH 9 (UID BODYSTRUCTURE BODY.PEEK[HEADER])".into(),
+            malformed.into(),
+        )])
         .await;
         let error = body::fetch(&mut client, 9).await.err();
         assert!(
@@ -1535,6 +1544,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_bodystructure_allows_sync_with_headers() -> crate::Result<()> {
+        let select = || {
+            vec![
+                ("CAPABILITY".into(), "* CAPABILITY IMAP4rev1\r\n".into()),
+                (
+                    "EXAMINE \"INBOX\"".into(),
+                    "* 2 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n* OK [UIDNEXT 9] next\r\n".into(),
+                ),
+            ]
+        };
+        let mut script = select();
+        script.push((
+            format!("FETCH 1:2 {RICH_FETCH}").into(),
+            format!(
+                "{}* 2 FETCH (UID 8 BODYSTRUCTURE (()))\r\n",
+                rich(1, 7, "first")
+            ),
+        ));
+        let (mut client, server) = scripted(script).await;
+        let cursor = ImapCursor::default();
+        let failed = sync_folder(&mut client, "INBOX", cursor, RICH_FETCH).await;
+        assert!(
+            matches!(&failed, Err(ProviderError::Other(reason)) if reason == body::UNPARSEABLE_STRUCTURE),
+            "{failed:?}"
+        );
+        server.await?;
+
+        let mut script = select();
+        script.push((
+            format!("FETCH 1:2 {HEADER_FETCH}").into(),
+            format!("{}{}", rich(1, 7, "first"), rich(2, 8, "last")),
+        ));
+        let (mut client, server) = scripted(script).await;
+        let delta = sync_folder(&mut client, "INBOX", cursor, HEADER_FETCH).await?;
+        server.await?;
+        assert_eq!(delta.recent_uids, Some(vec![7, 8]));
+        assert_eq!(delta.messages.len(), 2);
+        assert_eq!(delta.messages[1].1.subject, "last");
+        assert_eq!(delta.cursor.uid_next, Some(9));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn condstore_uses_changed_since_and_incremental_uid_range() -> crate::Result<()> {
         let (mut client, server) = scripted(vec![
             condstore(),
@@ -1563,6 +1615,7 @@ mod tests {
                     uid_next: Some(8),
                     highest_modseq: Some(50),
                 },
+                RICH_FETCH,
             ),
         )
         .await??;
@@ -1604,6 +1657,7 @@ mod tests {
                     uid_next: Some(400),
                     highest_modseq: Some(50),
                 },
+                RICH_FETCH,
             ),
         )
         .await??;
@@ -1641,6 +1695,7 @@ mod tests {
                     uid_next: Some(3),
                     highest_modseq: None,
                 },
+                RICH_FETCH,
             ),
         )
         .await??;

@@ -6,7 +6,7 @@ use std::sync::{
 use lol_html::{RewriteStrSettings, element, rewrite_str};
 use serde_json::{Value, json};
 use simplemail_core::{
-    cache::CachedBody,
+    cache::{CURRENT_PAPER_VERSION, CachedBody},
     provider::{GmailMessage, MessageMetadata},
     store::{Account, MailStore, StoreResult},
 };
@@ -20,8 +20,15 @@ use http::MockHttp;
 
 const SUBJECT: &str = "A note about our upcoming conference";
 const HTML: &str = "<p>Our conference begins next week and we are looking forward to seeing you at the event. <a href=\"https://original.test/register\">Register here</a>.</p><p>Please let us know if you have any questions about the schedule or your travel plans.</p>";
+const SHORT_ENGLISH: &str = "This is a sample email for testing.";
 
 fn fixture() -> StoreResult<(MailStore, i64, CachedBody)> {
+    let fixture = message_fixture(SUBJECT, HTML)?;
+    assert_eq!(fixture.2.blocks.len(), 2);
+    Ok(fixture)
+}
+
+fn message_fixture(subject: &str, html: &str) -> StoreResult<(MailStore, i64, CachedBody)> {
     let store = MailStore::open_in_memory()?;
     store.insert_account(&Account {
         id: "test".into(),
@@ -37,16 +44,18 @@ fn fixture() -> StoreResult<(MailStore, i64, CachedBody)> {
             labels: Vec::new(),
             metadata: MessageMetadata {
                 thread_key: "thread".into(),
-                subject: SUBJECT.into(),
+                subject: subject.into(),
                 ..Default::default()
             },
         },
     )?;
     let parsed = parse_and_sanitize(
-        format!("Subject: {SUBJECT}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{HTML}",)
+        format!("Subject: {subject}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}")
             .as_bytes(),
     );
     let body = CachedBody {
+        prefers_light_paper: Some(parsed.prefers_light_paper),
+        paper_version: CURRENT_PAPER_VERSION,
         subject: parsed.subject,
         from_name: parsed.from_name,
         from_addr: parsed.from_addr,
@@ -57,7 +66,6 @@ fn fixture() -> StoreResult<(MailStore, i64, CachedBody)> {
         privacy: parsed.privacy,
         content_hash: parsed.content_hash,
     };
-    assert_eq!(body.blocks.len(), 2);
     Ok((store, id, body))
 }
 
@@ -184,6 +192,10 @@ async fn llm_falls_back_per_block_and_rejects_total_or_http_failure() -> StoreRe
 }
 
 impl AppleLocalTranslator for Apple {
+    fn detect_source_language(&self, text: &str) -> Option<String> {
+        text.trim().starts_with(SHORT_ENGLISH).then(|| "en".into())
+    }
+
     fn translate_texts<'a>(
         &'a self,
         source_lang: &'a str,
@@ -205,6 +217,76 @@ impl AppleLocalTranslator for Apple {
             Ok(texts.into_iter().map(|text| format!("FR {text}")).collect())
         })
     }
+}
+
+#[tokio::test]
+async fn links_and_addresses_do_not_mask_the_language_of_a_message() -> StoreResult<()> {
+    let subject = "安全提醒";
+    let chinese = "请检查您的账号活动记录，并确认是否授权应用访问您的账号数据。";
+    let (store, id, mut body) = message_fixture(subject, &format!("<p>{chinese}</p>"))?;
+    let link = format!(
+        "https://example.test/check?token={}",
+        "abcXYZ012".repeat(500)
+    );
+    body.plain_text = format!("<{link}>{chinese}\nnotice@example.test");
+
+    let apple = Apple {
+        calls: AtomicUsize::new(0),
+        unavailable: false,
+    };
+    let request = TranslationRequest {
+        engine: TranslationEngine::Apple(&apple),
+        target_lang: "zh-Hans",
+        translate_subject: true,
+    };
+    assert_eq!(
+        TranslationRouter::translate_message(&store, id, &body, subject, &request).await?,
+        TranslationResult::AlreadyTargetLanguage {
+            detected_lang: "zh-Hans".into()
+        }
+    );
+    assert_eq!(
+        detect_language(&format!("<{link}> notice@example.test"), ""),
+        None
+    );
+    assert_eq!(apple.calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn apple_detects_short_english_in_sample_and_message() -> StoreResult<()> {
+    let (store, id, body) = message_fixture("12345", &format!("<p>{SHORT_ENGLISH}</p>"))?;
+    assert_eq!(detect_language(&body.plain_text, &body.subject), None);
+    let apple = Apple {
+        calls: AtomicUsize::new(0),
+        unavailable: false,
+    };
+    let mut request = TranslationRequest {
+        engine: TranslationEngine::Apple(&apple),
+        target_lang: "fr",
+        translate_subject: false,
+    };
+    assert_eq!(
+        TranslationRouter::test_translation(&request, SHORT_ENGLISH).await?,
+        format!("FR {SHORT_ENGLISH}")
+    );
+    assert!(matches!(
+        TranslationRouter::translate_message(&store, id, &body, &body.subject, &request).await?,
+        TranslationResult::Translated { blocks, .. } if blocks[&0].contains(&format!("FR {SHORT_ENGLISH}"))
+    ));
+    assert_eq!(
+        TranslationRouter::test_translation(&request, "12345").await,
+        Err(TranslateError::UnknownSourceLanguage)
+    );
+    request.target_lang = "en-US";
+    assert_eq!(
+        TranslationRouter::translate_message(&store, id, &body, &body.subject, &request).await?,
+        TranslationResult::AlreadyTargetLanguage {
+            detected_lang: "en".into()
+        }
+    );
+    assert_eq!(apple.calls.load(Ordering::SeqCst), 2);
+    Ok(())
 }
 
 #[tokio::test]

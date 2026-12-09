@@ -8,6 +8,9 @@ struct MailWebView: NSViewRepresentable {
     let detail: FfiMessageDetail
     let showRemoteImages: Bool
     let blocks: [FfiTranslatedBlock]?
+    var preferLightPaper: Bool = false
+    let reloadToken: Int
+    var remoteImageLoadFailed: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(engine: engine) }
 
@@ -17,6 +20,8 @@ struct MailWebView: NSViewRepresentable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.setURLSchemeHandler(context.coordinator, forURLScheme: "sm-cid")
         let web = WKWebView(frame: .zero, configuration: configuration)
+        web.setValue(false, forKey: "drawsBackground")
+        web.useUnobscuredViewport()
         web.navigationDelegate = context.coordinator
         return web
     }
@@ -26,7 +31,9 @@ struct MailWebView: NSViewRepresentable {
         let summary = detail.summary
         let csp = showRemoteImages ? detail.cspAllowed : detail.cspBlocked
         coordinator.blocks = blocks
-        if coordinator.message != summary.id || coordinator.csp != csp {
+        coordinator.preferLightPaper = preferLightPaper
+        coordinator.remoteImageLoadFailed = showRemoteImages && detail.hasRemoteImages ? remoteImageLoadFailed : nil
+        if coordinator.message != summary.id || coordinator.csp != csp || coordinator.reloadToken != reloadToken {
             coordinator.cancelLoads()
             web.stopLoading()
             let switchedMessage = coordinator.message != summary.id
@@ -35,25 +42,69 @@ struct MailWebView: NSViewRepresentable {
             coordinator.message = summary.id
             coordinator.account = summary.accountId
             coordinator.csp = csp
+            coordinator.reloadToken = reloadToken
             coordinator.ready = false
             coordinator.initial = false
             coordinator.applied = nil
+            coordinator.appliedLightPaper = nil
             coordinator.navigation = nil
+            let htmlClass = preferLightPaper ? "sm-light-paper" : ""
             coordinator.load("""
-            <!doctype html><html><head><meta charset="utf-8">
+            <!doctype html><html class="\(htmlClass)"><head><meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="\(csp)">
-            <style>body{font:15px -apple-system;line-height:1.6;margin:20px;overflow-wrap:anywhere}
-            img{max-width:100%;height:auto} pre{white-space:pre-wrap} table{max-width:100%}</style>
+            <style>
+            :root { color-scheme: light dark; }
+            html, body {
+                margin: 0;
+                padding: 0;
+                background: transparent;
+                color: #0F172A;
+                font: 14.5px/1.68 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+                -webkit-font-smoothing: antialiased;
+                overflow-wrap: anywhere;
+            }
+            body { padding: 20px 26px 36px; }
+            a { color: #2563EB; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+            img { max-width: 100%; height: auto; }
+            pre { white-space: pre-wrap; padding: 12px 14px; border-radius: 8px; background: rgba(15, 23, 42, 0.05); font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+            code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+            blockquote { margin: 12px 0; padding: 2px 0 2px 14px; border-left: 3px solid rgba(37, 99, 235, 0.35); color: rgba(15, 23, 42, 0.72); }
+            hr { border: none; border-top: 1px solid rgba(15, 23, 42, 0.1); margin: 18px 0; }
+            table { max-width: 100%; }
+            /* Opaque root (= MailTheme surfaceCanvas, dark) so the body's white stays a card
+               instead of propagating to the whole canvas. Light paper only exists in dark mode. */
+            html.sm-light-paper { color-scheme: light; background: #1C1E22; }
+            html.sm-light-paper body {
+                background: #FFFFFF;
+                color: #0F172A;
+                margin: 4px 14px 14px;
+                border-radius: 10px;
+                box-sizing: border-box;
+                min-height: calc(100vh - 18px);
+            }
+            @media (prefers-color-scheme: dark) {
+                html:not(.sm-light-paper), html:not(.sm-light-paper) body {
+                    color: #E5E7EB;
+                    background: transparent;
+                }
+                html:not(.sm-light-paper) a { color: #60A5FA; }
+                html:not(.sm-light-paper) pre { background: rgba(255, 255, 255, 0.07); }
+                html:not(.sm-light-paper) blockquote { border-left-color: rgba(96, 165, 250, 0.45); color: rgba(229, 231, 235, 0.72); }
+                html:not(.sm-light-paper) hr { border-top-color: rgba(255, 255, 255, 0.12); }
+            }
+            </style>
             </head><body>\(detail.html)</body></html>
             """, in: web, clearingWebsiteData: clearWebsiteData)
         } else {
             coordinator.applyTranslation(in: web)
+            coordinator.applyPaperMode(in: web)
         }
     }
 
     static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
         coordinator.cancelLoads()
         coordinator.pendingHTML = nil
+        coordinator.navigation = nil
         web.stopLoading()
     }
 
@@ -63,11 +114,15 @@ struct MailWebView: NSViewRepresentable {
         var account = ""
         var message: Int64?
         var csp = ""
+        var reloadToken = 0
         var remoteDataMayExist = false
         var blocks: [FfiTranslatedBlock]?
+        var preferLightPaper = false
         var ready = false
         var initial = false
         var applied: [UInt32: String]?
+        var appliedLightPaper: Bool?
+        var remoteImageLoadFailed: ((Bool) -> Void)?
         weak var navigation: WKNavigation?
         var pendingHTML: String?
         private var loads: [ObjectIdentifier: (WKURLSchemeTask, Task<Void, Never>)] = [:]
@@ -105,10 +160,33 @@ struct MailWebView: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard self.navigation === navigation else { return }
+            guard let navigation, self.navigation === navigation else { return }
             initial = false
             ready = true
+            applyPaperMode(in: webView)
             applyTranslation(in: webView)
+            if let report = remoteImageLoadFailed {
+                webView.callAsyncJavaScript("""
+                return Array.from(document.images).some(image =>
+                    image.src.startsWith('https:') && image.complete && image.naturalWidth === 0
+                        && image.getClientRects().length > 0 && getComputedStyle(image).visibility === 'visible');
+                """, arguments: [:], in: nil, in: .defaultClient) { [weak self] result in
+                    guard self?.navigation === navigation, let failed = try? result.get() as? Bool else { return }
+                    report(failed)
+                }
+            }
+        }
+
+        func applyPaperMode(in webView: WKWebView) {
+            guard ready, appliedLightPaper != preferLightPaper else { return }
+            appliedLightPaper = preferLightPaper
+            webView.callAsyncJavaScript(
+                "document.documentElement.classList.toggle('sm-light-paper', light);",
+                arguments: ["light": preferLightPaper],
+                in: nil,
+                in: .defaultClient,
+                completionHandler: nil
+            )
         }
 
         func applyTranslation(in webView: WKWebView) {
@@ -174,5 +252,14 @@ struct MailWebView: NSViewRepresentable {
             for (_, task) in loads.values { task.cancel() }
             loads.removeAll()
         }
+    }
+}
+
+@MainActor
+extension WKWebView {
+    func useUnobscuredViewport() {
+        // The pane is below the title bar. Changing the default zero inset opts out of WebKit's synchronous title-bar layout.
+        obscuredContentInsets = NSEdgeInsets(top: 1, left: 0, bottom: 0, right: 0)
+        obscuredContentInsets = NSEdgeInsets()
     }
 }

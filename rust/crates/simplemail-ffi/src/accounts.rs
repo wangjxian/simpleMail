@@ -493,20 +493,40 @@ impl SimpleMailEngine {
     pub async fn reauthorize_gmail(
         &self,
         account_id: String,
+        client_id: String,
         refresh_token: String,
         access_token: String,
     ) -> Result<(), MailError> {
         let state = self.state()?;
         let _changes = state.changes.lock().await;
-        let a = state.account(&account_id)?;
-        if a.transport != "gmail_api" || refresh_token.is_empty() || access_token.is_empty() {
+        let old = state.account(&account_id)?;
+        if old.transport != "gmail_api" || refresh_token.is_empty() || access_token.is_empty() {
             return Err(failure("A Google account and new tokens are required"));
         }
-        state
-            .secrets
-            .set_secret(a.keychain_ref.clone(), refresh_token)?;
-        state.stop_account(&a.id).await;
-        self.start_account(&a, Some(access_token))
+        gmail::redirect_uri(&client_id).map_err(failure)?;
+        // Keep the old token usable until the new client ID and keychain reference are saved together.
+        let key = format!("account:{account_id}:oauth_refresh:{}", Uuid::new_v4());
+        state.secrets.set_secret(key.clone(), refresh_token)?;
+        state.stop_account(&account_id).await;
+        let updated = state.account(&account_id).and_then(|mut account| {
+            account.oauth_client_id = Some(client_id);
+            account.keychain_ref = key.clone();
+            state.store.update_account(&account).map_err(failure)?;
+            Ok(account)
+        });
+        let account = match updated {
+            Ok(account) => account,
+            Err(error) => {
+                let _ = state.secrets.delete_secret(key);
+                let _ = self.start_account(&old, None);
+                return Err(error);
+            }
+        };
+        state.sync.remove_account_control(&account_id);
+        let _ = state.secrets.delete_secret(old.keychain_ref);
+        self.start_account(&account, Some(access_token))?;
+        state.changed_account(&account_id);
+        Ok(())
     }
 
     pub async fn set_account_sync_paused(
@@ -545,6 +565,7 @@ impl SimpleMailEngine {
         if state.store.account(&account_id).map_err(failure)?.is_some() {
             self.start_account(&a, None)?;
         } else {
+            state.sync.remove_account_control(&account_id);
             self.budgets.lock().unwrap().remove(&a.email);
             state.changed_account(&account_id);
             state.secrets.delete_secret(a.keychain_ref)?;

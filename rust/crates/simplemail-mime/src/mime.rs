@@ -174,6 +174,7 @@ pub struct ParsedMessage {
     pub plain_text: String,
     pub snippet: String,
     pub html: String,
+    pub prefers_light_paper: bool,
     pub blocks: Vec<TranslationBlock>,
     pub privacy: PrivacyReport,
     pub content_hash: String,
@@ -299,7 +300,7 @@ fn envelope_fields(
 }
 
 fn finish(mut parsed: ParsedMessage) -> ParsedMessage {
-    let (html, privacy) = prepare(
+    let (html, privacy, prefers_light_paper) = prepare(
         &parsed.html,
         parsed
             .inline_resources
@@ -329,6 +330,7 @@ fn finish(mut parsed: ParsedMessage) -> ParsedMessage {
     digest.update([0]);
     digest.update(html.as_bytes());
     parsed.html = html;
+    parsed.prefers_light_paper = prefers_light_paper;
     parsed.blocks = blocks;
     parsed.privacy = privacy;
     parsed.content_hash = format!("{:x}", digest.finalize());

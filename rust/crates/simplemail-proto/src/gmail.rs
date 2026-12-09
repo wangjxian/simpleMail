@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -12,10 +12,11 @@ use simplemail_core::{
     Folder, HEADER_LIMIT, Header, SentReceipt,
     cache::MAX_ATTACHMENT_BYTES,
     provider::{
-        DraftUploadOutcome, FolderRole, GMAIL_ARCHIVE, GmailMessage, GmailProfile, HistoryResult,
-        MailProvider, MessageLocation, MetadataResults, MoveOutcome, ProviderError, ProviderFuture,
-        ProviderResult, RemoteFolder, RemoteLocation, RemoteMessageState, SendOutcome,
-        SentCopyStatus, gmail_in_archive, gmail_move_source,
+        DraftUploadOutcome, FolderRole, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE, GmailMessage,
+        GmailProfile, HistoryResult, MAX_GMAIL_RETRY_AFTER, MailProvider, MessageLocation,
+        MetadataResults, MoveOutcome, ProviderError, ProviderFuture, ProviderResult, RemoteFolder,
+        RemoteLocation, RemoteMessageState, SendOutcome, SentCopyStatus, gmail_in_archive,
+        gmail_move_source,
     },
 };
 use simplemail_mime::{BodyPart, BodySource, ParsedAttachment, normalize_cid, raw_part_index};
@@ -27,6 +28,7 @@ use crate::{
 
 const ENDPOINT: &str = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const RATE_LIMIT_DELAY: Duration = Duration::from_secs(30);
 const HEADERS: &[&str] = &["From", "Subject", "Date", "Message-ID", "To", "Cc"];
 
 #[derive(Deserialize)]
@@ -401,6 +403,11 @@ impl Gmail {
                     .map_err(http_error)?;
                 let status = response.status();
                 if !status.is_success() {
+                    let delay = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(retry_after);
                     let body = response.text().await.map_err(http_error)?;
                     if serde_json::from_str::<OAuthFailure>(&body)
                         .is_ok_and(|problem| problem.error == "invalid_grant")
@@ -409,7 +416,7 @@ impl Gmail {
                             "Google OAuth invalid_grant".into(),
                         ));
                     }
-                    return Err(refresh_error(api_status_error(status, &body)));
+                    return Err(refresh_error(api_status_error(status, &body, delay)));
                 }
                 let token: Token = response.json().await.map_err(http_error)?;
                 if token.access_token.is_empty() || token.expires_in == 0 {
@@ -481,9 +488,18 @@ impl Gmail {
         } else {
             response
         };
-        if response.status() == StatusCode::FORBIDDEN {
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ) {
+            let delay = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(retry_after);
             let body = response.text().await.map_err(http_error)?;
-            return Err(api_status_error(StatusCode::FORBIDDEN, &body));
+            return Err(api_status_error(status, &body, delay));
         }
         Ok(response)
     }
@@ -548,7 +564,7 @@ impl Gmail {
 
     async fn metadata(&self, id: &str) -> ProviderResult<Metadata> {
         let response = self.send(self.metadata_request(id)).await?;
-        metadata_status(response.status(), "")?;
+        metadata_status(response.status(), "", None)?;
         response.json().await.map_err(http_error)
     }
 
@@ -653,49 +669,83 @@ fn status_error(status: StatusCode) -> ProviderError {
         StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::GONE => {
             ProviderError::Permanent(message)
         }
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT => {
-            ProviderError::Transient(message)
-        }
+        StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimited(RATE_LIMIT_DELAY),
+        StatusCode::REQUEST_TIMEOUT => ProviderError::Transient(message),
         status if status.is_server_error() => ProviderError::Transient(message),
         _ => ProviderError::Other(message),
     }
 }
 
-fn api_status_error(status: StatusCode, body: &str) -> ProviderError {
-    if status == StatusCode::FORBIDDEN
-        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
-            value
-                .pointer("/error/errors")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|errors| {
-                    errors.iter().any(|error| {
-                        matches!(
-                            error.get("reason").and_then(serde_json::Value::as_str),
-                            Some("rateLimitExceeded" | "userRateLimitExceeded")
-                        )
+fn retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    let seconds = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse::<u64>().unwrap_or(u64::MAX)
+    } else {
+        let at = mail_parser::DateTime::parse_rfc822(value)?.to_timestamp();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        at.saturating_sub(now).max(1) as u64
+    };
+    Some(Duration::from_secs(seconds.max(1)).min(MAX_GMAIL_RETRY_AFTER))
+}
+
+#[cfg(test)]
+#[test]
+fn retry_after_bounds_seconds_and_http_dates() {
+    assert_eq!(retry_after(" 87 "), Some(Duration::from_secs(87)));
+    assert_eq!(retry_after("0"), Some(Duration::from_secs(1)));
+    assert_eq!(
+        retry_after("184467440737095516160"),
+        Some(MAX_GMAIL_RETRY_AFTER)
+    );
+    assert_eq!(
+        retry_after("Sat, 01 Jan 9999 00:00:00 GMT"),
+        Some(MAX_GMAIL_RETRY_AFTER)
+    );
+    assert_eq!(
+        retry_after("Wed, 01 Jan 2020 00:00:00 GMT"),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(retry_after("invalid"), None);
+}
+
+fn api_status_error(status: StatusCode, body: &str, delay: Option<Duration>) -> ProviderError {
+    if status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+                value
+                    .pointer("/error/errors")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|errors| {
+                        errors.iter().any(|error| {
+                            matches!(
+                                error.get("reason").and_then(serde_json::Value::as_str),
+                                Some("rateLimitExceeded" | "userRateLimitExceeded")
+                            )
+                        })
                     })
-                })
-        })
+            }))
     {
-        return ProviderError::Transient("Gmail request rate limit exceeded".into());
+        return ProviderError::RateLimited(delay.unwrap_or(RATE_LIMIT_DELAY));
     }
     status_error(status)
 }
 
 fn refresh_error(error: ProviderError) -> ProviderError {
     match error {
-        ProviderError::Transient(_) | ProviderError::AuthExpired(_) => error,
+        ProviderError::Transient(_)
+        | ProviderError::RateLimited(_)
+        | ProviderError::AuthExpired(_) => error,
         _ => ProviderError::AuthExpired("Google OAuth credential refresh failed".into()),
     }
 }
 
-fn metadata_status(status: StatusCode, body: &str) -> ProviderResult<()> {
+fn metadata_status(status: StatusCode, body: &str, delay: Option<Duration>) -> ProviderResult<()> {
     match status {
         status if status.is_success() => Ok(()),
         StatusCode::BAD_REQUEST => Err(ProviderError::Other(
             "Gmail rejected the metadata request".into(),
         )),
-        status => Err(api_status_error(status, body)),
+        status => Err(api_status_error(status, body, delay)),
     }
 }
 
@@ -858,7 +908,7 @@ impl Gmail {
         };
         let boundary = "simplemail_gmail_metadata_batch";
         let mut all = Vec::new();
-        for chunk in ids.chunks(50) {
+        for chunk in ids.chunks(GMAIL_METADATA_BATCH_SIZE) {
             use std::fmt::Write;
             let mut body = String::new();
             for (i, id) in chunk.iter().enumerate() {
@@ -889,7 +939,14 @@ impl Gmail {
                     | StatusCode::METHOD_NOT_ALLOWED
                     | StatusCode::NOT_IMPLEMENTED
             ) {
-                all.extend(self.direct_metadata(chunk.to_vec()).await);
+                let results = self.direct_metadata(chunk.to_vec()).await;
+                let limited = results
+                    .iter()
+                    .any(|(_, result)| matches!(result, Err(ProviderError::RateLimited(_))));
+                all.extend(results);
+                if limited {
+                    break;
+                }
                 continue;
             }
             check_status(response.status())?;
@@ -911,6 +968,7 @@ impl Gmail {
                 })?;
             let body = response.text().await.map_err(http_error)?;
             let mut parts = batch_parts(&body, &boundary);
+            let mut limited = false;
             for (i, id) in chunk.iter().enumerate() {
                 let result = match parts.remove(&i) {
                     Some(Err(ProviderError::AuthExpired(_))) => self.metadata(id).await,
@@ -928,7 +986,11 @@ impl Gmail {
                         Ok(message.into_message())
                     }
                 });
+                limited |= matches!(&result, Err(ProviderError::RateLimited(_)));
                 all.push((id.clone(), result));
+            }
+            if limited {
+                break;
             }
         }
         Ok(all)
@@ -1239,9 +1301,15 @@ fn batch_parts(body: &str, boundary: &str) -> HashMap<usize, ProviderResult<Meta
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|status| status.parse::<StatusCode>().ok());
+        let delay = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))
+            .and_then(|(_, value)| retry_after(value));
         let result = status
             .ok_or_else(|| ProviderError::Other("invalid Gmail batch HTTP response".into()))
-            .and_then(|status| metadata_status(status, payload))
+            .and_then(|status| metadata_status(status, payload, delay))
             .and_then(|()| {
                 serde_json::from_str(payload.trim())
                     .map_err(|_| ProviderError::Other("invalid Gmail batch metadata".into()))

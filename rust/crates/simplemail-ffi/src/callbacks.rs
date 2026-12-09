@@ -28,6 +28,8 @@ pub trait SystemNotificationBridge: Send + Sync {
 #[uniffi::export(rust, foreign)]
 #[async_trait::async_trait]
 pub trait AppleTranslatorBridge: Send + Sync {
+    fn detect_source_language(&self, text: String) -> Option<String>;
+
     async fn translate_texts(
         &self,
         source_lang: String,
@@ -39,6 +41,10 @@ pub trait AppleTranslatorBridge: Send + Sync {
 pub(crate) struct Apple(pub Arc<dyn AppleTranslatorBridge>);
 
 impl AppleLocalTranslator for Apple {
+    fn detect_source_language(&self, text: &str) -> Option<String> {
+        self.0.detect_source_language(text.into())
+    }
+
     fn translate_texts<'a>(
         &'a self,
         source: &'a str,

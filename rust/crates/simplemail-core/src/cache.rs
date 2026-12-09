@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+pub const CURRENT_PAPER_VERSION: u8 = 2;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CachedBody {
@@ -32,6 +33,10 @@ pub struct CachedBody {
     pub from_name: String,
     pub from_addr: String,
     pub html: String,
+    #[serde(default)]
+    pub prefers_light_paper: Option<bool>,
+    #[serde(default)]
+    pub paper_version: u8,
     pub plain_text: String,
     pub snippet: String,
     pub blocks: Vec<TranslationBlock>,
@@ -172,6 +177,8 @@ impl LocalCache {
             from_name: parsed.from_name,
             from_addr: parsed.from_addr,
             html: parsed.html,
+            prefers_light_paper: Some(parsed.prefers_light_paper),
+            paper_version: CURRENT_PAPER_VERSION,
             plain_text: parsed.plain_text,
             snippet: parsed.snippet,
             blocks: parsed.blocks,

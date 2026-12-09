@@ -123,6 +123,7 @@ fn translate_error(error: TranslateError) -> MailError {
             source_lang,
             target_lang,
         },
+        TranslateError::UnknownSourceLanguage => failure("无法识别原文语言"),
         other => failure(other),
     }
 }
@@ -193,10 +194,14 @@ impl State {
         }
     }
 
-    pub fn bark_secrets(&self) -> Result<BarkSecrets, MailError> {
+    pub fn bark_secrets(&self, algorithm: BarkAlgorithm) -> Result<BarkSecrets, MailError> {
         Ok(BarkSecrets {
             device_key: self.secret(BARK_DEVICE)?,
-            encryption_key: self.secret(BARK_ENCRYPTION)?,
+            encryption_key: if algorithm == BarkAlgorithm::None {
+                String::new()
+            } else {
+                self.secret(BARK_ENCRYPTION)?
+            },
         })
     }
 
@@ -233,6 +238,7 @@ fn algorithm(value: &str) -> Result<BarkAlgorithm, MailError> {
         "aes128_cbc" => Ok(BarkAlgorithm::Aes128Cbc),
         "aes256_gcm" => Ok(BarkAlgorithm::Aes256Gcm),
         "aes128_gcm" => Ok(BarkAlgorithm::Aes128Gcm),
+        "none" => Ok(BarkAlgorithm::None),
         _ => Err(failure("Select a Bark encryption algorithm")),
     }
 }
@@ -245,14 +251,17 @@ impl SimpleMailEngine {
 
     pub async fn save_general_settings(
         &self,
-        settings: FfiGeneralSettings,
+        mut settings: FfiGeneralSettings,
     ) -> Result<(), MailError> {
         let state = self.state()?;
         if !(5..=30).contains(&settings.recall_delay_secs) || settings.cache_limit_mb == 0 {
             return Err(failure("Invalid recall delay or cache limit"));
         }
+        settings.google_client_id = settings.google_client_id.trim().to_owned();
         if !settings.google_client_id.is_empty() {
-            gmail::redirect_uri(&settings.google_client_id).map_err(failure)?;
+            gmail::redirect_uri(&settings.google_client_id).map_err(|_| {
+                failure("Google OAuth Client ID 格式错误，请填写 iOS 类型客户端的 ID。")
+            })?;
         }
         state
             .store
@@ -353,7 +362,16 @@ impl SimpleMailEngine {
         if settings.dnd_start_minute >= 1440 || settings.dnd_end_minute >= 1440 {
             return Err(failure("Invalid Do Not Disturb time"));
         }
-        algorithm(&settings.bark_algorithm)?;
+        let mode = algorithm(&settings.bark_algorithm)?;
+        let server = settings.bark_server_url.trim();
+        if mode == BarkAlgorithm::None
+            && !server.is_empty()
+            && !server
+                .split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+        {
+            return Err(failure("Bark 标准推送需要 HTTPS 服务器地址"));
+        }
         self.state()?
             .store
             .set_setting(NOTIFICATIONS, &settings)
@@ -368,7 +386,7 @@ impl SimpleMailEngine {
             state.proxy_options(settings.bark_proxy_id.as_deref())?,
             settings.bark_server_url,
         )?;
-        send_test_push(&config, &state.bark_secrets()?)
+        send_test_push(&config, &state.bark_secrets(config.bark_algorithm)?)
             .await
             .map_err(failure)
     }

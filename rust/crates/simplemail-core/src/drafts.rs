@@ -14,6 +14,16 @@ use crate::{
     store::{Draft, MailStore, StoreResult, now, one},
 };
 
+const MAX_UPLOAD_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+fn draft_retry_after(error: &(dyn std::error::Error + 'static)) -> Option<Duration> {
+    match error.downcast_ref::<ProviderError>()? {
+        ProviderError::Transient(_) => Some(Duration::ZERO),
+        ProviderError::RateLimited(delay) => Some(*delay),
+        _ => None,
+    }
+}
+
 pub fn save_local_draft(
     store: &MailStore,
     draft_id: Option<i64>,
@@ -176,13 +186,13 @@ impl DraftSyncer {
 
     pub fn note_edited(&self, draft_id: i64) {
         self.emit_updated();
-        self.schedule(draft_id);
+        self.schedule(draft_id, Duration::ZERO);
     }
 
     pub fn resume_pending(&self) -> StoreResult<()> {
         for draft in self.store.drafts(&self.account_id)? {
             if snapshot(&self.store, &self.account_id, draft.id, true)?.is_some() {
-                self.schedule(draft.id);
+                self.schedule(draft.id, Duration::ZERO);
             }
         }
         Ok(())
@@ -196,13 +206,15 @@ impl DraftSyncer {
         }
     }
 
-    fn schedule(&self, draft_id: i64) {
+    fn schedule(&self, draft_id: i64, retry_after: Duration) {
         let mut pending = self.pending.lock().unwrap();
         pending.entry(draft_id).or_insert_with(|| {
             let syncer = self.clone();
             tokio::spawn(async move {
                 let runtime = syncer.store.runtime(&syncer.account_id);
-                let mut delay = syncer.min_upload_interval;
+                let mut delay = syncer
+                    .min_upload_interval
+                    .max(retry_after.min(MAX_UPLOAD_BACKOFF));
                 loop {
                     tokio::time::sleep(delay).await;
                     let _upload = runtime.drafts.lock().await;
@@ -217,12 +229,12 @@ impl DraftSyncer {
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            if let Some(ProviderError::Transient(_)) =
-                                error.downcast_ref::<ProviderError>()
-                            {
+                            if let Some(retry_after) = draft_retry_after(error.as_ref()) {
                                 delay = delay
                                     .saturating_mul(2)
-                                    .clamp(Duration::from_secs(1), Duration::from_secs(15 * 60))
+                                    .max(Duration::from_secs(1))
+                                    .max(retry_after)
+                                    .min(MAX_UPLOAD_BACKOFF)
                                     .max(syncer.min_upload_interval);
                                 continue;
                             }
@@ -246,12 +258,9 @@ impl DraftSyncer {
         self.cancel_pending(draft_id);
         let result = self.upload(draft_id, true).await;
         if let Err(error) = &result
-            && matches!(
-                error.downcast_ref::<ProviderError>(),
-                Some(ProviderError::Transient(_))
-            )
+            && let Some(retry_after) = draft_retry_after(error.as_ref())
         {
-            self.schedule(draft_id);
+            self.schedule(draft_id, retry_after);
         }
         result
     }

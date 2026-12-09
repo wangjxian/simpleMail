@@ -79,6 +79,8 @@ async fn greenmail_m23_restarts_waiting_outbox_and_delivers_one_smtp_and_sent_co
                     }],
                     subject: "GreenMail durable outbox".into(),
                     body_html: "<p>Hello from a restored outbox.</p>".into(),
+                    in_reply_to: Some("parent@example.test".into()),
+                    references_hdr: Some("parent@example.test".into()),
                     ..Default::default()
                 },
                 5,
@@ -124,7 +126,10 @@ async fn greenmail_m23_restarts_waiting_outbox_and_delivers_one_smtp_and_sent_co
     remote.examine("INBOX").await?;
     let mut fetched = remote.fetch("1", "BODY.PEEK[HEADER]").await?;
     let headers = fetched.try_next().await?.unwrap();
-    assert!(!String::from_utf8_lossy(headers.header().unwrap()).contains("Bcc:"));
+    let headers = std::str::from_utf8(headers.header().unwrap())?;
+    assert!(!headers.contains("Bcc:"));
+    assert!(headers.contains("In-Reply-To: <parent@example.test>"));
+    assert!(headers.contains("References: <parent@example.test>"));
     assert_eq!(store.outbox_item(item.id)?.unwrap().state, "sent");
     assert_eq!(
         store.account(&config.id)?.unwrap().sent_autosave,

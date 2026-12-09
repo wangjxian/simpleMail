@@ -2,7 +2,10 @@ mod html;
 mod mime;
 mod translation;
 
-pub use html::{ComposedBody, ComposedImage, PrivacyReport, csp_header, sanitize_composed_body};
+pub use html::{
+    ComposedBody, ComposedImage, PrivacyReport, csp_header, sanitize_composed_body,
+    sanitized_prefers_light_paper,
+};
 
 pub fn plain_subject(subject: &str) -> String {
     use lol_html::{RewriteStrSettings, element, rewrite_str};

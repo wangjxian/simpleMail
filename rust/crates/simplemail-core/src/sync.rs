@@ -6,17 +6,19 @@ use std::{
 };
 
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
 
 use crate::{
     provider::{
-        EventSink, FolderRole, GMAIL_ARCHIVE, GmailMessage, IdleEvent, MailEvent, MailProvider,
-        ProviderError, ProviderResult, RemoteFolder, SyncStatus, backoff, cancelled,
+        EventSink, FolderRole, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE, GmailMessage, IdleEvent,
+        MAX_GMAIL_RETRY_AFTER, MailEvent, MailProvider, ProviderError, ProviderResult,
+        RemoteFolder, SyncStatus, backoff, cancelled,
     },
     queue::{QueueProcessor, confirmed_relocations, update_relocated},
     store::{
-        Account, CachedFolder, MailStore, StoreResult, now, prune_unlinked_gmail, recount_account,
-        rows, upsert_gmail,
+        Account, CachedFolder, MailStore, StoreResult, gmail_bootstrap_key, now,
+        prune_unlinked_gmail, recount_account, rows, upsert_gmail, write_setting,
     },
 };
 
@@ -68,6 +70,13 @@ pub struct SyncReport {
 #[derive(Default)]
 struct AccountControl {
     cancel: Mutex<Option<watch::Sender<bool>>>,
+    gmail_retry_at: Mutex<Option<Instant>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct GmailBootstrap {
+    history_id: String,
+    completed: HashMap<String, Option<i64>>,
 }
 
 pub struct SyncCoordinator {
@@ -107,6 +116,10 @@ impl SyncCoordinator {
             .entry(id.to_owned())
             .or_default()
             .clone()
+    }
+
+    pub fn remove_account_control(&self, id: &str) {
+        self.controls.lock().unwrap().remove(id);
     }
 
     pub fn cancel(&self, id: &str) {
@@ -208,7 +221,12 @@ impl SyncCoordinator {
                 }
                 self.status(id, SyncStatus::Idle);
             }
-            Err(error) => self.report_error(id, error),
+            Err(error) => {
+                if account.transport == "gmail_api" {
+                    eprintln!("Gmail sync failed: {error}");
+                }
+                self.report_error(id, error);
+            }
         }
         result
     }
@@ -339,7 +357,36 @@ impl SyncCoordinator {
         account: &Account,
         provider: &dyn MailProvider,
     ) -> ProviderResult<SyncReport> {
-        if let Some(start) = &account.gmail_history_id {
+        let control = self.control(&account.id);
+        if let Some(delay) = control
+            .gmail_retry_at
+            .lock()
+            .unwrap()
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .filter(|delay| !delay.is_zero())
+        {
+            return Err(ProviderError::RateLimited(delay));
+        }
+        match self.sync_gmail_once(account, provider).await {
+            Err(ProviderError::RateLimited(delay)) => {
+                let delay = delay.min(MAX_GMAIL_RETRY_AFTER);
+                *control.gmail_retry_at.lock().unwrap() = Instant::now().checked_add(delay);
+                Err(ProviderError::RateLimited(delay))
+            }
+            result => result,
+        }
+    }
+
+    async fn sync_gmail_once(
+        &self,
+        account: &Account,
+        provider: &dyn MailProvider,
+    ) -> ProviderResult<SyncReport> {
+        let bootstrap_key = gmail_bootstrap_key(&account.id);
+        let bootstrap: Option<GmailBootstrap> = storage(self.store.setting(&bootstrap_key))?;
+        if bootstrap.is_none()
+            && let Some(start) = &account.gmail_history_id
+        {
             match provider.list_history(start).await {
                 Ok(history) => {
                     let deleted: HashSet<_> = history.deleted.into_iter().collect();
@@ -406,10 +453,26 @@ impl SyncCoordinator {
                 Err(error) => return Err(error),
             }
         }
-        let profile = provider.gmail_profile().await?;
-        let folders = self.sync_folders(account, provider).await?;
+        let mut bootstrap = match bootstrap {
+            Some(bootstrap) => bootstrap,
+            None => {
+                let bootstrap = GmailBootstrap {
+                    history_id: provider.gmail_profile().await?.history_id,
+                    completed: HashMap::new(),
+                };
+                storage(self.store.set_setting(&bootstrap_key, &bootstrap))?;
+                bootstrap
+            }
+        };
+        let mut folders = self.sync_folders(account, provider).await?;
+        folders.sort_by_key(|folder| match folder.role.as_deref() {
+            Some("inbox") => 0,
+            Some("sent") => 1,
+            _ => 2,
+        });
         let mut windows = Vec::new();
-        let mut ids = HashSet::new();
+        let mut scheduled = HashSet::new();
+        let mut ids = Vec::new();
         let mut missing = HashSet::new();
         for folder in &folders {
             if folder.remote_name == "UNREAD" {
@@ -430,7 +493,12 @@ impl SyncCoordinator {
                 }
                 Err(error) => return Err(error),
             };
-            ids.extend(recent.iter().cloned());
+            ids.extend(
+                recent
+                    .iter()
+                    .filter(|id| scheduled.insert((*id).clone()))
+                    .cloned(),
+            );
             windows.push((folder.id, recent));
         }
         if !missing.is_empty() {
@@ -438,11 +506,33 @@ impl SyncCoordinator {
                 account_id: account.id.clone(),
             });
         }
-        let mut ids: Vec<_> = ids.into_iter().collect();
-        ids.sort_unstable();
-        let mut times = HashMap::new();
-        for chunk in ids.chunks(50) {
-            let (messages, _) = metadata(provider, chunk, self.gmail_retry, |messages, gone| {
+        let folder_ids: Vec<_> = folders
+            .iter()
+            .filter(|folder| !missing.contains(&folder.id))
+            .map(|folder| folder.id)
+            .collect();
+        ids.retain(|id| !bootstrap.completed.contains_key(id));
+        let mut persisted_batches = 0usize;
+        let mut unannounced = false;
+        let announce_progress = || {
+            self.events.emit(MailEvent::MessagesUpdated {
+                account_id: account.id.clone(),
+                folder_ids: folder_ids.clone(),
+            });
+        };
+        for chunk in ids.chunks(GMAIL_METADATA_BATCH_SIZE) {
+            let result = metadata(provider, chunk, self.gmail_retry, |messages, gone| {
+                if messages.is_empty() && gone.is_empty() {
+                    return Ok(());
+                }
+                bootstrap.completed.extend(
+                    messages
+                        .iter()
+                        .map(|message| (message.id.clone(), Some(message.metadata.received_at))),
+                );
+                bootstrap
+                    .completed
+                    .extend(gone.iter().cloned().map(|id| (id, None)));
                 storage(self.store.write(|db| {
                     for id in gone {
                         db.execute(
@@ -454,16 +544,28 @@ impl SyncCoordinator {
                     for message in messages {
                         upsert_gmail(db, &account.id, message)?;
                     }
+                    write_setting(db, &bootstrap_key, &bootstrap)?;
                     recount_account(db, &account.id)
-                }))
+                }))?;
+                unannounced = !persisted_batches.is_multiple_of(5);
+                if !unannounced {
+                    announce_progress();
+                }
+                persisted_batches += 1;
+                Ok(())
             })
-            .await?;
-            times.extend(messages.into_iter().map(|m| (m.id, m.metadata.received_at)));
+            .await;
+            if let Err(error) = result {
+                if unannounced {
+                    announce_progress();
+                }
+                return Err(error);
+            }
         }
         storage(self.store.write(|db| {
             for (folder, ids) in &windows {
                 let oldest = if ids.len() < SYNC_WINDOW { Some(i64::MIN) }
-                    else { ids.last().and_then(|id| times.get(id.as_str()).copied()).filter(|time| *time > 0) };
+                    else { ids.last().and_then(|id| bootstrap.completed.get(id).copied().flatten()).filter(|time| *time > 0) };
                 if let Some(oldest) = oldest {
                     let expected: HashSet<_> = ids.iter().map(String::as_str).collect();
                     let cached = rows(db, "SELECT m.id,m.gmail_id FROM messages m
@@ -471,7 +573,7 @@ impl SyncCoordinator {
                         AND m.id NOT IN (SELECT message_id FROM pending_ops)", params![folder,oldest],
                         |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?;
                     for (local, remote) in cached {
-                        if !expected.contains(remote.as_str()) && !times.contains_key(remote.as_str()) {
+                        if !expected.contains(remote.as_str()) && !matches!(bootstrap.completed.get(&remote), Some(Some(_))) {
                             db.execute("DELETE FROM message_folders WHERE message_id=?1 AND folder_id=?2", params![local,folder])?;
                         }
                     }
@@ -479,15 +581,12 @@ impl SyncCoordinator {
             }
             prune_unlinked_gmail(db, &account.id)?;
             db.execute("UPDATE accounts SET gmail_history_id=?2,initial_sync_done_at=COALESCE(initial_sync_done_at,?3)
-                WHERE id=?1", params![account.id,profile.history_id,now()])?;
+                WHERE id=?1", params![account.id,bootstrap.history_id,now()])?;
+            db.execute("DELETE FROM settings WHERE key=?1", [&bootstrap_key])?;
             recount_account(db,&account.id)
         }))?;
         Ok(SyncReport {
-            folder_ids: folders
-                .iter()
-                .filter(|f| !missing.contains(&f.id))
-                .map(|f| f.id)
-                .collect(),
+            folder_ids,
             new_message_ids: vec![],
         })
     }
@@ -522,9 +621,15 @@ impl SyncCoordinator {
                     config.interval
                 }
                 Err(error @ ProviderError::AuthExpired(_)) => return Err(error),
-                Err(_) => {
+                Err(error) => {
                     failures = failures.saturating_add(1);
-                    backoff(config.retry_base, config.retry_max, failures)
+                    let delay = backoff(config.retry_base, config.retry_max, failures);
+                    match error {
+                        ProviderError::RateLimited(retry_after) => {
+                            delay.max(retry_after.min(MAX_GMAIL_RETRY_AFTER))
+                        }
+                        _ => delay,
+                    }
                 }
             };
             tokio::select! {
@@ -665,6 +770,7 @@ async fn metadata(
         let request: Vec<_> = remaining.iter().cloned().collect();
         let mut last_error = None;
         let mut hard_error = None;
+        let mut rate_delay = None;
         match provider.batch_get_metadata(&request).await {
             Ok(results) => {
                 let mut fetched = Vec::new();
@@ -682,6 +788,12 @@ async fn metadata(
                             }
                         }
                         Err(error @ ProviderError::Transient(_)) => last_error = Some(error),
+                        Err(ProviderError::RateLimited(delay)) => {
+                            rate_delay = Some(
+                                rate_delay.map_or(delay, |current: Duration| current.max(delay)),
+                            );
+                        }
+                        Err(error @ ProviderError::AuthExpired(_)) => hard_error = Some(error),
                         Err(error) => {
                             hard_error.get_or_insert(error);
                         }
@@ -696,6 +808,9 @@ async fn metadata(
         }
         if let Some(error) = hard_error {
             return Err(error);
+        }
+        if let Some(delay) = rate_delay {
+            return Err(ProviderError::RateLimited(delay));
         }
         if remaining.is_empty() {
             return Ok((messages, gone));

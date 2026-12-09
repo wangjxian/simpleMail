@@ -16,7 +16,10 @@ final class ComposeDraftState {
     var toEntry = ""
     var ccEntry = ""
     var bccEntry = ""
-    var status = ""
+    private(set) var status = ""
+    /// Set alongside `status`; the footer must not guess severity from the message text,
+    /// since engine errors are not guaranteed to contain any particular wording.
+    private(set) var statusIsError = false
     var busy = false
     var active = true
     private var needsSave = false
@@ -50,8 +53,9 @@ final class ComposeDraftState {
             quote = "<blockquote>\(escapeHTML(summary.fromAddr))<br>\(detail.html)</blockquote>"
         }
         let signature = account.signatureHtml.isEmpty ? "" : "<div data-sm-signature=''>\(escapeHTML(account.signatureHtml).replacingOccurrences(of: "\n", with: "<br>"))</div>"
+        let body = signature + quote
         input = FfiComposeInput(accountId: account.id, to: to, cc: cc, bcc: [], subject: subject,
-            bodyHtml: "<div><br></div>\(signature)\(quote)", importance: "normal",
+            bodyHtml: body.isEmpty ? "" : "<div><br></div>\(body)", importance: "normal",
             inReplyTo: mode == .forward ? nil : detail?.rfcMessageId,
             referencesHdr: mode == .forward ? nil : detail?.rfcMessageId, attachments: [])
         if detail != nil { changed() }
@@ -88,10 +92,10 @@ final class ComposeDraftState {
             }
             draftAccountID = input.accountId
             needsSave = false
-            status = "刚刚已保存草稿"
+            report("刚刚已保存草稿")
             return true
         } catch {
-            status = message(for: error)
+            report(message(for: error), isError: true)
             return false
         }
     }
@@ -133,7 +137,7 @@ final class ComposeDraftState {
         guard active, !busy, let engine = store.engine else { return }
         let recipients = snapshot().to + snapshot().cc + snapshot().bcc
         guard !recipients.isEmpty, recipients.allSatisfy({ validEmail($0.email) }) else {
-            status = "请填写有效的收件人邮箱"
+            report("请填写有效的收件人邮箱", isError: true)
             return
         }
         busy = true
@@ -146,9 +150,14 @@ final class ComposeDraftState {
                 active = false
                 store.refresh()
                 finish()
-            } catch { status = message(for: error) }
+            } catch { report(message(for: error), isError: true) }
             busy = false
         }
+    }
+
+    private func report(_ text: String, isError: Bool = false) {
+        status = text
+        statusIsError = isError
     }
 
     func discard(finish: @escaping @MainActor () -> Void) {

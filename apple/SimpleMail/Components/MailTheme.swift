@@ -1,0 +1,582 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Semantic Design Tokens
+
+enum MailTheme {
+    enum Spacing {
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 12
+        static let lg: CGFloat = 16
+        static let xl: CGFloat = 20
+        static let xxl: CGFloat = 24
+    }
+
+    enum Radius {
+        static let sm: CGFloat = 6
+        static let md: CGFloat = 10
+        static let lg: CGFloat = 14
+        static let pill: CGFloat = 999
+    }
+
+    enum Colors {
+        static let accent = Color(nsColor: dynamic(light: 0x2563EB, dark: 0x5B9BFF))
+        static let accentSoft = Color(nsColor: dynamicAlpha(light: 0x2563EB, lightAlpha: 0.11, dark: 0x5B9BFF, darkAlpha: 0.18))
+        static let accentBorder = Color(nsColor: dynamicAlpha(light: 0x2563EB, lightAlpha: 0.32, dark: 0x5B9BFF, darkAlpha: 0.42))
+
+        static let surfaceCanvas = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x1C1E22))
+        static let surfaceSubtle = Color(nsColor: dynamic(light: 0xF7F9FC, dark: 0x23262C))
+        static let surfaceElevated = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x262A31))
+        static let surfaceMuted = Color(nsColor: dynamic(light: 0xF1F5F9, dark: 0x2C3038))
+        static let hoverFill = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.055, dark: 0xFFFFFF, darkAlpha: 0.08))
+        static let activeFill = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.09, dark: 0xFFFFFF, darkAlpha: 0.13))
+        static let hairline = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.085, dark: 0xFFFFFF, darkAlpha: 0.09))
+        static let border = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.12, dark: 0xFFFFFF, darkAlpha: 0.14))
+
+        static let success = Color(nsColor: dynamic(light: 0x059669, dark: 0x34D399))
+        static let successSoft = Color(nsColor: dynamicAlpha(light: 0x059669, lightAlpha: 0.11, dark: 0x34D399, darkAlpha: 0.16))
+        static let warning = Color(nsColor: dynamic(light: 0xD97706, dark: 0xFBBF24))
+        static let warningSoft = Color(nsColor: dynamicAlpha(light: 0xD97706, lightAlpha: 0.12, dark: 0xFBBF24, darkAlpha: 0.16))
+        static let danger = Color(nsColor: dynamic(light: 0xDC2626, dark: 0xF87171))
+        static let dangerSoft = Color(nsColor: dynamicAlpha(light: 0xDC2626, lightAlpha: 0.11, dark: 0xF87171, darkAlpha: 0.18))
+        static let star = Color(nsColor: dynamic(light: 0xEAB308, dark: 0xFACC15))
+
+        private static func dynamic(light: UInt32, dark: UInt32) -> NSColor {
+            NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return hexColor(isDark ? dark : light, alpha: 1.0)
+            }
+        }
+
+        private static func dynamicAlpha(light: UInt32, lightAlpha: CGFloat, dark: UInt32, darkAlpha: CGFloat) -> NSColor {
+            NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return hexColor(isDark ? dark : light, alpha: isDark ? darkAlpha : lightAlpha)
+            }
+        }
+
+        private static func hexColor(_ hex: UInt32, alpha: CGFloat) -> NSColor {
+            NSColor(
+                srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                green: CGFloat((hex >> 8) & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255,
+                alpha: alpha
+            )
+        }
+    }
+
+    static func animation(_ reducedMotion: Bool, duration: Double = 0.16) -> Animation? {
+        reducedMotion ? nil : .easeOut(duration: duration)
+    }
+}
+
+// MARK: - App Appearance
+
+/// In-app override of the system light/dark setting. Applied through `NSApp.appearance`
+/// so every window, the Settings scene, menus and the WebKit mail body follow it at once.
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    static let storageKey = "appearanceMode"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon"
+        }
+    }
+
+    static var stored: AppearanceMode {
+        AppearanceMode(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .system
+    }
+
+    @MainActor
+    func apply() {
+        NSApp.appearance = switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+extension View {
+    /// Renders a `Menu` with its custom label exactly as drawn: no system tint, no extra indicator chevron.
+    func mailMenuStyle() -> some View {
+        menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+    }
+}
+
+// MARK: - Harmonious Sender Avatar
+
+struct SenderAvatar: View {
+    let name: String
+    let email: String
+    var size: CGFloat = 36
+
+    private static let palette: [(top: Color, bottom: Color)] = [
+        (Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.15, green: 0.39, blue: 0.92)), // Cobalt
+        (Color(red: 0.93, green: 0.27, blue: 0.27), Color(red: 0.82, green: 0.16, blue: 0.18)), // Crimson
+        (Color(red: 0.06, green: 0.67, blue: 0.49), Color(red: 0.02, green: 0.55, blue: 0.39)), // Emerald
+        (Color(red: 0.39, green: 0.40, blue: 0.95), Color(red: 0.31, green: 0.27, blue: 0.89)), // Indigo
+        (Color(red: 0.96, green: 0.62, blue: 0.04), Color(red: 0.85, green: 0.47, blue: 0.02)), // Amber
+        (Color(red: 0.05, green: 0.65, blue: 0.77), Color(red: 0.03, green: 0.52, blue: 0.66)), // Teal
+        (Color(red: 0.58, green: 0.33, blue: 0.95), Color(red: 0.49, green: 0.23, blue: 0.90)), // Violet
+        (Color(red: 0.92, green: 0.28, blue: 0.60), Color(red: 0.82, green: 0.17, blue: 0.47)), // Rose
+        (Color(red: 0.95, green: 0.45, blue: 0.16), Color(red: 0.85, green: 0.33, blue: 0.07)), // Terracotta
+        (Color(red: 0.39, green: 0.46, blue: 0.55), Color(red: 0.28, green: 0.34, blue: 0.42)), // Slate
+    ]
+
+    private var gradientColors: (top: Color, bottom: Color) {
+        let key = (email.isEmpty ? name : email).lowercased()
+        var hash: UInt64 = 14695981039346656037
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return Self.palette[Int(hash % UInt64(Self.palette.count))]
+    }
+
+    private var initials: String {
+        let source = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? email.trimmingCharacters(in: .whitespacesAndNewlines)
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = source.first else { return "?" }
+        // For CJK characters, a single character looks crispest.
+        if first.unicodeScalars.first.map({ $0.value >= 0x2E80 }) == true {
+            return String(first)
+        }
+        let words = source
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .filter { !$0.isEmpty }
+        if words.count >= 2, let a = words[0].first, let b = words[1].first {
+            return "\(a)\(b)".uppercased()
+        }
+        return String(first).uppercased()
+    }
+
+    var body: some View {
+        let colors = gradientColors
+        ZStack {
+            Circle()
+                .fill(LinearGradient(colors: [colors.top, colors.bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+            Circle()
+                .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
+            Text(initials)
+                .font(.system(size: size * (initials.count > 1 ? 0.36 : 0.43), weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Smart Relative Dates
+
+enum MailDateFormatter {
+    static func listTimestamp(for epochSeconds: Int64, now: Date = .now) -> String {
+        let date = Date(timeIntervalSince1970: Double(epochSeconds))
+        let calendar = Calendar.current
+        if calendar.isDate(date, inSameDayAs: now) {
+            let time = calendar.dateComponents([.hour, .minute], from: date)
+            return String(format: "%02d:%02d", time.hour ?? 0, time.minute ?? 0)
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "昨天"
+        }
+        if let weekAgo = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)),
+           date >= weekAgo && date < now {
+            return date.formatted(.dateTime.weekday(.abbreviated).locale(Locale(identifier: "zh-Hans")))
+        }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return date.formatted(.dateTime.month(.defaultDigits).day(.defaultDigits).locale(Locale(identifier: "zh-Hans")))
+        }
+        return date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).locale(Locale(identifier: "zh-Hans")))
+    }
+
+    static func detailTimestamp(for epochSeconds: Int64) -> String {
+        Date(timeIntervalSince1970: Double(epochSeconds))
+            .formatted(.dateTime.year().month().day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(Locale(identifier: "zh-Hans")))
+    }
+}
+
+// MARK: - Attachment Icons
+
+enum AttachmentVisual {
+    static func icon(for filename: String, mimeType: String = "") -> (symbol: String, tint: Color) {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let mime = mimeType.lowercased()
+        if ext == "pdf" || mime.contains("pdf") {
+            return ("doc.richtext.fill", Color(red: 0.86, green: 0.22, blue: 0.22))
+        }
+        if ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "bmp"].contains(ext) || mime.hasPrefix("image/") {
+            return ("photo.fill", Color(red: 0.15, green: 0.56, blue: 0.90))
+        }
+        if ["zip", "tar", "gz", "tgz", "rar", "7z", "bz2", "xz"].contains(ext) || mime.contains("zip") || mime.contains("archive") {
+            return ("doc.zipper", Color(red: 0.85, green: 0.53, blue: 0.08))
+        }
+        if ["xls", "xlsx", "csv", "numbers"].contains(ext) || mime.contains("spreadsheet") {
+            return ("tablecells.fill", Color(red: 0.06, green: 0.60, blue: 0.40))
+        }
+        if ["ppt", "pptx", "key"].contains(ext) || mime.contains("presentation") {
+            return ("rectangle.on.rectangle.angled", Color(red: 0.88, green: 0.36, blue: 0.14))
+        }
+        if ["doc", "docx", "pages", "rtf", "txt", "md"].contains(ext) || mime.contains("word") || mime.hasPrefix("text/") {
+            return ("doc.text.fill", Color(red: 0.20, green: 0.44, blue: 0.88))
+        }
+        if ["mp4", "mov", "avi", "mkv", "webm"].contains(ext) || mime.hasPrefix("video/") {
+            return ("film.fill", Color(red: 0.54, green: 0.30, blue: 0.88))
+        }
+        if ["mp3", "wav", "m4a", "flac", "aac"].contains(ext) || mime.hasPrefix("audio/") {
+            return ("waveform", Color(red: 0.84, green: 0.24, blue: 0.54))
+        }
+        if ["swift", "rs", "js", "ts", "py", "json", "xml", "html", "css", "sh"].contains(ext) {
+            return ("chevron.left.forwardslash.chevron.right", Color(red: 0.35, green: 0.43, blue: 0.54))
+        }
+        return ("doc.fill", .secondary)
+    }
+}
+
+// MARK: - Provider Badges
+
+struct ProviderBadge: View {
+    let id: String
+    var size: CGFloat = 24
+
+    private var spec: (glyph: String, isSymbol: Bool, color: Color) {
+        switch id {
+        case "qq": return ("Q", false, Color(red: 0.10, green: 0.54, blue: 0.96))
+        case "tencent-enterprise": return ("building.2.fill", true, Color(red: 0.06, green: 0.46, blue: 0.88))
+        case "163": return ("163", false, Color(red: 0.84, green: 0.16, blue: 0.18))
+        case "126": return ("126", false, Color(red: 0.08, green: 0.60, blue: 0.38))
+        case "yeah": return ("Y", false, Color(red: 0.85, green: 0.24, blue: 0.20))
+        case "netease-enterprise": return ("briefcase.fill", true, Color(red: 0.78, green: 0.15, blue: 0.18))
+        case "gmail", "google-oauth": return ("G", false, Color(red: 0.26, green: 0.52, blue: 0.96))
+        case "icloud": return ("icloud.fill", true, Color(red: 0.22, green: 0.64, blue: 0.96))
+        case "ali-personal": return ("envelope.fill", true, Color(red: 0.95, green: 0.45, blue: 0.08))
+        case "ali-enterprise": return ("building.columns.fill", true, Color(red: 0.90, green: 0.38, blue: 0.06))
+        default: return ("server.rack", true, Color(red: 0.38, green: 0.45, blue: 0.54))
+        }
+    }
+
+    var body: some View {
+        let info = spec
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .fill(info.color.opacity(0.14))
+            if info.isSymbol {
+                Image(systemName: info.glyph)
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(info.color)
+            } else {
+                Text(info.glyph)
+                    .font(.system(size: info.glyph.count > 1 ? size * 0.36 : size * 0.50, weight: .bold, design: .rounded))
+                    .foregroundStyle(info.color)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Interactive Controls
+
+struct HoverIconButton: View {
+    let label: String
+    let systemImage: String
+    var tint: Color? = nil
+    var hoverTint: Color? = nil
+    var isActive: Bool = false
+    var size: CGFloat = 28
+    var iconSize: CGFloat = 13.5
+    var action: () -> Void
+
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var foreground: Color {
+        if !isEnabled { return Color.secondary.opacity(0.45) }
+        if hovered, let hoverTint { return hoverTint }
+        if isActive { return tint ?? MailTheme.Colors.accent }
+        return tint ?? Color.primary.opacity(0.78)
+    }
+
+    private var background: Color {
+        guard isEnabled else { return .clear }
+        if hovered {
+            if let hoverTint { return hoverTint.opacity(0.12) }
+            return MailTheme.Colors.hoverFill
+        }
+        if isActive { return (tint ?? MailTheme.Colors.accent).opacity(0.12) }
+        return .clear
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .medium))
+                .foregroundStyle(foreground)
+                .frame(width: size, height: size)
+                .background(background, in: RoundedRectangle(cornerRadius: MailTheme.Radius.sm, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: MailTheme.Radius.sm, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .onHover { value in
+            withAnimation(MailTheme.animation(reducedMotion, duration: 0.14)) {
+                hovered = value
+            }
+        }
+    }
+}
+
+struct HoverPillButton: View {
+    let title: String
+    let systemImage: String
+    var isProminent: Bool = false
+    var isActive: Bool = false
+    var tint: Color = MailTheme.Colors.accent
+    var destructive: Bool = false
+    var action: () -> Void
+
+    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var fg: Color {
+        if !isEnabled { return .secondary.opacity(0.5) }
+        if isProminent { return .white }
+        if destructive && hovered { return MailTheme.Colors.danger }
+        if isActive { return tint }
+        return .primary.opacity(0.86)
+    }
+
+    private var bg: Color {
+        if isProminent {
+            return hovered && isEnabled ? tint.opacity(0.88) : (isEnabled ? tint : tint.opacity(0.45))
+        }
+        if destructive && hovered && isEnabled { return MailTheme.Colors.dangerSoft }
+        if isActive { return tint.opacity(hovered ? 0.18 : 0.12) }
+        return hovered && isEnabled ? MailTheme.Colors.hoverFill : .clear
+    }
+
+    private var border: Color {
+        if isProminent { return .clear }
+        if isActive { return tint.opacity(0.28) }
+        if destructive && hovered && isEnabled { return MailTheme.Colors.danger.opacity(0.25) }
+        return hovered && isEnabled ? MailTheme.Colors.hairline : .clear
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 12.5, weight: isProminent || isActive ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(bg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { value in
+            withAnimation(MailTheme.animation(reducedMotion, duration: 0.14)) {
+                hovered = value
+            }
+        }
+    }
+}
+
+// MARK: - Status Banner & Empty State
+
+struct MailBanner<Actions: View>: View {
+    enum Tone {
+        case info, warning, neutral
+
+        var iconColor: Color {
+            switch self {
+            case .info: MailTheme.Colors.accent
+            case .warning: MailTheme.Colors.warning
+            case .neutral: .secondary
+            }
+        }
+
+        var fill: Color {
+            switch self {
+            case .info: MailTheme.Colors.accentSoft
+            case .warning: MailTheme.Colors.warningSoft
+            case .neutral: MailTheme.Colors.surfaceSubtle
+            }
+        }
+
+        var border: Color {
+            switch self {
+            case .info: MailTheme.Colors.accentBorder
+            case .warning: MailTheme.Colors.warning.opacity(0.28)
+            case .neutral: MailTheme.Colors.hairline
+            }
+        }
+    }
+
+    let icon: String
+    let message: String
+    var tone: Tone = .neutral
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(tone.iconColor)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary.opacity(0.88))
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                actions()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8.5)
+        .background(tone.fill, in: RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: MailTheme.Radius.md, style: .continuous)
+                .strokeBorder(tone.border, lineWidth: 0.75)
+        )
+    }
+}
+
+struct MailEmptyState<Actions: View>: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    @ViewBuilder var actions: () -> Actions
+
+    init(icon: String, title: String, subtitle: String? = nil, @ViewBuilder actions: @escaping () -> Actions = { EmptyView() }) {
+        self.icon = icon
+        self.title = title
+        self.subtitle = subtitle
+        self.actions = actions
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(MailTheme.Colors.surfaceMuted)
+                    .frame(width: 56, height: 56)
+                Image(systemName: icon)
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            VStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 300)
+                }
+            }
+            actions()
+                .padding(.top, 4)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Wrapping Flow Layout (for Recipient Tokens)
+
+struct FlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+    /// Lets the last subview (e.g. a text field) take the rest of the current row
+    /// instead of always wrapping onto a row of its own.
+    var lastFillsRow = false
+
+    private func frames(width maxWidth: CGFloat, subviews: Subviews) -> [CGRect] {
+        var frames: [CGRect] = []
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for (index, subview) in subviews.enumerated() {
+            let fills = lastFillsRow && index == subviews.count - 1 && maxWidth.isFinite
+            var size: CGSize
+            if fills {
+                let minWidth = subview.sizeThatFits(ProposedViewSize(width: 0, height: nil)).width
+                if currentX > 0 && maxWidth - currentX < minWidth {
+                    currentY += rowHeight + verticalSpacing
+                    currentX = 0
+                    rowHeight = 0
+                }
+                size = subview.sizeThatFits(ProposedViewSize(width: maxWidth - currentX, height: nil))
+                size.width = max(minWidth, maxWidth - currentX)
+            } else {
+                size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+                if currentX > 0 && currentX + size.width > maxWidth {
+                    currentY += rowHeight + verticalSpacing
+                    currentX = 0
+                    rowHeight = 0
+                }
+            }
+            frames.append(CGRect(x: currentX, y: currentY, width: min(size.width, maxWidth), height: size.height))
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return frames
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let placed = frames(width: maxWidth, subviews: subviews)
+        let width = placed.map(\.maxX).max() ?? 0
+        let height = placed.map(\.maxY).max() ?? 0
+        return CGSize(width: min(width, maxWidth), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let placed = frames(width: bounds.width, subviews: subviews)
+        for (subview, frame) in zip(subviews, placed) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                proposal: ProposedViewSize(width: frame.width, height: frame.height)
+            )
+        }
+    }
+}

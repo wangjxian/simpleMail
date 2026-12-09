@@ -39,35 +39,49 @@ final class OAuthSession: NSObject, ASWebAuthenticationPresentationContextProvid
         ]
         guard let authorizationURL = url.url else { throw AppError("Google 授权地址无效") }
 
-        var session: ASWebAuthenticationSession?
-        defer { session?.cancel() }
-        let callback: URL = try await withCheckedThrowingContinuation { continuation in
-            let pending = Mutex<CheckedContinuation<URL, any Error>?>(continuation)
-            let finish: @Sendable (Result<URL, any Error>) -> Void = { result in
-                let callback = pending.withLock { stored in
-                    let callback = stored
-                    stored = nil
-                    return callback
-                }
-                callback?.resume(with: result)
+        let pending = Mutex<CheckedContinuation<URL, any Error>?>(nil)
+        let finish: @Sendable (Result<URL, any Error>) -> Void = { result in
+            let callback = pending.withLock { stored in
+                let callback = stored
+                stored = nil
+                return callback
             }
-            let browser = ASWebAuthenticationSession(url: authorizationURL, callback: .customScheme(scheme)) { callback, error in
-                if let callback {
-                    finish(.success(callback))
-                } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
-                    finish(.failure(AppError("Google 授权已取消")))
-                } else {
-                    finish(.failure(AppError("系统浏览器会话失败")))
-                }
-            }
-            browser.presentationContextProvider = self
-            session = browser
-            if !browser.start() {
-                finish(.failure(AppError("无法启动系统浏览器会话")))
+            callback?.resume(with: result)
+        }
+        // AuthenticationServices can invoke this completion off the main actor.
+        let browser = ASWebAuthenticationSession(url: authorizationURL, callback: .customScheme(scheme)) { @Sendable callback, error in
+            if let callback {
+                finish(.success(callback))
+            } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                finish(.failure(AppError("Google 授权已取消")))
+            } else {
+                finish(.failure(AppError("系统浏览器会话失败")))
             }
         }
+        browser.presentationContextProvider = self
+        defer {
+            browser.cancel()
+            // The browser keeps its presentation provider weakly.
+            withExtendedLifetime(self) {}
+        }
+        let cancelBrowser: @MainActor @Sendable () -> Void = { browser.cancel() }
+        let callback: URL = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pending.withLock { $0 = continuation }
+                if !browser.start() {
+                    finish(.failure(AppError("无法启动系统浏览器会话")))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                finish(.failure(CancellationError()))
+                cancelBrowser()
+            }
+        }
+        try Task.checkCancellation()
         guard let result = URLComponents(url: callback, resolvingAgainstBaseURL: false),
-              result.scheme == scheme, result.path == redirect.path, result.host == nil,
+              result.scheme?.caseInsensitiveCompare(scheme) == .orderedSame, result.path == redirect.path, result.host == nil,
               result.fragment == nil else {
             throw AppError("Google 回调地址不匹配")
         }

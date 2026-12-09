@@ -10,9 +10,9 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 use crate::{
     provider::{
-        EventSink, GMAIL_ARCHIVE, MailEvent, MailProvider, MessageMetadata, MoveOutcome,
-        ProviderError, ProviderResult, RemoteLocation, RemoteMessageState, ToastLevel, backoff,
-        cancelled, gmail_in_archive, gmail_move_source,
+        EventSink, GMAIL_ARCHIVE, MAX_GMAIL_RETRY_AFTER, MailEvent, MailProvider, MessageMetadata,
+        MoveOutcome, ProviderError, ProviderResult, RemoteLocation, RemoteMessageState, ToastLevel,
+        backoff, cancelled, gmail_in_archive, gmail_move_source,
     },
     store::{
         CachedFolder, CachedMessage, MailStore, StoreResult, folder_by_id, folder_by_remote,
@@ -738,6 +738,12 @@ impl QueueProcessor {
             Duration::from_secs(300),
             op.retry_count.saturating_add(1),
         );
+        let delay = match error {
+            ProviderError::RateLimited(retry_after) => {
+                delay.max(*retry_after).min(MAX_GMAIL_RETRY_AFTER)
+            }
+            _ => delay,
+        };
         self.store.write_db()?.execute(
             "UPDATE pending_ops SET state='queued',retry_count=retry_count+1,next_retry_at=?2,last_error=?3 WHERE id=?1",
             params![op.id,now()+delay.as_secs() as i64,error.to_string()],
@@ -1176,6 +1182,24 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, MailEvent::MessagesUpdated { .. }))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn queue_retry_honors_the_gmail_throttle_window() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        f.queue
+            .enqueue_op(f.message(1, false)?, Operation::MarkRead)?;
+        for (retry_after, expected) in [(600, 600), (1_800, 900)] {
+            let op = &f.store.pending_ops("a")?[0];
+            let before = now();
+            f.queue.retry(
+                op,
+                &ProviderError::RateLimited(Duration::from_secs(retry_after)),
+            )?;
+            let next = f.store.pending_ops("a")?[0].next_retry_at.unwrap();
+            assert!((before + expected..=now() + expected).contains(&next));
+        }
         Ok(())
     }
 

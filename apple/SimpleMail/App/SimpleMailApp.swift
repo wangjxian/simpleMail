@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = NotificationBridge.shared
+        AppearanceMode.stored.apply()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -39,16 +40,19 @@ struct SimpleMailApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var store = AppStore()
     @FocusedValue(\.sendCompose) private var sendCompose
+    @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
 
     var body: some Scene {
         WindowGroup(id: "main") {
             MainWorkspaceView()
                 .environment(store)
-                .frame(minWidth: 960, minHeight: 550)
+                .tint(MailTheme.Colors.accent)
+                .frame(minWidth: 980, minHeight: 580)
                 .background(WindowActions(store: store))
                 .onAppear { delegate.closeEngine = { await store.shutdown() } }
         }
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: 1320, height: 840)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("新建邮件") { store.openMain?(); store.newMail() }
@@ -56,6 +60,13 @@ struct SimpleMailApp: App {
                 Button("发送邮件") { sendCompose?() }
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(sendCompose == nil)
+            }
+            CommandGroup(after: .toolbar) {
+                Picker("外观", selection: Binding(get: { appearance }, set: { appearance = $0; $0.apply() })) {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
             }
             CommandMenu("邮件") {
                 Button("立即同步") { store.perform { try await store.engine?.syncAll() } }
@@ -65,11 +76,20 @@ struct SimpleMailApp: App {
         }
 
         WindowGroup("撰写邮件", id: "compose", for: ComposeWindowTarget.self) { $target in
-            if let target { ComposeWindow(target: target).environment(store) }
+            if let target {
+                ComposeWindow(target: target)
+                    .environment(store)
+                    .tint(MailTheme.Colors.accent)
+            }
         }
-        .defaultSize(width: 760, height: 640)
+        .defaultSize(width: 780, height: 660)
+        .windowToolbarStyle(.unified(showsTitle: false))
 
-        Settings { SettingsView().environment(store) }
+        Settings {
+            SettingsView()
+                .environment(store)
+                .tint(MailTheme.Colors.accent)
+        }
 
         MenuBarExtra {
             MailMenu().environment(store)
