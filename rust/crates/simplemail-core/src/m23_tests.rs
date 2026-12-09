@@ -49,7 +49,7 @@ struct Server {
     reject: AtomicBool,
     drafts: Mutex<Vec<(Instant, String)>>,
     drafts_changed: Notify,
-    draft_failures: AtomicUsize,
+    fail_next_draft: AtomicBool,
     discarded: AtomicUsize,
 }
 impl MailProvider for Server {
@@ -92,13 +92,7 @@ impl MailProvider for Server {
                 .unwrap()
                 .push((Instant::now(), subject.into()));
             self.drafts_changed.notify_one();
-            if self
-                .draft_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |failures| {
-                    failures.checked_sub(1)
-                })
-                .is_ok()
-            {
+            if self.fail_next_draft.swap(false, Ordering::SeqCst) {
                 return Err(ProviderError::Transient(
                     "Draft network disconnected".into(),
                 ));
@@ -192,7 +186,7 @@ async fn draft_restart_honors_last_attempt_and_retries_with_backoff() -> StoreRe
             let clock = clock.clone();
             move || clock.load(Ordering::SeqCst)
         });
-    server.draft_failures.store(1, Ordering::SeqCst);
+    server.fail_next_draft.store(true, Ordering::SeqCst);
     server.drafts_changed.notified().await; // Consume the completed first upload.
     rx.try_recv()?;
     syncer.resume_pending()?;

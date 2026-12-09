@@ -229,14 +229,16 @@ fn display_name(mut wire_name: &str) -> Option<String> {
             name.push('&');
         } else {
             let bytes = STANDARD_NO_PAD.decode(encoded.replace(',', "/")).ok()?;
-            let pairs = bytes.chunks_exact(2);
-            if !pairs.remainder().is_empty() {
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return None;
             }
             name.push_str(
                 &String::from_utf16(
                     &pairs
-                        .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                        .iter()
+                        .copied()
+                        .map(u16::from_be_bytes)
                         .collect::<Vec<_>>(),
                 )
                 .ok()?,
@@ -252,6 +254,15 @@ fn display_name(mut wire_name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn display_name_rejects_incomplete_utf16_code_units() {
+        assert_eq!(
+            display_name("Archive/&ZeVnLIqe-").as_deref(),
+            Some("Archive/日本語")
+        );
+        assert_eq!(display_name("Archive/&AEEA-"), None);
+    }
 
     #[tokio::test]
     async fn netease_id_is_sent_after_login_before_select() -> Result<()> {
