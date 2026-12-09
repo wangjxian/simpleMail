@@ -402,54 +402,71 @@ private struct MessageRow: View {
         summary.fromName.isEmpty ? summary.fromAddr : summary.fromName
     }
 
+    /// Which account a message belongs to, shown only in cross-account views
+    /// when more than one account exists. Rendered as a labelled tag next to
+    /// the time rather than a dot on the avatar, which read as an unread badge.
+    private var accountTag: (name: String, color: Color)? {
+        guard store.mailbox.showsAccountBadges, store.accounts.count > 1,
+              let name = store.accountNames[summary.accountId] else { return nil }
+        var short = name.contains("@") ? String(name.prefix { $0 != "@" }) : name
+        if short.count > 12 { short = String(short.prefix(11)) + "…" }
+        return (short, store.accountColors[summary.accountId] ?? MailTheme.Colors.accent)
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 9) {
             // Fixed-width unread indicator rail so all avatars align vertically
             Circle()
                 .fill(summary.isRead ? .clear : (isEmphasizedSelected ? Color.white : MailTheme.Colors.accent))
-                .frame(width: 7, height: 7)
-                .padding(.top, 14)
+                .frame(width: 9, height: 9)
+                .padding(.top, 15.5)
                 .accessibilityLabel(summary.isRead ? "" : "未读")
                 .accessibilityHidden(summary.isRead)
 
             SenderAvatar(name: summary.fromName, email: summary.fromAddr, size: 36)
                 .padding(.top, 2)
-                .overlay(alignment: .bottomTrailing) {
-                    if store.mailbox.showsAccountBadges,
-                       let color = store.accountColors[summary.accountId],
-                       let name = store.accountNames[summary.accountId] {
-                        Circle()
-                            .fill(color)
-                            .strokeBorder(isEmphasizedSelected ? Color.white : MailTheme.Colors.surfaceCanvas, lineWidth: 1.75)
-                            .frame(width: 11, height: 11)
-                            .help(name)
-                            .accessibilityElement()
-                            .accessibilityLabel(name)
-                    }
-                }
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(sender)
-                        .font(.system(size: 13.5, weight: summary.isRead ? .medium : .bold))
+                        .font(.system(size: 13.5, weight: summary.isRead ? .regular : .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
                     Spacer(minLength: 4)
 
-                    Text(MailDateFormatter.listTimestamp(for: summary.receivedAt))
-                        .font(.system(size: 11.5, weight: summary.isRead ? .regular : .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(timestampStyle)
-                        .opacity(hover ? 0 : 1)
+                    Group {
+                        if let tag = accountTag {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(tag.color)
+                                    .frame(width: 6, height: 6)
+                                Text(tag.name)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .help(store.accountNames[summary.accountId] ?? tag.name)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("账户：\(tag.name)")
+                        }
+
+                        Text(MailDateFormatter.listTimestamp(for: summary.receivedAt))
+                            .font(.system(size: 11.5, weight: summary.isRead ? .regular : .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(timestampStyle)
+                            .fixedSize()
+                            .layoutPriority(2)
+                    }
+                    .opacity(hover ? 0 : 1)
                 }
 
                 HStack(alignment: .center, spacing: 5) {
                     Text(summary.subject.isEmpty ? "无主题" : summary.subject)
                         .font(.system(size: 12.5, weight: summary.isRead ? .regular : .semibold))
                         .foregroundStyle(.primary)
-                        .opacity(summary.isRead ? 0.85 : 1)
+                        .opacity(summary.isRead ? 0.78 : 1)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
