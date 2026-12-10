@@ -473,6 +473,9 @@ impl SimpleMailEngine {
         if let Err(error) = outbox_cleanup {
             state.warn(format!("Could not clean up the outbox: {error}"));
         }
+        if engine.recover_pending_account_restore().is_err() {
+            state.warn("Could not clean up credentials from an interrupted account restore".into());
+        }
         for account in state.store.accounts().map_err(failure)? {
             if let Err(error) = engine.start_account(&account, None) {
                 let message = format!("Could not start {}: {error}", account.email);

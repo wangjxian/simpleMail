@@ -26,6 +26,22 @@
                 <string>public.data</string>
             </array>
         </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>dev.wangjx.SimpleMail.account-backup</string>
+            <key>UTTypeDescription</key>
+            <string>SimpleMail Encrypted Account Backup</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+                <string>public.content</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <string>smvault</string>
+            </dict>
+        </dict>
     </array>
 </dict>
 </plist>

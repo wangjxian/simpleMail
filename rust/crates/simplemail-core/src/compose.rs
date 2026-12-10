@@ -240,7 +240,7 @@ fn validate_header(value: &str) -> StoreResult<()> {
     Ok(())
 }
 
-fn format_reply_message_ids(value: &str) -> StoreResult<String> {
+pub fn format_reply_message_ids(value: &str) -> StoreResult<String> {
     validate_header(value)?;
     let mut formatted = Vec::new();
     for id in value.split_ascii_whitespace() {

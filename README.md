@@ -2,7 +2,7 @@
 
 一个个人自用的原生 macOS 邮件客户端：Rust 写核心，SwiftUI 写界面，两者通过 [UniFFI](https://github.com/mozilla/uniffi-rs) 连接。不依赖任何中转服务器，邮箱直连服务商；Gmail 走 OAuth2 + Gmail REST API。
 
-> 当前状态：M1（工程骨架与协议联通）、M2（macOS MVP）和 M2.5（性能与内存优化）已完成，M3（会话聚合、推迟、中文全文搜索等）尚未开始，iPhone 版和账号同步推后到 M4。完整规划见 [architecture_and_spec.md](architecture_and_spec.md)。
+> M3 macOS 真机验收基线为 `01e901e`。M4 新增 iPhone 客户端和 Mac、iPhone 的加密账号备份。免费 Personal Team 签名和 iCloud Drive 双向备份恢复已在实体 iPhone 上验证，云端恢复验收使用合成账号。真实邮箱的 iPhone 收发仍待复验。
 
 ## 功能
 
@@ -77,6 +77,38 @@ SimpleMail/
    ```
 
 3. 首次启动后点「添加第一个邮箱」。添加 Gmail OAuth 账户前，需要先在「设置 → 常规与代理」填入自己的 Google OAuth Client ID（iOS 类型）。
+
+### iPhone 工程
+
+最低版本为 iOS 18.0。共用的 OAuth 回调用到 iOS 17.4 的 `ASWebAuthenticationSession.Callback` 以及 iOS 18.0 的 `Synchronization.Mutex`。在带 iOS SDK 的 Xcode 环境中运行以下命令。
+
+```sh
+cargo xtask build-apple --ios
+xcodebuild -project apple/SimpleMail/SimpleMail.xcodeproj -scheme SimpleMail-iOS \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+```
+
+`--ios` 生成同一套 UniFFI Swift 绑定，以及 macOS、iPhone arm64 和 iOS 模拟器 arm64/x86_64 切片。默认 `build-apple` 仍生成 macOS 产物。需要再次构建 iOS 时运行带 `--ios` 的命令。
+
+在 Xcode 选择 `SimpleMail-iOS` scheme 并运行。真机使用 iOS target 的 **Signing & Capabilities** 中的自动签名和 **Personal Team**。连接并解锁 iPhone，按系统提示信任这台 Mac 并启用开发者模式。
+
+在 iPhone 点「添加邮箱」。IMAP/SMTP 邮箱使用服务商授权码或应用专用密码，Gmail 使用为 `dev.wangjx.SimpleMail.ios` 注册的 Google iOS OAuth 客户端 ID，在系统登录窗口完成授权。添加后会自动开始首次同步，也可下拉手动同步。各邮箱会分别显示同步状态。打开邮件详情后可以回复。编辑中的邮件会保存到本地，断网或重启后可从「草稿箱」继续编辑。发件箱会显示排队和发送失败，发送成功后会有应用内提示。
+
+收件箱可切换「重点」和「其他」，同账号的邮件按会话聚合。在详情的「会话」菜单可打开历史邮件。「这封邮件」菜单只操作当前阅读的邮件。
+
+长按收件箱中的列表行可标为已读或未读、移动到同账号文件夹、归档或移到废纸篓。会话行操作涵盖该会话在当前收件箱中的成员。操作提示表示已加入本地同步队列。首次归档时，如果账号没有存档文件夹，可选择创建 `Archive` 或为该账号禁用归档。
+
+点放大镜打开「搜索邮件」，输入关键词后可按邮箱、仅未读或含附件筛选。需要查找较早的邮件时，轻点「在服务器中继续搜索」。收件箱会话行和搜索结果均可右滑切换已读状态、左滑归档或移到废纸篓，搜索结果按单封操作。启用归档时，完整左滑执行归档。
+
+邮件详情显示附件名称和大小。轻点附件后按需下载，并在系统 Quick Look 中预览。已缓存的附件可以离线预览。
+
+### 加密备份邮箱账号
+
+在 Mac 的「设置 → 邮箱管理」或 iPhone 的「邮箱和文件夹 → 邮箱设置」打开「账号备份」。显示恢复密钥并单独保存，然后在系统选择器中选 iCloud Drive 或其他目录。每次导出会创建一个新的 `.smvault` 文件。文件出现在另一台设备后，可从同一入口或首次启动页选择加密文件，再输入原设备上的恢复密钥。
+
+备份包含邮箱设置、IMAP/SMTP 授权码或 Gmail 刷新令牌及其绑定的客户端 ID。已存在的邮箱会跳过，恢复结果会列出新增和保留的数量。成功恢复的账号会开始同步。服务商要求重新授权时，可在「邮箱设置」处理。邮件、草稿、附件、代理、通知和翻译等设备配置保存在原设备。
+
+备份格式 v1 最大为 4 MiB。文件头为 8 字节标识 `SMVAULT\0`、1 字节版本号、16 字节随机盐、12 字节随机 nonce，随后是密文和 16 字节认证标签。CryptoKit 使用 HKDF-SHA256 从 App 生成的 256 位随机恢复密钥派生 AES-256-GCM 密钥，文件头也参与认证。该格式接受 App 生成的高熵恢复密钥。请选择系统文件选择器中实际可用的文件，iCloud Drive 负责文件传输。
 
 ## 测试
 

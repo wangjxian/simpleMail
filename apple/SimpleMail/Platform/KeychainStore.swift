@@ -29,7 +29,11 @@ enum KeychainStore {
         let attributes = [kSecValueData as String: Data(value.utf8)]
         let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            let newItem = query.merging(attributes) { _, new in new }
+            var newItem = query
+            newItem.merge(attributes) { _, new in new }
+            #if os(iOS)
+            newItem[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            #endif
             try check(SecItemAdd(newItem as CFDictionary, nil))
         } else {
             try check(status)

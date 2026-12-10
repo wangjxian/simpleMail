@@ -192,18 +192,3 @@ private struct ContactSuggestionRow: View {
         .onHover { hovered = $0 }
     }
 }
-
-func validEmail(_ value: String) -> Bool {
-    value.range(of: #"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$"#, options: .regularExpression) != nil
-}
-
-func splitAddresses(_ value: String) -> [FfiAddress] {
-    value.split(whereSeparator: { ",;，；\n".contains($0) }).compactMap {
-        let text = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        if let start = text.firstIndex(of: "<"), text.hasSuffix(">") {
-            return FfiAddress(email: String(text[text.index(after: start)..<text.index(before: text.endIndex)]), name: String(text[..<start]).trimmingCharacters(in: .whitespaces))
-        }
-        return FfiAddress(email: text, name: "")
-    }
-}

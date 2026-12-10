@@ -500,14 +500,41 @@ impl MailStore {
     }
 
     pub fn insert_account(&self, a: &Account) -> StoreResult<()> {
-        self.save_account(a, false)
+        let db = self.write_db()?;
+        Self::save_account(&db, a, false)
     }
 
     pub fn update_account(&self, a: &Account) -> StoreResult<()> {
-        self.save_account(a, true)
+        let db = self.write_db()?;
+        Self::save_account(&db, a, true)
     }
 
-    fn save_account(&self, a: &Account, update: bool) -> StoreResult<()> {
+    pub fn commit_account_restore(&self, accounts: &[Account]) -> StoreResult<()> {
+        self.write(|tx| {
+            for account in accounts {
+                Self::save_account(tx, account, false)?;
+            }
+            tx.execute(
+                "DELETE FROM settings WHERE key=?1",
+                [ACCOUNT_RESTORE_JOURNAL],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn pending_account_restore(&self) -> StoreResult<Vec<String>> {
+        Ok(self.setting(ACCOUNT_RESTORE_JOURNAL)?.unwrap_or_default())
+    }
+
+    pub fn stage_account_restore(&self, refs: &[String]) -> StoreResult<()> {
+        self.set_setting(ACCOUNT_RESTORE_JOURNAL, &refs)
+    }
+
+    pub fn clear_account_restore(&self) -> StoreResult<()> {
+        self.delete_setting(ACCOUNT_RESTORE_JOURNAL)
+    }
+
+    fn save_account(db: &Connection, a: &Account, update: bool) -> StoreResult<()> {
         let columns = concat!(
             "id,email,display_name,sender_name,provider_id,transport,imap_host,imap_port,imap_tls,",
             "smtp_host,smtp_port,smtp_tls,oauth_client_id,keychain_ref,proxy_id,sent_autosave,archive_mode,",
@@ -540,7 +567,7 @@ impl MailStore {
         } else {
             &a.archive_mode
         };
-        self.execute(
+        db.execute(
             &sql,
             params![
                 a.id,
@@ -1205,6 +1232,8 @@ impl MailStore {
         Ok(())
     }
 }
+
+const ACCOUNT_RESTORE_JOURNAL: &str = "account_restore_pending_v1";
 
 pub(crate) fn gmail_bootstrap_key(account_id: &str) -> String {
     format!("gmail_bootstrap:{account_id}")

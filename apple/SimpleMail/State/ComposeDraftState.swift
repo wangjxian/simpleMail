@@ -49,7 +49,7 @@ final class ComposeDraftState {
                 cc = (detail.to + detail.cc).filter { used.insert($0.email.lowercased()).inserted }
             }
             let prefix = mode == .forward ? "Fwd:" : "Re:"
-            subject = summary.subject.lowercased().hasPrefix(prefix.lowercased()) ? summary.subject : "\(prefix) \(summary.subject)"
+            subject = prefixedMailSubject(summary.subject, prefix: prefix)
             quote = "<blockquote>\(escapeHTML(summary.fromAddr))<br>\(detail.html)</blockquote>"
         }
         let signature = account.signatureHtml.isEmpty ? "" : "<div data-sm-signature=''>\(escapeHTML(account.signatureHtml).replacingOccurrences(of: "\n", with: "<br>"))</div>"
@@ -181,11 +181,4 @@ final class ComposeDraftState {
         }
         return true
     }
-}
-
-func escapeHTML(_ value: String) -> String {
-    value.replacingOccurrences(of: "&", with: "&amp;")
-        .replacingOccurrences(of: "<", with: "&lt;")
-        .replacingOccurrences(of: ">", with: "&gt;")
-        .replacingOccurrences(of: "\"", with: "&quot;")
 }

@@ -10,6 +10,9 @@ use simplemail_proto::{imap::ImapProvider, transport::connect_stream};
 use std::{sync::Arc, time::Instant};
 use uuid::Uuid;
 
+mod backup;
+pub use backup::FfiAccountRestoreResult;
+
 #[derive(uniffi::Record)]
 pub struct DirectAccountInput {
     pub profile_id: String,
@@ -341,6 +344,42 @@ impl SimpleMailEngine {
         Ok(a.into())
     }
 
+    async fn replace_account_credential(
+        &self,
+        old: Account,
+        secret: String,
+        kind: &str,
+        oauth: Option<(String, String)>,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        let account_id = &old.id;
+        let key = format!("account:{account_id}:{kind}:{}", Uuid::new_v4());
+        state.secrets.set_secret(key.clone(), secret)?;
+        state.stop_account(account_id).await;
+        let (client, access) = oauth.unzip();
+        let updated = state.account(account_id).and_then(|mut account| {
+            if let Some(client_id) = client {
+                account.oauth_client_id = Some(client_id);
+            }
+            account.keychain_ref = key.clone();
+            state.store.update_account(&account).map_err(failure)?;
+            Ok(account)
+        });
+        let account = match updated {
+            Ok(account) => account,
+            Err(error) => {
+                let _ = state.secrets.delete_secret(key);
+                let _ = self.start_account(&old, None);
+                return Err(error);
+            }
+        };
+        state.sync.remove_account_control(account_id);
+        let _ = state.secrets.delete_secret(old.keychain_ref);
+        self.start_account(&account, access)?;
+        state.changed_account(account_id);
+        Ok(())
+    }
+
     async fn restart_proxy_accounts(&self, id: &str) -> Result<(), MailError> {
         let state = self.state()?;
         for a in state
@@ -507,29 +546,29 @@ impl SimpleMailEngine {
             return Err(failure("A Google account and new tokens are required"));
         }
         gmail::redirect_uri(&client_id).map_err(failure)?;
-        // Keep the old token usable until the new client ID and keychain reference are saved together.
-        let key = format!("account:{account_id}:oauth_refresh:{}", Uuid::new_v4());
-        state.secrets.set_secret(key.clone(), refresh_token)?;
-        state.stop_account(&account_id).await;
-        let updated = state.account(&account_id).and_then(|mut account| {
-            account.oauth_client_id = Some(client_id);
-            account.keychain_ref = key.clone();
-            state.store.update_account(&account).map_err(failure)?;
-            Ok(account)
-        });
-        let account = match updated {
-            Ok(account) => account,
-            Err(error) => {
-                let _ = state.secrets.delete_secret(key);
-                let _ = self.start_account(&old, None);
-                return Err(error);
-            }
-        };
-        state.sync.remove_account_control(&account_id);
-        let _ = state.secrets.delete_secret(old.keychain_ref);
-        self.start_account(&account, Some(access_token))?;
-        state.changed_account(&account_id);
-        Ok(())
+        self.replace_account_credential(
+            old,
+            refresh_token,
+            "oauth_refresh",
+            Some((client_id, access_token)),
+        )
+        .await
+    }
+
+    pub async fn reauthorize_direct_account(
+        &self,
+        account_id: String,
+        password: String,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        let _changes = state.changes.lock().await;
+        let old = state.account(&account_id)?;
+        if old.transport != "imap_smtp" || password.trim().is_empty() {
+            return Err(failure("An IMAP account and new credential are required"));
+        }
+        self.make_provider(&old, None)?;
+        self.replace_account_credential(old, password, "password", None)
+            .await
     }
 
     pub async fn set_account_sync_paused(

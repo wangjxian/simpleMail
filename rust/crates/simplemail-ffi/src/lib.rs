@@ -96,7 +96,8 @@ pub trait SystemProxyResolver: Send + Sync {
     fn resolve(&self, url: String) -> Result<ProxyOptions, MailError>;
 }
 
-#[derive(Clone, uniffi::Record)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, uniffi::Record)]
+#[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub host: String,
     pub port: u16,

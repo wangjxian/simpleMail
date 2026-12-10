@@ -15,7 +15,7 @@ use simplemail_core::{
 };
 use simplemail_mime::{attachment_bytes, cid_key};
 
-const RAW: &[u8] = b"Subject: Cache me\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n\
+const RAW: &[u8] = b"Subject: Cache me\r\nReply-To: Reply Desk <reply@example.test>\r\nReferences: <root@example.test> <ancestor@example.test>\r\nContent-Type: multipart/mixed; boundary=M\r\n\r\n\
     --M\r\nContent-Type: multipart/related; boundary=R\r\n\r\n\
     --R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
     <p>Cached body <img src='cid:logo@example.test'><img src='https://example.test/px' width='1' height='1'></p><script>bad()</script>\r\n\
@@ -183,6 +183,57 @@ async fn legacy_search_backfill_indexes_the_cached_body_without_refetching() -> 
     assert!(cache.backfill_search_batch(&store, || false)?);
     assert_eq!(search()?.items[0].id, id);
     assert_eq!(online.bodies.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_reply_headers_refresh_without_invalidating_offline_reading() -> StoreResult<()> {
+    let dir = TestDir::new()?;
+    let cache = LocalCache::new(&dir.0).await?;
+    let account = "legacy-reply";
+    let (store, id) = store(account)?;
+    let online = FixtureProvider::new(false);
+    let offline = FixtureProvider::new(true);
+    let initial = cache
+        .load_or_fetch_message_body(&store, &online, account, id)
+        .await?;
+    let path = store.message(id)?.unwrap().body_path.unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    old.as_object_mut().unwrap().remove("reply_headers");
+    fs::write(&path, serde_json::to_vec(&old)?)?;
+
+    assert!(
+        cache
+            .load_or_fetch_reply_headers(&store, &offline, account, id)
+            .await
+            .is_err()
+    );
+    let legacy = cache
+        .load_or_fetch_message_body(&store, &offline, account, id)
+        .await?;
+    assert_eq!(legacy.body.html, initial.body.html);
+    assert!(legacy.body.reply_headers.is_none());
+    assert_eq!(offline.bodies.load(Ordering::Relaxed), 1);
+
+    let headers = cache
+        .load_or_fetch_reply_headers(&store, &online, account, id)
+        .await?;
+    assert_eq!(
+        headers.reply_to,
+        [("reply@example.test".into(), "Reply Desk".into())]
+    );
+    assert_eq!(
+        headers.references,
+        ["root@example.test", "ancestor@example.test"]
+    );
+    assert_eq!(
+        cache
+            .load_or_fetch_reply_headers(&store, &offline, account, id)
+            .await?,
+        headers
+    );
+    assert_eq!(online.bodies.load(Ordering::Relaxed), 2);
+    assert_eq!(offline.bodies.load(Ordering::Relaxed), 1);
     Ok(())
 }
 

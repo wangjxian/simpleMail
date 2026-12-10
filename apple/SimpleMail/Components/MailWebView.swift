@@ -1,9 +1,15 @@
-import AppKit
 import SimpleMailCore
 import SwiftUI
 import WebKit
+#if os(macOS)
+import AppKit
+private typealias MailWebViewRepresentable = NSViewRepresentable
+#else
+import UIKit
+private typealias MailWebViewRepresentable = UIViewRepresentable
+#endif
 
-struct MailWebView: NSViewRepresentable {
+struct MailWebView: MailWebViewRepresentable {
     let engine: SimpleMailEngine
     let detail: FfiMessageDetail
     let showRemoteImages: Bool
@@ -14,20 +20,34 @@ struct MailWebView: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(engine: engine) }
 
-    func makeNSView(context: Context) -> WKWebView {
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+    func updateNSView(_ web: WKWebView, context: Context) { update(web, coordinator: context.coordinator) }
+    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) { dismantle(web, coordinator: coordinator) }
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+    func updateUIView(_ web: WKWebView, context: Context) { update(web, coordinator: context.coordinator) }
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) { dismantle(web, coordinator: coordinator) }
+    #endif
+
+    private func makeWebView(coordinator: Coordinator) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.setURLSchemeHandler(context.coordinator, forURLScheme: "sm-cid")
+        configuration.setURLSchemeHandler(coordinator, forURLScheme: "sm-cid")
         let web = WKWebView(frame: .zero, configuration: configuration)
+        #if os(macOS)
         web.setValue(false, forKey: "drawsBackground")
         web.useUnobscuredViewport()
-        web.navigationDelegate = context.coordinator
+        #else
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        #endif
+        web.navigationDelegate = coordinator
         return web
     }
 
-    func updateNSView(_ web: WKWebView, context: Context) {
-        let coordinator = context.coordinator
+    private func update(_ web: WKWebView, coordinator: Coordinator) {
         let summary = detail.summary
         let csp = showRemoteImages ? detail.cspAllowed : detail.cspBlocked
         coordinator.blocks = blocks
@@ -49,9 +69,17 @@ struct MailWebView: NSViewRepresentable {
             coordinator.appliedLightPaper = nil
             coordinator.navigation = nil
             let htmlClass = preferLightPaper ? "sm-light-paper" : ""
+            #if os(iOS)
+            let viewport = #"<meta name="viewport" content="width=device-width, initial-scale=1">"#
+            let platformStyle = "body { font: -apple-system-body; line-height: 1.55; padding: 12px 16px 24px; }"
+            #else
+            let viewport = ""
+            let platformStyle = ""
+            #endif
             coordinator.load("""
             <!doctype html><html class="\(htmlClass)"><head><meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="\(csp)">
+            \(viewport)
             <style>
             :root { color-scheme: light dark; }
             html, body {
@@ -92,6 +120,7 @@ struct MailWebView: NSViewRepresentable {
                 html:not(.sm-light-paper) blockquote { border-left-color: rgba(96, 165, 250, 0.45); color: rgba(229, 231, 235, 0.72); }
                 html:not(.sm-light-paper) hr { border-top-color: rgba(255, 255, 255, 0.12); }
             }
+            \(platformStyle)
             </style>
             </head><body>\(detail.html)</body></html>
             """, in: web, clearingWebsiteData: clearWebsiteData)
@@ -101,7 +130,7 @@ struct MailWebView: NSViewRepresentable {
         }
     }
 
-    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
+    private static func dismantle(_ web: WKWebView, coordinator: Coordinator) {
         coordinator.cancelLoads()
         coordinator.pendingHTML = nil
         coordinator.navigation = nil
@@ -154,7 +183,11 @@ struct MailWebView: NSViewRepresentable {
                 return .allow
             }
             if action.navigationType == .linkActivated, ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
+                #if os(macOS)
                 NSWorkspace.shared.open(url)
+                #else
+                await UIApplication.shared.open(url)
+                #endif
             }
             return .cancel
         }
@@ -255,6 +288,7 @@ struct MailWebView: NSViewRepresentable {
     }
 }
 
+#if os(macOS)
 @MainActor
 extension WKWebView {
     func useUnobscuredViewport() {
@@ -263,3 +297,4 @@ extension WKWebView {
         obscuredContentInsets = NSEdgeInsets()
     }
 }
+#endif

@@ -39,9 +39,9 @@ pub fn plain_subject(subject: &str) -> String {
         .replace(char::is_control, "")
 }
 pub use mime::{
-    BodyPart, BodySource, InlineResource, ParsedAttachment, ParsedMessage, attachment_bytes,
-    cid_key, decode_transfer, normalize_cid, parse_and_sanitize, parse_body, raw_part_index,
-    sanitize_filename,
+    BodyPart, BodySource, InlineResource, ParsedAttachment, ParsedMessage, ReplyHeaders,
+    attachment_bytes, cid_key, decode_transfer, normalize_cid, parse_and_sanitize, parse_body,
+    raw_part_index, sanitize_filename,
 };
 pub use translation::{
     BlockSegment, InlineTagSpec, RehydrateResult, TranslationBlock, rehydrate_plain_segments,

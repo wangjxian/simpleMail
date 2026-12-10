@@ -1,4 +1,3 @@
-import AppKit
 import AuthenticationServices
 import CryptoKit
 import Foundation
@@ -7,9 +6,9 @@ import Synchronization
 
 @MainActor
 final class OAuthSession: NSObject, ASWebAuthenticationPresentationContextProviding {
-    private let window: NSWindow
+    private let window: ASPresentationAnchor
 
-    init(window: NSWindow) { self.window = window }
+    init(window: ASPresentationAnchor) { self.window = window }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         window

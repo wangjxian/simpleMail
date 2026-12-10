@@ -4,6 +4,7 @@ import SwiftUI
 struct MainWorkspaceView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.openWindow) private var openWindow
+    @State private var restoringAccounts = false
 
     var body: some View {
         @Bindable var store = store
@@ -40,7 +41,7 @@ struct MainWorkspaceView: View {
         }
         .overlay {
             if store.needsOnboarding {
-                OnboardingOverlay { store.addAccount() }
+                OnboardingOverlay(onAddAccount: { store.addAccount() }, onRestore: { restoringAccounts = true })
             } else if let error = store.startupError {
                 MailEmptyState(
                     icon: "exclamationmark.triangle",
@@ -72,6 +73,11 @@ struct MainWorkspaceView: View {
                 .padding(.bottom, 16)
         }
         .sheet(isPresented: $store.accountSheet) { AddAccountSheet(account: store.editingAccount) }
+        .sheet(isPresented: $restoringAccounts) {
+            if let engine = store.engine {
+                AccountBackupView(engine: engine, canExport: false) { store.refresh() }
+            }
+        }
         .sheet(isPresented: Binding(get: { !store.snoozePickerMessageIDs.isEmpty },
                                     set: { if !$0 { store.snoozePickerMessageIDs = [] } })) {
             SnoozePickerView(messageIDs: store.snoozePickerMessageIDs)
@@ -141,6 +147,7 @@ private struct ToastOverlay: View {
 
 private struct OnboardingOverlay: View {
     let onAddAccount: () -> Void
+    let onRestore: () -> Void
 
     var body: some View {
         ZStack {
@@ -216,6 +223,7 @@ private struct OnboardingOverlay: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+                Button("从 iCloud Drive 或文件恢复账号", action: onRestore)
             }
             .frame(maxWidth: 480)
             .padding(32)

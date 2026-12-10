@@ -59,6 +59,7 @@ fn message_fixture(subject: &str, html: &str) -> StoreResult<(MailStore, i64, Ca
         subject: parsed.subject,
         from_name: parsed.from_name,
         from_addr: parsed.from_addr,
+        reply_headers: Some(parsed.reply_headers),
         html: parsed.html,
         plain_text: parsed.plain_text,
         snippet: parsed.snippet,

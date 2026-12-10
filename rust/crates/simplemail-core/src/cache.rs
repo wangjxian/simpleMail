@@ -14,7 +14,8 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use simplemail_mime::{
-    ParsedMessage, PrivacyReport, TranslationBlock, cid_key, parse_body, sanitize_filename,
+    ParsedMessage, PrivacyReport, ReplyHeaders, TranslationBlock, cid_key, parse_body,
+    sanitize_filename,
 };
 
 use crate::{
@@ -34,6 +35,8 @@ pub struct CachedBody {
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
+    #[serde(default)]
+    pub reply_headers: Option<ReplyHeaders>,
     pub html: String,
     #[serde(default)]
     pub prefers_light_paper: Option<bool>,
@@ -92,6 +95,32 @@ impl LocalCache {
         account_id: &str,
         message_id: i64,
     ) -> StoreResult<LoadedMessageBody> {
+        self.load_body(store, provider, account_id, message_id, false)
+            .await
+    }
+
+    pub async fn load_or_fetch_reply_headers(
+        &self,
+        store: &MailStore,
+        provider: &dyn MailProvider,
+        account_id: &str,
+        message_id: i64,
+    ) -> StoreResult<ReplyHeaders> {
+        self.load_body(store, provider, account_id, message_id, true)
+            .await?
+            .body
+            .reply_headers
+            .ok_or_else(|| "reply headers are unavailable".into())
+    }
+
+    async fn load_body(
+        &self,
+        store: &MailStore,
+        provider: &dyn MailProvider,
+        account_id: &str,
+        message_id: i64,
+        require_reply_headers: bool,
+    ) -> StoreResult<LoadedMessageBody> {
         let cache = self.clone();
         let worker_store = store.clone();
         let account = account_id.to_owned();
@@ -112,6 +141,9 @@ impl LocalCache {
                 .message_dir("bodies", &account, message_id)
                 .join("body.json");
             if let Some(body) = cache.cached_body(&message, &body_path)? {
+                if require_reply_headers && body.reply_headers.is_none() {
+                    return Ok(CacheLookup::Miss(location));
+                }
                 let attachments = worker_store.attachments(message_id)?;
                 return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(CacheLookup::Hit(
                     LoadedMessageBody { body, attachments },
@@ -140,7 +172,14 @@ impl LocalCache {
         let account = account_id.to_owned();
         tokio::task::spawn_blocking(move || {
             let parsed = parse_body(source);
-            cache.publish_body(&store, &account, message_id, &location, parsed)
+            cache.publish_body(
+                &store,
+                &account,
+                message_id,
+                &location,
+                parsed,
+                require_reply_headers,
+            )
         })
         .await?
     }
@@ -227,6 +266,7 @@ impl LocalCache {
         message_id: i64,
         location: &MessageLocation,
         parsed: ParsedMessage,
+        require_reply_headers: bool,
     ) -> StoreResult<LoadedMessageBody> {
         let _files = store
             .cache_files
@@ -242,7 +282,10 @@ impl LocalCache {
             snapshot.commit()?;
             message
         };
-        if let Some(body) = self.cached_body(&message, &body_path)? {
+        if let Some(body) = self
+            .cached_body(&message, &body_path)?
+            .filter(|body| !require_reply_headers || body.reply_headers.is_some())
+        {
             return Ok(LoadedMessageBody {
                 body,
                 attachments: store.attachments(message_id)?,
@@ -253,6 +296,7 @@ impl LocalCache {
             subject: parsed.subject,
             from_name: parsed.from_name,
             from_addr: parsed.from_addr,
+            reply_headers: Some(parsed.reply_headers),
             html: parsed.html,
             prefers_light_paper: Some(parsed.prefers_light_paper),
             paper_version: CURRENT_PAPER_VERSION,

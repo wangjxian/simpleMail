@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "SimpleMailCore",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS("26.0"), .iOS(.v18)],
     products: [.library(name: "SimpleMailCore", targets: ["SimpleMailCore"])],
     targets: [
         .binaryTarget(name: "SimpleMailCoreFFI", path: "SimpleMailCoreFFI.xcframework"),

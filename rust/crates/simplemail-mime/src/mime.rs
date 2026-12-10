@@ -8,6 +8,7 @@ use mail_parser::{
     },
     parsers::MessageStream,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -156,6 +157,10 @@ pub fn parse_body(source: BodySource) -> ParsedMessage {
                 subject,
                 from_name,
                 from_addr,
+                reply_headers: envelope
+                    .as_ref()
+                    .map(ReplyHeaders::from_message)
+                    .unwrap_or_default(),
                 html: body.html,
                 plain_text: body.plain,
                 inline_resources,
@@ -171,6 +176,7 @@ pub struct ParsedMessage {
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
+    pub reply_headers: ReplyHeaders,
     pub plain_text: String,
     pub snippet: String,
     pub html: String,
@@ -180,6 +186,43 @@ pub struct ParsedMessage {
     pub content_hash: String,
     pub inline_resources: Vec<InlineResource>,
     pub attachments: Vec<ParsedAttachment>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ReplyHeaders {
+    pub reply_to: Vec<(String, String)>,
+    pub references: Vec<String>,
+}
+
+impl ReplyHeaders {
+    fn from_message(message: &Message<'_>) -> Self {
+        let reply_to = message
+            .reply_to()
+            .into_iter()
+            .flat_map(|addresses| addresses.iter())
+            .filter_map(|address| {
+                Some((
+                    address.address()?.into(),
+                    address.name().unwrap_or_default().into(),
+                ))
+            })
+            .collect();
+        let references = if let Some(ids) = message.references().as_text_list() {
+            ids.iter().map(ToString::to_string).collect()
+        } else {
+            message
+                .references()
+                .as_text()
+                .or_else(|| message.in_reply_to().as_text())
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        };
+        Self {
+            reply_to,
+            references,
+        }
+    }
 }
 
 pub fn parse_and_sanitize(raw: &[u8]) -> ParsedMessage {
@@ -268,6 +311,10 @@ pub fn parse_and_sanitize(raw: &[u8]) -> ParsedMessage {
         subject,
         from_name,
         from_addr,
+        reply_headers: message
+            .as_ref()
+            .map(ReplyHeaders::from_message)
+            .unwrap_or_default(),
         plain_text,
         html,
         inline_resources,

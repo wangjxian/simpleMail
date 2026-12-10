@@ -9,7 +9,7 @@ use std::{
 const SHORT_ENGLISH: &str = "This is a sample email for testing.";
 
 #[derive(Clone, Default)]
-struct Bridge(Arc<Mutex<HashMap<String, String>>>);
+pub(crate) struct Bridge(pub(crate) Arc<Mutex<HashMap<String, String>>>);
 
 impl SystemProxyResolver for Bridge {
     fn resolve(&self, _: String) -> Result<ProxyOptions, MailError> {
@@ -59,20 +59,29 @@ impl AppleTranslatorBridge for Bridge {
     }
 }
 
-struct Fixture(PathBuf);
+pub(crate) struct Fixture(PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("simplemail-ffi-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         Self(dir)
     }
 
     async fn open(&self, bridge: &Bridge) -> Arc<SimpleMailEngine> {
+        self.open_with_secrets(bridge, Box::new(bridge.clone()))
+            .await
+    }
+
+    pub(crate) async fn open_with_secrets(
+        &self,
+        bridge: &Bridge,
+        secrets: Box<dyn SecretStore>,
+    ) -> Arc<SimpleMailEngine> {
         SimpleMailEngine::open(
             self.0.join("mail.db").to_str().unwrap().into(),
             self.0.join("cache").to_str().unwrap().into(),
             Box::new(bridge.clone()),
-            Box::new(bridge.clone()),
+            secrets,
             Arc::new(bridge.clone()),
             Box::new(bridge.clone()),
             Box::new(bridge.clone()),

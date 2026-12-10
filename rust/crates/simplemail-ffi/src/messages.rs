@@ -289,6 +289,13 @@ pub struct FfiMessageDetail {
 }
 
 #[derive(uniffi::Record)]
+pub struct FfiReplyContext {
+    pub to: Vec<FfiAddress>,
+    pub in_reply_to: Option<String>,
+    pub references_hdr: Option<String>,
+}
+
+#[derive(uniffi::Record)]
 pub struct FfiInlineAsset {
     pub mime_type: String,
     pub bytes: Vec<u8>,
@@ -896,6 +903,63 @@ impl SimpleMailEngine {
                     size: a.size,
                 })
                 .collect(),
+        })
+    }
+
+    pub async fn reply_context(
+        &self,
+        account_id: String,
+        message_id: i64,
+    ) -> Result<FfiReplyContext, MailError> {
+        use crate::core::compose::format_reply_message_ids;
+
+        let state = self.state()?;
+        let headers = state
+            .cache
+            .load_or_fetch_reply_headers(
+                &state.store,
+                &*state.tasks(&account_id)?.provider,
+                &account_id,
+                message_id,
+            )
+            .await
+            .map_err(failure)?;
+        let message = state
+            .store
+            .message_summary(message_id)
+            .map_err(failure)?
+            .filter(|message| message.account_id == account_id)
+            .ok_or_else(|| failure("Message no longer exists"))?;
+        let to = if headers.reply_to.is_empty() {
+            vec![FfiAddress {
+                email: message.from_addr.clone(),
+                name: message.from_name.clone(),
+            }]
+        } else {
+            headers
+                .reply_to
+                .into_iter()
+                .map(|(email, name)| FfiAddress { email, name })
+                .collect()
+        };
+        let in_reply_to = message
+            .rfc_message_id
+            .as_deref()
+            .filter(|id| id.split_ascii_whitespace().count() == 1)
+            .and_then(|id| format_reply_message_ids(id).ok());
+        let mut references = headers
+            .references
+            .iter()
+            .filter_map(|id| format_reply_message_ids(id).ok())
+            .collect::<Vec<_>>();
+        if let Some(parent) = &in_reply_to {
+            references.retain(|reference| reference != parent);
+            references.push(parent.clone());
+        }
+        Ok(FfiReplyContext {
+            to,
+            in_reply_to,
+            references_hdr: (!references.is_empty()).then(|| references.join(" ")),
         })
     }
 

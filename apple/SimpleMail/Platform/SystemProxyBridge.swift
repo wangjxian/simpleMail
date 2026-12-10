@@ -9,7 +9,11 @@ final class SystemProxyBridge: SystemProxyResolver {
             throw MailError.Failed(message: "无法读取系统代理")
         }
         let dictionary = settings as NSDictionary
+        #if os(macOS)
         let autoKeys = [kCFNetworkProxiesProxyAutoConfigEnable, kCFNetworkProxiesProxyAutoDiscoveryEnable]
+        #else
+        let autoKeys = [kCFNetworkProxiesProxyAutoConfigEnable]
+        #endif
         guard !autoKeys.contains(where: { (dictionary[$0] as? NSNumber)?.boolValue == true }) else {
             throw MailError.Failed(message: "不支持 PAC / 自动代理发现，请改用显式代理")
         }

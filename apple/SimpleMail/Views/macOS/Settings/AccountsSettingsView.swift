@@ -6,6 +6,7 @@ struct AccountsSettingsView: View {
     @State private var adding = false
     @State private var editing: FfiAccount?
     @State private var removing: FfiAccount?
+    @State private var backingUp = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -18,6 +19,7 @@ struct AccountsSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("账号备份") { backingUp = true }.disabled(store.engine == nil)
                 Button {
                     editing = nil
                     adding = true
@@ -59,6 +61,11 @@ struct AccountsSettingsView: View {
         }
         .background(MailTheme.Colors.surfaceCanvas)
         .sheet(isPresented: $adding) { AddAccountSheet(account: editing) }
+        .sheet(isPresented: $backingUp) {
+            if let engine = store.engine {
+                AccountBackupView(engine: engine, canExport: !store.accounts.isEmpty) { store.refresh() }
+            }
+        }
         .confirmationDialog(
             "移除本机邮箱账户？",
             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
@@ -178,6 +185,11 @@ struct AccountsSettingsView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(MailTheme.Colors.warning)
                         .lineLimit(2)
+                    Spacer()
+                    Button("重新授权") {
+                        editing = account
+                        adding = true
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
