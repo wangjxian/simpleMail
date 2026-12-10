@@ -42,7 +42,9 @@ type ImapSession = Session<TlsStream<TcpStream>>;
 
 const WORKER_IDLE: Duration = Duration::from_secs(15);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(1);
+const MOVE_DESTINATION_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_REJECTED: &str = "IMAP server rejected the command or mailbox";
+const FLAT_SNOOZED_FOLDER: &str = "SimpleMail Snoozed";
 
 struct Worker {
     session: ImapSession,
@@ -195,20 +197,7 @@ impl ImapProvider {
     ) -> ProviderResult<()> {
         let location = location.clone();
         self.with_session(|session| {
-            Box::pin(async move {
-                let uid = select_location(session, &location, true)
-                    .await?
-                    .ok_or_else(missing)?
-                    .uid;
-                let command = format!(
-                    "UID STORE {uid} {}FLAGS.SILENT ({flag})",
-                    if value { '+' } else { '-' }
-                );
-                session
-                    .run_command_and_check_ok(command)
-                    .await
-                    .map_err(protocol_error)
-            })
+            Box::pin(async move { set_flag(session, &location, flag, value).await })
         })
         .await
     }
@@ -330,10 +319,12 @@ fn folder_info(
         _ => None,
     });
     let snoozed_name = SNOOZED_FOLDER.replace('/', delimiter.unwrap_or("/"));
+    let is_flat_snoozed =
+        name == FLAT_SNOOZED_FOLDER && !delimiter.is_some_and(|delimiter| name.contains(delimiter));
     RemoteFolder {
         remote_name: name.into(),
         display_name,
-        role: if under_inbox(name, delimiter) == snoozed_name {
+        role: if under_inbox(name, delimiter) == snoozed_name || is_flat_snoozed {
             Some(FolderRole::Snoozed)
         } else {
             special.or(fallback)
@@ -349,7 +340,9 @@ fn under_inbox<'a>(name: &'a str, delimiter: Option<&str>) -> &'a str {
         .map_or(name, |(_, child)| child)
 }
 
-async fn list_folders(session: &mut ImapSession) -> ProviderResult<Vec<RemoteFolder>> {
+async fn list_folders<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+) -> ProviderResult<Vec<RemoteFolder>> {
     let caps = session.capabilities().await.map_err(protocol_error)?;
     if has(&caps, "SPECIAL-USE") {
         match list_mailboxes(session, "LIST \"\" \"*\" RETURN (SPECIAL-USE)").await {
@@ -359,6 +352,50 @@ async fn list_folders(session: &mut ImapSession) -> ProviderResult<Vec<RemoteFol
         }
     }
     list_mailboxes(session, "LIST \"\" \"*\"").await
+}
+
+fn preferred_snoozed_folder(folders: &[RemoteFolder]) -> Option<&RemoteFolder> {
+    folders
+        .iter()
+        .filter(|folder| folder.role == Some(FolderRole::Snoozed))
+        .min_by_key(|folder| {
+            let name = folder.remote_name.as_str();
+            (name == FLAT_SNOOZED_FOLDER, name)
+        })
+}
+
+async fn ensure_snoozed_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+) -> ProviderResult<RemoteFolder> {
+    let folders = list_folders(session).await?;
+    if let Some(folder) = preferred_snoozed_folder(&folders) {
+        return Ok(folder.clone());
+    }
+    let (nested, delimiter) =
+        simplemail_core::provider::imap_personal_folder_name(&folders, SNOOZED_FOLDER);
+    let mut name = nested.as_str();
+    loop {
+        let error = match session.create(name).await {
+            Ok(()) => return Ok(folder_info(name, Some(delimiter), &[])),
+            Err(error) => error,
+        };
+        // QQ reports an invalid parent when it rejects a nested CREATE.
+        let invalid_parent = matches!(&error, ImapError::No(message)
+            if message.to_ascii_lowercase().contains("invalid top folder"));
+        let error = protocol_error(error);
+        if !matches!(error, ProviderError::Permanent(_)) {
+            return Err(error);
+        }
+        // Another client may have created a snoozed mailbox since LIST.
+        if let Some(folder) = preferred_snoozed_folder(&list_folders(session).await?) {
+            return Ok(folder.clone());
+        }
+        if !invalid_parent || name == FLAT_SNOOZED_FOLDER || FLAT_SNOOZED_FOLDER.contains(delimiter)
+        {
+            return Err(error);
+        }
+        name = FLAT_SNOOZED_FOLDER;
+    }
 }
 
 async fn list_mailboxes<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -872,14 +909,17 @@ pub(super) async fn search_rfc_matches<T: AsyncRead + AsyncWrite + Unpin + Debug
     checked_fetch(
         session,
         &format!("UID FETCH {ids} (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"),
-        |uid, attrs| {
-            mail_parser::MessageParser::default()
-                .parse_headers(header(attrs)?)
-                .is_some_and(|parsed| parsed.message_id() == Some(rfc))
-                .then_some(uid)
-        },
+        |uid, attrs| message_id_matches(attrs, rfc).then_some(uid),
     )
     .await
+}
+
+fn message_id_matches(attrs: &[AttributeValue<'_>], rfc: &str) -> bool {
+    let rfc = rfc.trim_matches(['<', '>']);
+    !rfc.is_empty()
+        && header(attrs)
+            .and_then(|data| mail_parser::MessageParser::default().parse_headers(data))
+            .is_some_and(|parsed| parsed.message_id() == Some(rfc))
 }
 
 async fn search_rfc<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -898,6 +938,7 @@ struct SelectedMessage {
     is_read: bool,
     is_starred: bool,
     deleted: bool,
+    verified_stale_uid: bool,
 }
 
 impl SelectedMessage {
@@ -915,6 +956,7 @@ async fn select_location<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     location: &MessageLocation,
     writable: bool,
 ) -> ProviderResult<Option<SelectedMessage>> {
+    let mut unverified = false;
     for loc in &location.locations {
         let selected = if writable {
             session.select(&loc.folder).await
@@ -927,23 +969,50 @@ async fn select_location<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             Err(ProviderError::MailboxUnavailable(_)) => return Err(missing()),
             Err(error) => return Err(error),
         };
-        let uid = if mailbox.uid_validity.is_some()
-            && mailbox.uid_validity == loc.uid_validity
+        let same_epoch = mailbox.uid_validity.is_some() && mailbox.uid_validity == loc.uid_validity;
+        let stale_uid = mailbox.uid_validity.is_some()
+            && loc.uid_validity.is_some()
             && loc.uid.is_some()
-        {
-            loc.uid
+            && !same_epoch;
+        unverified |= stale_uid;
+        let (uid, verify_id) = if same_epoch && loc.uid.is_some() {
+            (loc.uid, None)
         } else if let Some(rfc) = &location.rfc_message_id {
-            search_rfc(session, rfc).await?
+            let matches = match search_rfc_matches(session, rfc).await {
+                Err(ProviderError::Permanent(_)) if writable && stale_uid => continue,
+                result => result?,
+            };
+            match matches.as_slice() {
+                [uid] => (Some(*uid), None),
+                // Some servers miss exact Message-IDs in SEARCH. The stale UID is only a read hint.
+                [] if stale_uid => (loc.uid, Some(rfc.as_str())),
+                _ => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         if let Some(uid) = uid {
-            let mut messages = checked_fetch(
+            let attributes = if verify_id.is_some() {
+                "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+            } else {
+                "(UID FLAGS)"
+            };
+            let mut messages = match checked_fetch(
                 session,
-                &format!("UID FETCH {uid} (UID FLAGS)"),
-                |found, attrs| (found == uid).then(|| flags(attrs)).flatten(),
+                &format!("UID FETCH {uid} {attributes}"),
+                |found, attrs| {
+                    if found == uid && verify_id.is_none_or(|rfc| message_id_matches(attrs, rfc)) {
+                        flags(attrs)
+                    } else {
+                        None
+                    }
+                },
             )
-            .await?;
+            .await
+            {
+                Err(ProviderError::Permanent(_)) if writable && stale_uid => continue,
+                result => result?,
+            };
             if let Some((is_read, is_starred, deleted)) = messages.pop() {
                 return Ok(Some(SelectedMessage {
                     location: RemoteLocation {
@@ -955,11 +1024,38 @@ async fn select_location<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     is_read,
                     is_starred,
                     deleted,
+                    verified_stale_uid: verify_id.is_some(),
                 }));
             }
         }
     }
-    Ok(None)
+    if writable && unverified {
+        Err(ProviderError::Transient(
+            "IMAP message could not be verified after UIDVALIDITY changed".into(),
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn set_flag<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    location: &MessageLocation,
+    flag: &str,
+    value: bool,
+) -> ProviderResult<()> {
+    let uid = select_location(session, location, true)
+        .await?
+        .ok_or_else(missing)?
+        .uid;
+    let command = format!(
+        "UID STORE {uid} {}FLAGS.SILENT ({flag})",
+        if value { '+' } else { '-' }
+    );
+    session
+        .run_command_and_check_ok(command)
+        .await
+        .map_err(protocol_error)
 }
 
 fn single_uid(set: &[UidSetMember]) -> Option<u32> {
@@ -970,6 +1066,13 @@ fn single_uid(set: &[UidSetMember]) -> Option<u32> {
     }
 }
 
+fn unresolved_move() -> MoveOutcome {
+    MoveOutcome {
+        needs_relocate: true,
+        ..Default::default()
+    }
+}
+
 async fn copy_or_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     uid: u32,
@@ -977,10 +1080,7 @@ async fn copy_or_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     command: &str,
 ) -> ProviderResult<MoveOutcome> {
     let command = format!("UID {command} {uid} {}", quoted(folder)?);
-    let mut result = MoveOutcome {
-        needs_relocate: true,
-        ..Default::default()
-    };
+    let mut result = unresolved_move();
     read_command(session, &command, None, |response| {
         let code = match response {
             Response::Data {
@@ -1009,6 +1109,49 @@ async fn copy_or_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(result)
 }
 
+async fn confirm_move_destination<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    folder: &str,
+    uid: u32,
+    reported_validity: Option<u32>,
+    rfc: Option<&str>,
+) -> ProviderResult<MoveOutcome> {
+    let mailbox = session.examine(folder).await.map_err(protocol_error)?;
+    let Some(actual_validity) = mailbox.uid_validity else {
+        return Ok(unresolved_move());
+    };
+    if Some(actual_validity) != reported_validity {
+        let Some(rfc) = rfc else {
+            return Ok(unresolved_move());
+        };
+        // A MOVE reply can echo the source epoch. Check its target UID without changing the message.
+        let verified = checked_fetch(
+            session,
+            &format!("UID FETCH {uid} (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"),
+            |found, attrs| (found == uid && message_id_matches(attrs, rfc)).then_some(()),
+        )
+        .await?;
+        if verified.is_empty() {
+            return Ok(unresolved_move());
+        }
+    }
+    Ok(MoveOutcome {
+        new_uid: Some(uid),
+        uid_validity: Some(actual_validity),
+        needs_relocate: false,
+    })
+}
+
+async fn confirmed_move_or_relocate(
+    probe: impl std::future::Future<Output = ProviderResult<MoveOutcome>>,
+) -> MoveOutcome {
+    // The mutation has already succeeded. Only the cache hint depends on this probe.
+    match timeout(MOVE_DESTINATION_TIMEOUT, probe).await {
+        Ok(Ok(outcome)) => outcome,
+        _ => unresolved_move(),
+    }
+}
+
 async fn uid_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<T>,
     location: &MessageLocation,
@@ -1016,7 +1159,7 @@ async fn uid_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     disable_uidplus: bool,
     disable_move: bool,
     fallback_moves: &Mutex<()>,
-) -> ProviderResult<MoveOutcome> {
+) -> ProviderResult<(MoveOutcome, bool)> {
     let caps = session.capabilities().await.map_err(protocol_error)?;
     let uidplus = has(&caps, "UIDPLUS") && !disable_uidplus;
     let can_move = has(&caps, "MOVE") && !disable_move;
@@ -1032,11 +1175,14 @@ async fn uid_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             if let Some(rfc) = &location.rfc_message_id {
                 let mailbox = session.examine(folder).await.map_err(protocol_error)?;
                 if let Some(uid) = search_rfc(session, rfc).await? {
-                    return Ok(MoveOutcome {
-                        new_uid: Some(uid),
-                        uid_validity: mailbox.uid_validity,
-                        needs_relocate: false,
-                    });
+                    return Ok((
+                        MoveOutcome {
+                            new_uid: Some(uid),
+                            uid_validity: mailbox.uid_validity,
+                            needs_relocate: false,
+                        },
+                        false,
+                    ));
                 }
             }
             return Err(missing());
@@ -1066,6 +1212,10 @@ async fn uid_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     uid_validity: mailbox.uid_validity,
                     needs_relocate: false,
                 });
+            } else if selected.verified_stale_uid {
+                return Err(ProviderError::Transient(
+                    "IMAP destination could not be verified after a possible partial move".into(),
+                ));
             }
             let source = session
                 .select(&selected.location.folder)
@@ -1097,14 +1247,7 @@ async fn uid_move<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             .map_err(protocol_error)?;
         outcome
     };
-    Ok(if uidplus {
-        outcome
-    } else {
-        MoveOutcome {
-            needs_relocate: true,
-            ..Default::default()
-        }
-    })
+    Ok((if uidplus { outcome } else { unresolved_move() }, can_move))
 }
 
 async fn idle<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -1336,19 +1479,41 @@ impl MailProvider for ImapProvider {
         let folder = folder.to_owned();
         let (disable_uidplus, disable_move) = (self.disable_uidplus, self.disable_move);
         let fallback_moves = self.fallback_moves.clone();
-        Box::pin(self.with_session(move |session| {
-            Box::pin(async move {
-                uid_move(
-                    session,
-                    &loc,
-                    &folder,
-                    disable_uidplus,
-                    disable_move,
-                    &fallback_moves,
-                )
-                .await
-            })
-        }))
+        Box::pin(async move {
+            let target = folder.clone();
+            let rfc = loc.rfc_message_id.clone();
+            let (outcome, native_move) = self
+                .with_session(move |session| {
+                    Box::pin(async move {
+                        uid_move(
+                            session,
+                            &loc,
+                            &target,
+                            disable_uidplus,
+                            disable_move,
+                            &fallback_moves,
+                        )
+                        .await
+                    })
+                })
+                .await?;
+            let Some(uid) = outcome.new_uid.filter(|_| native_move) else {
+                return Ok(outcome);
+            };
+            let probe = self.with_session(move |session| {
+                Box::pin(async move {
+                    confirm_move_destination(
+                        session,
+                        &folder,
+                        uid,
+                        outcome.uid_validity,
+                        rfc.as_deref(),
+                    )
+                    .await
+                })
+            });
+            Ok(confirmed_move_or_relocate(probe).await)
+        })
     }
 
     fn fetch_message_state<'a>(
@@ -1478,29 +1643,7 @@ impl MailProvider for ImapProvider {
     }
 
     fn ensure_snoozed_folder(&self) -> ProviderFuture<'_, RemoteFolder> {
-        Box::pin(self.with_session(|session| {
-            Box::pin(async move {
-                let folders = list_folders(session).await?;
-                let is_snoozed = |folder: &RemoteFolder| folder.role == Some(FolderRole::Snoozed);
-                if let Some(folder) = folders.iter().find(|folder| is_snoozed(folder)) {
-                    return Ok(folder.clone());
-                }
-                let (name, delimiter) =
-                    simplemail_core::provider::imap_personal_folder_name(&folders, SNOOZED_FOLDER);
-                match session.create(&name).await.map_err(protocol_error) {
-                    Ok(()) => Ok(folder_info(&name, Some(delimiter), &[])),
-                    Err(error @ ProviderError::Permanent(_)) => {
-                        // A second client may have created the mailbox after LIST.
-                        list_folders(session)
-                            .await?
-                            .into_iter()
-                            .find(is_snoozed)
-                            .ok_or(error)
-                    }
-                    Err(error) => Err(error),
-                }
-            })
-        }))
+        Box::pin(self.with_session(|session| Box::pin(ensure_snoozed_folder(session))))
     }
 
     fn fetch_raw_message<'a>(&'a self, loc: &'a MessageLocation) -> ProviderFuture<'a, Vec<u8>> {
@@ -1748,6 +1891,43 @@ mod tests {
         );
         assert_eq!(folders[3].role, Some(FolderRole::Snoozed));
         server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snoozed_falls_back_after_nested_create_rejection() -> crate::Result<()> {
+        let list = |response: &str| ("LIST \"\" \"*\"".into(), response.to_owned());
+        let inbox = "* LIST () \"/\" \"INBOX\"\r\n";
+        let flat = format!("{inbox}* LIST () \"/\" \"SimpleMail Snoozed\"\r\n");
+        let both = format!("{flat}* LIST () \"/\" \"SimpleMail/Snoozed\"\r\n");
+        for create_reply in ["", "tagged: NO [ALREADYEXISTS] Mailbox already exists"] {
+            let mut script = vec![
+                condstore(),
+                list(inbox),
+                (
+                    "CREATE \"SimpleMail/Snoozed\"".into(),
+                    concat!(
+                        "tagged: NO [CANNOT] Invalid top folder. Only root or the personal ",
+                        "folder (\"<personal-folder>\") can contain subfolders"
+                    )
+                    .into(),
+                ),
+                condstore(),
+                list(inbox),
+                ("CREATE \"SimpleMail Snoozed\"".into(), create_reply.into()),
+            ];
+            if !create_reply.is_empty() {
+                script.extend([condstore(), list(&flat)]);
+            }
+            script.extend([condstore(), list(&flat), condstore(), list(&both)]);
+            let (mut session, server) = scripted(script).await;
+            for name in ["SimpleMail Snoozed", "SimpleMail Snoozed", SNOOZED_FOLDER] {
+                let folder = ensure_snoozed_folder(&mut session).await?;
+                assert_eq!(folder.remote_name, name);
+                assert_eq!(folder.role, Some(FolderRole::Snoozed));
+            }
+            server.await?;
+        }
         Ok(())
     }
 
@@ -2168,7 +2348,7 @@ mod tests {
                     uid: Some(7),
                 }],
             };
-            let outcome = timeout(
+            let (outcome, native) = timeout(
                 Duration::from_secs(2),
                 uid_move(
                     &mut client,
@@ -2181,9 +2361,338 @@ mod tests {
             )
             .await??;
             server.await?;
+            assert!(native);
             assert_eq!(outcome.new_uid, (!disabled).then_some(42));
             assert_eq!(outcome.uid_validity, (!disabled).then_some(5));
             assert_eq!(outcome.needs_relocate, disabled);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queue_snoozes_and_wakes_without_sync_when_move_reports_the_source_epoch()
+    -> crate::Result<()> {
+        use simplemail_core::{
+            queue::QueueProcessor,
+            store::{Account, MailStore},
+        };
+
+        struct ScriptedProvider(Mutex<Session<DuplexStream>>);
+
+        impl MailProvider for ScriptedProvider {
+            fn list_folders(&self) -> ProviderFuture<'_, Vec<RemoteFolder>> {
+                unreachable!("the queue can finish before folder sync")
+            }
+
+            fn set_starred<'a>(
+                &'a self,
+                _: &'a MessageLocation,
+                _: bool,
+            ) -> ProviderFuture<'a, ()> {
+                unreachable!("the queue only changes the read flag")
+            }
+
+            fn fetch_message_state<'a>(
+                &'a self,
+                _: &'a MessageLocation,
+            ) -> ProviderFuture<'a, Option<RemoteMessageState>> {
+                unreachable!("the queue has a verified destination")
+            }
+
+            fn ensure_snoozed_folder(&self) -> ProviderFuture<'_, RemoteFolder> {
+                Box::pin(async { Ok(folder_info(FLAT_SNOOZED_FOLDER, Some("/"), &[])) })
+            }
+
+            fn set_read<'a>(
+                &'a self,
+                loc: &'a MessageLocation,
+                value: bool,
+            ) -> ProviderFuture<'a, ()> {
+                Box::pin(
+                    async move { set_flag(&mut *self.0.lock().await, loc, "\\Seen", value).await },
+                )
+            }
+
+            fn move_message<'a>(
+                &'a self,
+                loc: &'a MessageLocation,
+                target: &'a str,
+            ) -> ProviderFuture<'a, MoveOutcome> {
+                Box::pin(async move {
+                    let mut session = self.0.lock().await;
+                    let (receipt, native) =
+                        uid_move(&mut *session, loc, target, false, false, &Mutex::new(())).await?;
+                    assert!(native);
+                    Ok(confirmed_move_or_relocate(confirm_move_destination(
+                        &mut *session,
+                        target,
+                        receipt.new_uid.unwrap(),
+                        receipt.uid_validity,
+                        loc.rfc_message_id.as_deref(),
+                    ))
+                    .await)
+                })
+            }
+        }
+
+        let caps = || {
+            (
+                "CAPABILITY".into(),
+                "* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n".into(),
+            )
+        };
+        let mailbox = |epoch| format!("* 1 EXISTS\r\n* OK [UIDVALIDITY {epoch}] valid\r\n");
+        let header = |uid| {
+            let data = "Message-ID: <move@example.test>\r\n\r\n";
+            format!(
+                "* 1 FETCH (UID {uid} BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{data})\r\n",
+                data.len()
+            )
+        };
+        let (session, server) = scripted(vec![
+            caps(),
+            ("SELECT \"INBOX\"".into(), mailbox(1391658972)),
+            (
+                "UID FETCH 1685 (UID FLAGS)".into(),
+                "* 1 FETCH (UID 1685 FLAGS (\\Seen))\r\n".into(),
+            ),
+            (
+                "UID MOVE 1685 \"SimpleMail Snoozed\"".into(),
+                "* OK [COPYUID 1391658972 1685 7] moved\r\n".into(),
+            ),
+            ("EXAMINE \"SimpleMail Snoozed\"".into(), mailbox(1796875611)),
+            (
+                "UID FETCH 7 (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into(),
+                header(7),
+            ),
+            ("SELECT \"SimpleMail Snoozed\"".into(), mailbox(1796875611)),
+            (
+                "UID FETCH 7 (UID FLAGS)".into(),
+                "* 1 FETCH (UID 7 FLAGS (\\Seen))\r\n".into(),
+            ),
+            ("UID STORE 7 -FLAGS.SILENT (\\Seen)".into(), String::new()),
+            caps(),
+            ("SELECT \"SimpleMail Snoozed\"".into(), mailbox(1796875611)),
+            (
+                "UID FETCH 7 (UID FLAGS)".into(),
+                "* 1 FETCH (UID 7 FLAGS ())\r\n".into(),
+            ),
+            (
+                "UID MOVE 7 \"INBOX\"".into(),
+                "* OK [COPYUID 1796875611 7 1686] moved\r\n".into(),
+            ),
+            ("EXAMINE \"INBOX\"".into(), mailbox(1391658972)),
+            (
+                "UID FETCH 1686 (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into(),
+                header(1686),
+            ),
+        ])
+        .await;
+        let store = Arc::new(MailStore::open_in_memory()?);
+        store.insert_account(&Account {
+            id: "qq-test".into(),
+            email: "qq@example.test".into(),
+            transport: "imap".into(),
+            keychain_ref: "test:qq-move".into(),
+            ..Default::default()
+        })?;
+        let inbox = store.upsert_folder("qq-test", &folder_info("INBOX", Some("/"), &[]))?;
+        let snoozed =
+            store.upsert_folder("qq-test", &folder_info(FLAT_SNOOZED_FOLDER, Some("/"), &[]))?;
+        for (id, validity) in [(inbox, 1391658972), (snoozed, 1796875611)] {
+            store.update_imap_cursor(
+                id,
+                ImapCursor {
+                    uid_validity: Some(validity),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let id = store.upsert_imap_message(
+            inbox,
+            1685,
+            &MessageMetadata {
+                rfc_message_id: Some("move@example.test".into()),
+                is_read: true,
+                ..Default::default()
+            },
+        )?;
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let queue = QueueProcessor::new(
+            store.clone(),
+            Arc::new(ScriptedProvider(Mutex::new(session))),
+            Arc::new(events),
+            "qq-test".into(),
+        )?;
+        let expires = std::time::UNIX_EPOCH.elapsed()?.as_secs() as i64 + 60;
+        queue.snooze_message(id, expires)?;
+        timeout(Duration::from_secs(2), queue.drain()).await??;
+        let (_, locations) = store.message_detail(id)?.unwrap();
+        assert_eq!(
+            locations,
+            [RemoteLocation {
+                folder: FLAT_SNOOZED_FOLDER.into(),
+                uid_validity: Some(1796875611),
+                uid: Some(7),
+            }]
+        );
+        assert!(store.pending_ops("qq-test")?.is_empty());
+
+        queue.unsnooze_message(id, true)?;
+        timeout(Duration::from_secs(2), queue.drain()).await??;
+        let (message, locations) = store.message_detail(id)?.unwrap();
+        assert!(!message.is_read);
+        assert_eq!(
+            locations,
+            [RemoteLocation {
+                folder: "INBOX".into(),
+                uid_validity: Some(1391658972),
+                uid: Some(1686),
+            }]
+        );
+        assert!(store.pending_ops("qq-test")?.is_empty());
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acknowledged_move_remains_successful_if_its_destination_cannot_be_verified()
+    -> crate::Result<()> {
+        let data = "Message-ID: <other-move@example.test>\r\n\r\n";
+        for examine in [
+            "* OK [UIDVALIDITY 1796875611] valid\r\n",
+            "tagged: NO unavailable",
+        ] {
+            let mut script = vec![("EXAMINE \"Target\"".into(), examine.into())];
+            if !examine.starts_with("tagged:") {
+                script.push((
+                    "UID FETCH 7 (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into(),
+                    format!(
+                        "* 1 FETCH (UID 7 BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{data})\r\n",
+                        data.len()
+                    ),
+                ));
+            }
+            script.push(("NOOP".into(), String::new()));
+            let (mut session, server) = scripted(script).await;
+            let result = confirmed_move_or_relocate(confirm_move_destination(
+                &mut session,
+                "Target",
+                7,
+                Some(1391658972),
+                Some("move@example.test"),
+            ))
+            .await;
+            assert_eq!(result, unresolved_move());
+            session.run_command_and_check_ok("NOOP").await?;
+            server.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsnooze_verifies_the_stale_uid_when_message_id_search_is_empty() -> crate::Result<()>
+    {
+        let location = MessageLocation {
+            gmail_id: None,
+            rfc_message_id: Some("wake@example.test".into()),
+            locations: vec![RemoteLocation {
+                folder: FLAT_SNOOZED_FOLDER.into(),
+                uid_validity: Some(1391658972),
+                uid: Some(2),
+            }],
+        };
+        for (found_uid, found_id, already_deleted) in [
+            (2, "wake@example.test", false),
+            (2, "other-wake@example.test", false),
+            (3, "wake@example.test", false),
+            (2, "wake@example.test", true),
+        ] {
+            let matches = found_uid == 2 && found_id == "wake@example.test";
+            let locate = |flags| {
+                let header = format!("Message-ID: <{found_id}>\r\n\r\n");
+                [
+                    (
+                        "SELECT \"SimpleMail Snoozed\"".into(),
+                        "* 2 EXISTS\r\n* OK [UIDVALIDITY 1796875611] valid\r\n".into(),
+                    ),
+                    (
+                        "UID SEARCH HEADER Message-ID \"wake@example.test\"".into(),
+                        "* SEARCH\r\n".into(),
+                    ),
+                    (
+                        "UID FETCH 2 (UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])".into(),
+                        format!(
+                            "* 2 FETCH (UID {found_uid} FLAGS ({flags}) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{header})\r\n",
+                            header.len()
+                        ),
+                    ),
+                ]
+            };
+            let mut script = Vec::from(locate("\\Seen"));
+            if matches {
+                script.push(("UID STORE 2 -FLAGS.SILENT (\\Seen)".into(), String::new()));
+            }
+            script.push((
+                "CAPABILITY".into(),
+                "* CAPABILITY IMAP4rev1 UIDPLUS\r\n".into(),
+            ));
+            script.extend(locate(if already_deleted { "\\Deleted" } else { "" }));
+            if already_deleted {
+                script.extend([
+                    (
+                        "EXAMINE \"INBOX\"".into(),
+                        "* OK [UIDVALIDITY 1391658972] valid\r\n".into(),
+                    ),
+                    (
+                        "UID SEARCH HEADER Message-ID \"wake@example.test\"".into(),
+                        "* SEARCH\r\n".into(),
+                    ),
+                ]);
+            } else if matches {
+                script.extend([
+                    (
+                        "UID COPY 2 \"INBOX\"".into(),
+                        "tagged: OK [COPYUID 1391658972 2 42] copied".into(),
+                    ),
+                    (
+                        "UID STORE 2 +FLAGS.SILENT (\\Deleted)".into(),
+                        String::new(),
+                    ),
+                    ("UID EXPUNGE 2".into(), String::new()),
+                ]);
+            }
+            script.push(("NOOP".into(), String::new()));
+            let (mut session, server) = scripted(script).await;
+            let read = set_flag(&mut session, &location, "\\Seen", false).await;
+            let moved = uid_move(
+                &mut session,
+                &location,
+                "INBOX",
+                false,
+                false,
+                &Mutex::new(()),
+            )
+            .await;
+            if matches {
+                read?;
+            } else {
+                assert!(matches!(read, Err(ProviderError::Transient(_))));
+            }
+            if matches && !already_deleted {
+                assert_eq!(
+                    moved?.0,
+                    MoveOutcome {
+                        new_uid: Some(42),
+                        uid_validity: Some(1391658972),
+                        needs_relocate: false,
+                    }
+                );
+            } else {
+                assert!(matches!(moved, Err(ProviderError::Transient(_))));
+            }
+            session.run_command_and_check_ok("NOOP").await?;
+            server.await?;
         }
         Ok(())
     }

@@ -354,8 +354,15 @@ struct Destinations {
 }
 
 impl Destinations {
-    fn resolve(db: &Connection, account: &str, op: Operation) -> StoreResult<Self> {
-        let snoozed = if op.changes_folder()
+    fn resolve(
+        db: &Connection,
+        account: &str,
+        op: Operation,
+        snooze_target: Option<i64>,
+    ) -> StoreResult<Self> {
+        let snoozed = if let Some(id) = snooze_target {
+            folder_by_id(db, id)?
+        } else if op.changes_folder()
             || matches!(op, Operation::Snooze { .. } | Operation::Unsnooze { .. })
         {
             folder_by_role(db, account, FolderRole::Snoozed)?
@@ -399,7 +406,7 @@ fn project(
         ) {
             continue;
         }
-        let destination = Destinations::resolve(db, &message.account_id, entry.op.operation)?;
+        let destination = Destinations::resolve(db, &message.account_id, entry.op.operation, None)?;
         predict(
             &mut remote,
             message.gmail_id.is_some(),
@@ -958,15 +965,19 @@ impl QueueProcessor {
                     }
                 })?;
         }
-        if matches!(op, Operation::Snooze { .. }) {
+        let snooze_target = if matches!(op, Operation::Snooze { .. }) {
             let folder = self.provider.ensure_snoozed_folder().await?;
-            self.store
-                .upsert_folder(&self.account_id, &folder)
-                .map_err(store_error)?;
-        }
+            Some(
+                self.store
+                    .upsert_folder(&self.account_id, &folder)
+                    .map_err(store_error)?,
+            )
+        } else {
+            None
+        };
         let destinations = {
             let db = self.store.read_db().map_err(store_error)?;
-            Destinations::resolve(&db, &self.account_id, op).map_err(store_error)?
+            Destinations::resolve(&db, &self.account_id, op, snooze_target).map_err(store_error)?
         };
         let name = destinations.target.as_ref().map(|f| f.remote_name.as_str());
         if op.target().is_some() && name.is_none() {
@@ -1619,6 +1630,25 @@ mod tests {
                     .any(|e| matches!(e, MailEvent::NewMessages { .. }))
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn snooze_uses_the_provider_selected_folder() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        f.server.online.store(true, Ordering::Relaxed);
+        f.store.upsert_folder(
+            "a",
+            &remote("SimpleMail Snoozed", Some(FolderRole::Snoozed)),
+        )?;
+        let id = f.message(1, true)?;
+        f.queue.snooze_message(id, now() + 60)?;
+        f.queue.drain().await?;
+        assert_eq!(
+            f.store.message_detail(id)?.unwrap().1[0].folder,
+            crate::provider::SNOOZED_FOLDER
+        );
+        assert!(f.store.pending_ops("a")?.is_empty());
         Ok(())
     }
 
