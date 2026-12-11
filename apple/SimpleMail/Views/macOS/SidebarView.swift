@@ -70,7 +70,6 @@ struct SidebarView: View {
     @Environment(AppStore.self) private var store
     @State private var newFolderAccount: String?
     @State private var folderName = ""
-    @State private var folderToEmpty: FfiFolder?
     @State private var dropTargetedFolderID: Int64?
     @State private var settingsHovered = false
     @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
@@ -110,6 +109,11 @@ struct SidebarView: View {
                             target: target,
                             countLabel: entry.key == "snoozed" ? "共" : entry.key == "drafts" ? "草稿" : entry.key == "outbox" ? "发件箱邮件" : "未读邮件"
                         )
+                        .contextMenu {
+                            if entry.key == "trash" {
+                                emptyFolderButton("清空已删除邮件", target: target)
+                            }
+                        }
                     }
                 } header: {
                     Text("所有账户")
@@ -142,16 +146,6 @@ struct SidebarView: View {
                 store.perform { _ = try await store.engine?.createFolder(accountId: id, name: name) }
             }
             Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog(
-            "永久清空文件夹？",
-            isPresented: Binding(get: { folderToEmpty != nil }, set: { if !$0 { folderToEmpty = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("清空文件夹", role: .destructive) {
-                guard let folder = folderToEmpty else { return }
-                store.perform { try await store.engine?.emptyFolder(folderId: folder.id) }
-            }
         }
     }
 
@@ -423,7 +417,7 @@ struct SidebarView: View {
             }
             if folder.role == "trash" || folder.role == "junk" {
                 Divider()
-                Button("清空此文件夹", systemImage: "trash", role: .destructive) { folderToEmpty = folder }
+                emptyFolderButton("清空此文件夹", target: target)
             }
         }
         .dropDestination(for: MessageDrag.self, action: { drops, _ in
@@ -433,6 +427,11 @@ struct SidebarView: View {
         }, isTargeted: { targeted in
             dropTargetedFolderID = targeted ? folder.id : (dropTargetedFolderID == folder.id ? nil : dropTargetedFolderID)
         })
+    }
+
+    private func emptyFolderButton(_ title: String, target: Mailbox) -> some View {
+        Button(title, systemImage: "trash", role: .destructive) { store.requestEmptyFolder(target) }
+            .disabled(store.engine == nil || store.isEmptyingFolders)
     }
 
     @ViewBuilder

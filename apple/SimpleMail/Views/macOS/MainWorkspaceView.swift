@@ -85,6 +85,14 @@ struct MainWorkspaceView: View {
         } message: { prompt in
             Text("「\(prompt.accountLabel)」没有存档文件夹。请选择如何处理此账户的存档操作。")
         }
+        .alert("永久清空文件夹？", isPresented: Binding(get: { store.pendingEmptyFolderPrompt != nil }, set: {
+            if !$0 { store.pendingEmptyFolderPrompt = nil }
+        }), presenting: store.pendingEmptyFolderPrompt) { prompt in
+            Button("清空文件夹", role: .destructive) { store.emptyFolders(prompt) }
+            Button("取消", role: .cancel) {}
+        } message: { prompt in
+            Text("将永久删除\(prompt.scope)中的所有邮件。此操作无法撤销。")
+        }
         .onAppear { Task { @MainActor in store.restoreFromTrayBackgroundMode() } }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             store.rebuildDateSections()
