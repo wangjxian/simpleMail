@@ -42,7 +42,7 @@ struct Data {
     transient_metadata: bool,
     expired_metadata_auth: bool,
     bad_metadata: bool,
-    fail_next_modify: bool,
+    next_modify_error: Option<u16>,
     modify_calls: usize,
     modify_requests: Vec<Value>,
     label_requests: Vec<Value>,
@@ -518,10 +518,20 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             let (status, body) = metadata(data, path.trim_start_matches("messages/"));
             reply(status, body)
         }
+        ("POST", path) if path.ends_with("/untrash") => {
+            let id = path.split('/').nth(1).unwrap();
+            let Some(labels) = data.messages.get_mut(id) else {
+                return reply(404, json!({"error":"gone"}));
+            };
+            if !labels.remove("TRASH") {
+                return reply(400, json!({"error":"already out of Trash"}));
+            }
+            reply(200, json!({"id":id,"labelIds":labels}))
+        }
         ("POST", path) if path.ends_with("/modify") => {
             data.modify_calls += 1;
-            if std::mem::take(&mut data.fail_next_modify) {
-                return reply(404, json!({"error":"label no longer available"}));
+            if let Some(status) = data.next_modify_error.take() {
+                return reply(status, json!({"error":"fixture modify failure"}));
             }
             let id = path.split('/').nth(1).unwrap();
             let Some(labels) = data.messages.get_mut(id) else {
@@ -735,6 +745,62 @@ async fn gmail_loads_body_and_inline_cid_before_requesting_a_native_attachment()
 
 fn store() -> Result<Arc<MailStore>> {
     gmail_store(MailStore::open_in_memory()?)
+}
+
+#[tokio::test]
+async fn restores_gmail_trash_to_inbox_without_removing_custom_labels() -> Result<()> {
+    let mock = Mock::new(Data {
+        messages: HashMap::from([(
+            "restore-fixture".into(),
+            Labels::from(["TRASH".into(), "Label_test".into(), "UNREAD".into()]),
+        )]),
+        ..Default::default()
+    })
+    .await?;
+    let gmail = Arc::new(mock.gmail("fixture")?);
+    let store = store()?;
+    let custom = gmail
+        .remote_labels()
+        .await?
+        .into_iter()
+        .find(|folder| folder.remote_name == "Label_test")
+        .unwrap();
+    let custom_id = store.upsert_folder("gmail", &custom)?;
+    let (events, _) = broadcast::channel(32);
+    let events = Arc::new(events);
+    SyncCoordinator::new(store.clone(), events.clone())
+        .sync_account("gmail", &*gmail)
+        .await?;
+    let deleted = store.unified_messages(FolderRole::Trash, 10, 0)?[0].id;
+    let inbox = store.folder_by_role("gmail", FolderRole::Inbox)?.unwrap();
+    let queue = QueueProcessor::new(store.clone(), gmail, events, "gmail".into())?;
+    mock.data.lock().unwrap().next_modify_error = Some(503);
+    queue.enqueue_op(
+        deleted,
+        Operation::Move {
+            to_folder_id: inbox.id,
+        },
+    )?;
+    assert!(store.unified_messages(FolderRole::Trash, 10, 0)?.is_empty());
+    assert_eq!(store.messages_in_folder(custom_id, 10, 0)?[0].id, deleted);
+    queue.drain().await?;
+    assert_eq!(store.pending_ops("gmail")?[0].retry_count, 1);
+    queue.on_network_online()?;
+    queue.drain().await?;
+
+    assert!(store.pending_ops("gmail")?.is_empty());
+    assert!(store.unified_messages(FolderRole::Trash, 10, 0)?.is_empty());
+    assert_eq!(store.messages_in_folder(inbox.id, 10, 0)?[0].id, deleted);
+    let state = mock.data.lock().unwrap();
+    assert_eq!(
+        state.messages["restore-fixture"],
+        Labels::from(["INBOX".into(), "Label_test".into(), "UNREAD".into()])
+    );
+    assert_eq!(
+        state.modify_requests,
+        [json!({"addLabelIds":["INBOX"],"removeLabelIds":[]})]
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1059,7 +1125,7 @@ async fn gmail_permanent_write_error_refreshes_live_message_then_replays_remaini
     let inbox = store.folder_by_role("gmail", FolderRole::Inbox)?.unwrap();
     let message_id = store.messages_in_folder(inbox.id, 1, 0)?[0].id;
     let queue = QueueProcessor::new(store.clone(), gmail, events, "gmail".into())?;
-    mock.data.lock().unwrap().fail_next_modify = true;
+    mock.data.lock().unwrap().next_modify_error = Some(404);
     queue.enqueue_op(message_id, Operation::MarkRead)?;
     queue.enqueue_op(message_id, Operation::Star)?;
     queue.drain().await?;

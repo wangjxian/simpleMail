@@ -550,26 +550,35 @@ pub(crate) fn backoff(base: Duration, max: Duration, failures: u32) -> Duration 
         .min(max)
 }
 
-pub fn gmail_move_source<'a>(labels: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+pub fn gmail_move_source<'a>(
+    labels: impl IntoIterator<Item = &'a str>,
+    destination: &str,
+) -> Option<&'a str> {
     let mut labels = labels.into_iter().filter(|label| {
-        !matches!(
-            *label,
-            GMAIL_ARCHIVE
-                | "UNREAD"
-                | "STARRED"
-                | "IMPORTANT"
-                | "SENT"
-                | "DRAFT"
-                | "CATEGORY_PERSONAL"
-                | "CATEGORY_SOCIAL"
-                | "CATEGORY_PROMOTIONS"
-                | "CATEGORY_UPDATES"
-                | "CATEGORY_FORUMS"
-        )
+        *label != destination
+            && !matches!(
+                *label,
+                GMAIL_ARCHIVE
+                    | "UNREAD"
+                    | "STARRED"
+                    | "IMPORTANT"
+                    | "SENT"
+                    | "DRAFT"
+                    | "CATEGORY_PERSONAL"
+                    | "CATEGORY_SOCIAL"
+                    | "CATEGORY_PROMOTIONS"
+                    | "CATEGORY_UPDATES"
+                    | "CATEGORY_FORUMS"
+            )
     });
     let first = labels.next()?;
-    if first == "INBOX" || labels.any(|label| label == "INBOX") {
-        Some("INBOX")
+    let preferred = if destination == "INBOX" {
+        "TRASH"
+    } else {
+        "INBOX"
+    };
+    if first == preferred || labels.any(|label| label == preferred) {
+        Some(preferred)
     } else {
         Some(first)
     }

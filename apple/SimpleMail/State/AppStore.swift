@@ -79,6 +79,7 @@ struct MessageDateSection {
 }
 
 typealias ArchivePrompt = (accountID: String, accountLabel: String, messageIDs: [Int64])
+typealias EmptyFolderPrompt = (folders: [FfiFolder], scope: String)
 
 private struct PendingRefreshFlags {
     var accounts = false
@@ -169,6 +170,9 @@ final class AppStore {
         }
     }
     private(set) var senderFilter: (email: String, name: String)?
+    var isViewingTrash: Bool {
+        mailbox.role == "trash" && senderFilter == nil && !showingSearchResults
+    }
     var groupedThreads: Bool { !showingSearchResults && groupsMailboxThreads }
     var showsAccountBadges: Bool {
         mailbox.showsAccountBadges || senderFilter != nil || (showingSearchResults && !searchCurrentAccountOnly)
@@ -209,6 +213,8 @@ final class AppStore {
     var selectedMessages: [FfiMessageSummary] { visibleMessages.filter { selection.contains($0.id) } }
     var snoozePickerMessageIDs: [Int64] = []
     var pendingArchivePrompt: ArchivePrompt?
+    var pendingEmptyFolderPrompt: EmptyFolderPrompt?
+    private(set) var isEmptyingFolders = false
     private(set) var selection: Set<Int64> = []
     private(set) var selectedAccountID: String?
     private(set) var detail: FfiMessageDetail?
@@ -957,10 +963,56 @@ final class AppStore {
     }
 
     func trash(ids: [Int64]) {
-        guard !ids.isEmpty, let engine else { return }
+        guard !isViewingTrash, !ids.isEmpty, let engine else { return }
         run {
             try engine.trashMessages(messageIds: ids)
             removeFromSearch(ids)
+        }
+    }
+
+    func requestEmptyFolder(_ target: Mailbox) {
+        guard engine != nil, !isEmptyingFolders else { return }
+        switch target {
+        case .unified("trash"):
+            let trashFolders = accounts.flatMap { account in
+                folders[account.id, default: []].filter { $0.role == "trash" }
+            }
+            guard !trashFolders.isEmpty else {
+                showToast("尚未找到已删除邮件文件夹")
+                return
+            }
+            pendingEmptyFolderPrompt = (trashFolders, "所有账户的「已删除邮件」")
+        case let .folder(id, accountID, _):
+            guard let folder = folders[accountID]?.first(where: { $0.id == id }),
+                  folder.role == "trash" || folder.role == "junk" else { return }
+            let name = Mailbox.folderTitle(folder, accounts: accounts)
+            let accountName = accountNames[accountID] ?? accountID
+            pendingEmptyFolderPrompt = ([folder], "「\(accountName)」的「\(name)」")
+        default:
+            break
+        }
+    }
+
+    func emptyFolders(_ prompt: EmptyFolderPrompt) {
+        guard let engine, !isEmptyingFolders else { return }
+        isEmptyingFolders = true
+        perform {
+            var failures: [String] = []
+            for folder in prompt.folders {
+                do {
+                    try await engine.emptyFolder(folderId: folder.id)
+                } catch {
+                    let account = self.accountNames[folder.accountId] ?? folder.accountId
+                    failures.append("「\(account)」清空失败（\(message(for: error))）")
+                }
+            }
+            self.isEmptyingFolders = false
+            self.refresh()
+            if !self.showingSearchResults, self.senderFilter == nil,
+               self.mailbox.role == "trash" || self.mailbox.role == "junk" {
+                self.choose(self.selection.intersection(self.messages.map(\.id)))
+            }
+            self.showToast(failures.isEmpty ? "已清空\(prompt.scope)" : failures.joined(separator: "\n"))
         }
     }
 
@@ -975,6 +1027,24 @@ final class AppStore {
             showToast(message(for: error))
             return false
         }
+    }
+
+    func restoreToInbox(_ messages: [FfiMessageSummary]) {
+        guard isViewingTrash, !isEmptyingFolders else { return }
+        var moved: Set<Int64> = []
+        for (accountID, rows) in Dictionary(grouping: messages, by: \.accountId) {
+            guard let inbox = folders[accountID]?.first(where: { $0.role == "inbox" }) else {
+                let name = accountNames[accountID] ?? accountID
+                showToast("找不到「\(name)」的收件箱")
+                continue
+            }
+            withListActionIDs(rows) { ids in
+                if move(ids: ids, to: inbox.id) { moved.formUnion(ids) }
+            }
+        }
+        guard !moved.isEmpty else { return }
+        refreshList()
+        choose(selection.subtracting(moved))
     }
 
     func confirmCreateArchiveFolder(_ prompt: ArchivePrompt) {
