@@ -16,7 +16,7 @@ extension FocusedValues {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var closeEngine: (@MainActor () async -> Void)?
+    var closeEngine: (@MainActor () async -> String?)?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = NotificationBridge.shared
@@ -28,8 +28,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let closeEngine else { return .terminateNow }
         Task {
-            await closeEngine()
-            sender.reply(toApplicationShouldTerminate: true)
+            let error = await closeEngine()
+            sender.reply(toApplicationShouldTerminate: error == nil)
+            if let error {
+                sender.activate()
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "暂时无法退出 SimpleMail"
+                alert.informativeText = error
+                alert.runModal()
+            }
         }
         return .terminateLater
     }
@@ -83,6 +91,7 @@ struct SimpleMailApp: App {
                 ComposeWindow(target: target)
                     .environment(store)
                     .tint(MailTheme.Colors.accent)
+                    .onAppear { delegate.closeEngine = store.shutdown }
             }
         }
         .defaultSize(width: 780, height: 660)
@@ -165,6 +174,11 @@ private struct MailMenu: View {
         Button("新建邮件") { showMain(); store.newMail() }
         Button("立即同步") { store.perform { try await store.engine?.syncAll() } }.disabled(store.engine == nil)
         SettingsLink { Text("设置…") }
+        let now = Int64(Date.now.timeIntervalSince1970)
+        ForEach(store.allOutbox.filter { $0.state == "waiting" && $0.sendAfter > now }, id: \.id) { item in
+            let subject = item.subject.isEmpty ? "无主题" : item.subject
+            Button("撤回编辑：\(subject)") { showMain(); store.recall(item) }
+        }
         Divider()
         Button("退出 SimpleMail") { NSApp.terminate(nil) }
     }
@@ -185,20 +199,98 @@ private struct ComposeWindow: View {
             if let draft = store.composeWindows[target.token] {
                 ComposeView(draft: draft, finish: { dismiss() })
                     .frame(minWidth: 570, minHeight: 440)
+                    .background(ComposeWindowCloseGuard(draft: draft))
                     .onDisappear {
-                        draft.close()
-                        store.composeWindows[target.token] = nil
+                        if draft.close(), store.composeWindows[target.token] === draft {
+                            store.composeWindows[target.token] = nil
+                        }
                     }
             } else {
                 ProgressView("正在打开草稿…")
             }
         }
-        .task {
+        .task(id: store.engine != nil) {
             await store.start()
             if store.composeWindows[target.token] == nil,
                let draft = try? store.engine?.getDraft(draftId: target.draftID) {
                 store.composeWindows[target.token] = ComposeDraftState(store: store, draft: draft)
             }
+        }
+    }
+}
+
+private struct ComposeWindowCloseGuard: NSViewRepresentable {
+    let draft: ComposeDraftState
+
+    func makeNSView(context: Context) -> WindowReference {
+        WindowReference(draft: draft)
+    }
+
+    func updateNSView(_ view: WindowReference, context: Context) {
+        view.installDelegate()
+    }
+
+    static func dismantleNSView(_ view: WindowReference, coordinator: ()) {
+        view.restoreDelegate()
+    }
+
+    final class WindowReference: NSView {
+        private weak var observedWindow: NSWindow?
+        private let closeDelegate: CloseDelegate
+
+        init(draft: ComposeDraftState) {
+            closeDelegate = CloseDelegate(draft: draft)
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            installDelegate()
+        }
+
+        func installDelegate() {
+            if observedWindow !== window { restoreDelegate() }
+            guard let window, window.delegate !== closeDelegate else { return }
+            closeDelegate.previousDelegate = window.delegate
+            observedWindow = window
+            window.delegate = closeDelegate
+        }
+
+        func restoreDelegate() {
+            if let observedWindow, observedWindow.delegate === closeDelegate {
+                observedWindow.delegate = closeDelegate.previousDelegate
+            }
+            observedWindow = nil
+            closeDelegate.previousDelegate = nil
+        }
+    }
+
+    private final class CloseDelegate: NSObject, NSWindowDelegate {
+        // AppKit installs and dispatches window delegates on the main thread.
+        nonisolated(unsafe) weak var previousDelegate: (any NSWindowDelegate)?
+        private let draft: ComposeDraftState
+
+        init(draft: ComposeDraftState) {
+            self.draft = draft
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            if draft.active && (draft.busy || !draft.persistLocally()) {
+                NSSound.beep()
+                return false
+            }
+            return previousDelegate?.windowShouldClose?(sender) ?? true
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || previousDelegate?.responds(to: selector) == true
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            previousDelegate?.responds(to: selector) == true
+                ? previousDelegate : super.forwardingTarget(for: selector)
         }
     }
 }

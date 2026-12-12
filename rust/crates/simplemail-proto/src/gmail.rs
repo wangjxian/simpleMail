@@ -177,6 +177,11 @@ struct MessageRef {
     id: String,
 }
 #[derive(Deserialize)]
+struct DraftRef {
+    id: String,
+    message: Option<MessageRef>,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Metadata {
     id: String,
@@ -1403,20 +1408,45 @@ impl MailProvider for Gmail {
                     .await?;
                 if response.status() != StatusCode::NOT_FOUND {
                     check_status(response.status())?;
-                    let updated: MessageRef = response.json().await.map_err(http_error)?;
+                    let updated: DraftRef = response.json().await.map_err(http_error)?;
                     return Ok(DraftUploadOutcome {
                         remote_ref: updated.id,
+                        gmail_message_id: updated.message.map(|message| message.id),
                         cleanup_warning: None,
                     });
                 }
             }
-            let created: MessageRef = self
+            let created: DraftRef = self
                 .json(self.upload(Method::POST, &["drafts"], raw_mime))
                 .await?;
             Ok(DraftUploadOutcome {
                 remote_ref: created.id,
+                gmail_message_id: created.message.map(|message| message.id),
                 cleanup_warning: None,
             })
+        })
+    }
+
+    fn gmail_draft_message_id<'a>(
+        &'a self,
+        remote_ref: &'a str,
+    ) -> ProviderFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    self.request(Method::GET, &["drafts", remote_ref])
+                        .query(&[("fields", "id,message(id)")]),
+                )
+                .await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            check_status(response.status())?;
+            let draft: DraftRef = response.json().await.map_err(http_error)?;
+            let message = draft.message.ok_or_else(|| {
+                ProviderError::Other("Gmail draft response has no message".into())
+            })?;
+            Ok(Some(message.id))
         })
     }
 

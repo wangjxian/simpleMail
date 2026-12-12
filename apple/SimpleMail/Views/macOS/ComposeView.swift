@@ -44,9 +44,8 @@ struct ComposeView: View {
             Divider()
                 .overlay(MailTheme.Colors.hairline)
 
-            RichComposeWebView(editor: draft.editor, initialHTML: draft.input.bodyHtml, changed: { html in
-                if html != draft.input.bodyHtml { draft.input.bodyHtml = html; draft.changed() }
-            }, attach: draft.attach)
+            RichComposeWebView(editor: draft.editor, initialHTML: draft.input.bodyHtml,
+                changed: draft.bodyChanged, attach: draft.attach)
             .frame(minHeight: 180)
             .background(MailTheme.Colors.surfaceCanvas)
 
@@ -524,6 +523,7 @@ struct ComposeView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("移除附件 \(attachment.filename)")
+                        .disabled(draft.busy)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -558,7 +558,11 @@ struct ComposeView: View {
                     .foregroundStyle(isErrorStatus ? MailTheme.Colors.danger : MailTheme.Colors.success)
                     .accessibilityHidden(true)
             }
-            if !draft.status.isEmpty {
+            if draft.addingAttachments {
+                Text("正在添加附件…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            } else if !draft.status.isEmpty {
                 Text(draft.status)
                     .font(.system(size: 11.5, weight: isErrorStatus ? .medium : .regular))
                     .foregroundStyle(isErrorStatus ? MailTheme.Colors.danger : .secondary)
@@ -578,6 +582,8 @@ struct ComposeView: View {
     private func attach() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        if panel.runModal() == .OK { draft.attach(panel.urls) }
+        Task {
+            if await panel.begin() == .OK { draft.attach(panel.urls) }
+        }
     }
 }

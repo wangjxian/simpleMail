@@ -1331,6 +1331,7 @@ impl MailProvider for ImapProvider {
             };
             Ok(DraftUploadOutcome {
                 remote_ref,
+                gmail_message_id: None,
                 cleanup_warning,
             })
         })

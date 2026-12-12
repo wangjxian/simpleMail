@@ -182,11 +182,10 @@ impl MailStore {
                     i64::from(limit) + 1
                 ],
                 |r| {
-                    let message = CachedMessage::row(r)?;
-                    let sort_at = message.received_at;
-                    Ok((
-                        MessageSummary::with_wake_at(message, None, r.get("wake_at")?),
-                        sort_at,
+                    Ok(MessageSummary::with_wake_at(
+                        CachedMessage::row(r)?,
+                        None,
+                        r.get("wake_at")?,
                     ))
                 },
             )?

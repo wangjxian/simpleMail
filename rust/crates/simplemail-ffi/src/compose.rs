@@ -170,6 +170,24 @@ impl SimpleMailEngine {
         Ok(drafts)
     }
 
+    pub fn list_compose_attachment_paths(&self) -> Result<Vec<String>, MailError> {
+        self.state()?
+            .store
+            .compose_attachment_paths()
+            .map_err(failure)?
+            .into_iter()
+            .map(|path| {
+                path.into_os_string()
+                    .into_string()
+                    .map_err(|_| failure("Invalid compose attachment path"))
+            })
+            .collect()
+    }
+
+    pub fn compose_attachment_budget(&self, body_html: String) -> Result<u64, MailError> {
+        core::compose::compose_attachment_budget(&body_html).map_err(failure)
+    }
+
     pub fn get_draft(&self, draft_id: i64) -> Result<Option<FfiDraft>, MailError> {
         self.state()?
             .store

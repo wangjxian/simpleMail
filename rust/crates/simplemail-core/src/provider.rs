@@ -70,6 +70,7 @@ pub enum SentCopyStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftUploadOutcome {
     pub remote_ref: String,
+    pub gmail_message_id: Option<String>,
     pub cleanup_warning: Option<String>,
 }
 
@@ -415,6 +416,12 @@ pub trait MailProvider: Send + Sync {
         unsupported()
     }
     fn delete_remote_draft<'a>(&'a self, _remote_ref: &'a str) -> ProviderFuture<'a, ()> {
+        unsupported()
+    }
+    fn gmail_draft_message_id<'a>(
+        &'a self,
+        _remote_ref: &'a str,
+    ) -> ProviderFuture<'a, Option<String>> {
         unsupported()
     }
     fn send_raw_message<'a>(

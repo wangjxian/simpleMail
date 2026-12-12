@@ -306,6 +306,10 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
         data.download_calls.push(target.into());
     }
     match (method, path) {
+        ("GET", "drafts/legacy") => reply(
+            200,
+            json!({"id":"legacy","message":{"id":"legacy-message"}}),
+        ),
         ("POST" | "PUT" | "DELETE", path) if path == "drafts" || path.starts_with("drafts/") => {
             let raw = if method == "DELETE" {
                 None
@@ -316,14 +320,18 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             };
             data.draft_requests.push((method.into(), path.into(), raw));
             match (method, path) {
-                ("PUT", "drafts/first") if data.draft_requests.len() == 2 => {
-                    reply(200, json!({"id":"first"}))
-                }
+                ("PUT", "drafts/first") if data.draft_requests.len() == 2 => reply(
+                    200,
+                    json!({"id":"first","message":{"id":"updated-message"}}),
+                ),
                 ("PUT", "drafts/first") | ("DELETE", "drafts/missing") => reply(404, json!({})),
                 ("POST", "drafts") if data.draft_requests.len() == 1 => {
-                    reply(200, json!({"id":"first"}))
+                    reply(200, json!({"id":"first","message":{"id":"first-message"}}))
                 }
-                ("POST", "drafts") => reply(200, json!({"id":"replacement"})),
+                ("POST", "drafts") => reply(
+                    200,
+                    json!({"id":"replacement","message":{"id":"replacement-message"}}),
+                ),
                 ("DELETE", "drafts/replacement") => reply(204, json!({})),
                 _ => panic!("unexpected draft request"),
             }
@@ -1409,17 +1417,87 @@ async fn gmail_polling_backs_off_on_permanent_errors_and_skips_a_disappearing_la
 }
 
 #[tokio::test]
-async fn gmail_updates_and_recovers_drafts_and_sends_with_bcc() -> Result<()> {
+async fn gmail_legacy_draft_is_matched_using_the_stored_resource_id() -> Result<()> {
     use simplemail_core::{
-        cache::LocalCache,
-        drafts::{ComposeAttachment, ComposePayload, DraftSyncer, save_local_draft},
-        outbox::OutboxRunner,
-        provider::MailAddress,
+        drafts::DraftSyncer,
+        provider::{GmailMessage, MessageMetadata, RemoteFolder},
+        store::Draft,
     };
 
     let mock = Mock::new(Data::default()).await?;
     let gmail = Arc::new(mock.gmail("fixture")?);
     let store = store()?;
+    let folder = store.upsert_folder(
+        "gmail",
+        &RemoteFolder {
+            remote_name: "DRAFT".into(),
+            role: Some(FolderRole::Drafts),
+            ..Default::default()
+        },
+    )?;
+    let draft_id = store.save_draft(&Draft {
+        account_id: "gmail".into(),
+        remote_ref: Some("legacy".into()),
+        remote_synced_at: Some(100),
+        ..Default::default()
+    })?;
+    let legacy = store.draft(draft_id)?.unwrap();
+    let gmail_draft = |id: &str| GmailMessage {
+        id: id.into(),
+        labels: vec!["DRAFT".into()],
+        metadata: MessageMetadata::default(),
+    };
+    let independent = store.upsert_gmail_message("gmail", &gmail_draft("independent-message"))?;
+    let duplicate = store.upsert_gmail_message("gmail", &gmail_draft("legacy-message"))?;
+    assert_eq!(
+        store
+            .list_messages_page(Some(folder), None, 0, None, 10)?
+            .items
+            .len(),
+        2
+    );
+
+    let (events, mut received) = broadcast::channel(32);
+    let syncer = DraftSyncer::new((*store).clone(), "gmail".into(), gmail, Arc::new(events))
+        .with_min_upload_interval(Duration::from_millis(1));
+    syncer.resume_pending()?;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), received.recv()).await??,
+        MailEvent::DraftsUpdated { .. }
+    ));
+    syncer.stop().await;
+
+    let page = store.list_messages_page(Some(folder), None, 0, None, 10)?;
+    assert_eq!(
+        page.items.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [independent]
+    );
+    assert!(store.message(duplicate)?.is_some());
+    assert_eq!(store.draft(draft_id)?.unwrap(), legacy);
+    assert!(mock.data.lock().unwrap().draft_requests.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_updates_and_recovers_drafts_and_sends_with_bcc() -> Result<()> {
+    use simplemail_core::{
+        cache::LocalCache,
+        drafts::{ComposeAttachment, ComposePayload, DraftSyncer, save_local_draft},
+        outbox::OutboxRunner,
+        provider::{GmailMessage, MailAddress, MessageMetadata, RemoteFolder},
+    };
+
+    let mock = Mock::new(Data::default()).await?;
+    let gmail = Arc::new(mock.gmail("fixture")?);
+    let store = store()?;
+    let drafts_folder = store.upsert_folder(
+        "gmail",
+        &RemoteFolder {
+            remote_name: "DRAFT".into(),
+            role: Some(FolderRole::Drafts),
+            ..Default::default()
+        },
+    )?;
     let (events, _) = broadcast::channel(32);
     let events = Arc::new(events);
     let syncer = DraftSyncer::new(
@@ -1450,10 +1528,10 @@ async fn gmail_updates_and_recovers_drafts_and_sends_with_bcc() -> Result<()> {
         mime_type: "application/octet-stream".into(),
     });
     let mut id = None;
-    for (revision, expected) in [
-        ("First", "first"),
-        ("Revised", "first"),
-        ("Recreated", "replacement"),
+    for (revision, expected, message_id) in [
+        ("First", "first", "first-message"),
+        ("Revised", "first", "updated-message"),
+        ("Recreated", "replacement", "replacement-message"),
     ] {
         payload.subject = revision.into();
         let draft = save_local_draft(&store, id, "gmail", &payload)?;
@@ -1462,6 +1540,25 @@ async fn gmail_updates_and_recovers_drafts_and_sends_with_bcc() -> Result<()> {
         assert_eq!(
             store.draft(draft.id)?.unwrap().remote_ref.as_deref(),
             Some(expected)
+        );
+        let summary = store.upsert_gmail_message(
+            "gmail",
+            &GmailMessage {
+                id: message_id.into(),
+                labels: vec!["DRAFT".into()],
+                metadata: MessageMetadata {
+                    subject: revision.into(),
+                    ..Default::default()
+                },
+            },
+        )?;
+        assert!(store.message(summary)?.is_some());
+        assert!(
+            !store
+                .list_messages_page(Some(drafts_folder), None, 0, None, 10)?
+                .items
+                .iter()
+                .any(|row| row.id == summary)
         );
     }
     syncer.discard_draft(id.unwrap()).await?;

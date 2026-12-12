@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,6 +14,26 @@ use crate::{
     provider::{EventSink, MailEvent, MailProvider, ProviderError, ToastLevel},
     store::{Draft, MailStore, StoreResult, now, one},
 };
+
+impl MailStore {
+    pub fn compose_attachment_paths(&self) -> StoreResult<Vec<PathBuf>> {
+        let db = self.read_db()?;
+        // Outbox-linked drafts stay in this table until delivery succeeds.
+        let mut stmt =
+            db.prepare("SELECT attachments_json FROM drafts WHERE attachments_json <> '[]'")?;
+        let mut rows = stmt.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            paths.extend(
+                serde_json::from_str::<Vec<ComposeAttachment>>(&json)?
+                    .into_iter()
+                    .map(|file| file.path),
+            );
+        }
+        Ok(paths)
+    }
+}
 
 const MAX_UPLOAD_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
@@ -191,7 +212,9 @@ impl DraftSyncer {
 
     pub fn resume_pending(&self) -> StoreResult<()> {
         for draft in self.store.drafts(&self.account_id)? {
-            if snapshot(&self.store, &self.account_id, draft.id, true)?.is_some() {
+            if snapshot(&self.store, &self.account_id, draft.id, true)?.is_some()
+                || self.unmapped_gmail_draft(draft.id)?.is_some()
+            {
                 self.schedule(draft.id, Duration::ZERO);
             }
         }
@@ -291,8 +314,38 @@ impl DraftSyncer {
         }
     }
 
+    fn unmapped_gmail_draft(&self, draft_id: i64) -> StoreResult<Option<String>> {
+        let db = self.store.read_db()?;
+        one(
+            &db,
+            "SELECT d.remote_ref FROM drafts d JOIN accounts a ON a.id=d.account_id
+             WHERE d.id=?1 AND d.account_id=?2 AND a.transport='gmail_api'
+             AND d.remote_ref IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM gmail_draft_messages g WHERE g.draft_id=d.id)
+             AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft_id=d.id AND o.state<>'sent')",
+            params![draft_id, self.account_id],
+            |row| row.get(0),
+        )
+    }
+
     async fn upload(&self, draft_id: i64, flush: bool) -> StoreResult<()> {
         let Some(snapshot) = snapshot(&self.store, &self.account_id, draft_id, true)? else {
+            // A legacy draft can be matched by reading the same resource it would update.
+            if !flush
+                && let Some(reference) = self.unmapped_gmail_draft(draft_id)?
+                && let Ok(Ok(gmail_id)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.provider.gmail_draft_message_id(&reference),
+                )
+                .await
+            {
+                self.store.write_db()?.execute(
+                    "INSERT OR IGNORE INTO gmail_draft_messages(draft_id,gmail_id)
+                     SELECT id,?4 FROM drafts WHERE id=?1 AND account_id=?2 AND remote_ref=?3",
+                    params![draft_id, self.account_id, reference, gmail_id],
+                )?;
+                self.emit_updated();
+            }
             return Ok(());
         };
         let interval: i64 = self
@@ -336,17 +389,30 @@ impl DraftSyncer {
                 &mail.rfc_message_id,
             )
             .await?;
-        self.store.write_db()?.execute(
-            "UPDATE drafts SET remote_ref=?3,remote_synced_at=?4,synced_version=?5
-             WHERE id=?1 AND account_id=?2",
-            params![
-                draft_id,
-                self.account_id,
-                outcome.remote_ref,
-                now(),
-                snapshot.version
-            ],
-        )?;
+        self.store.write(|tx| {
+            let changed = tx.execute(
+                "UPDATE drafts SET remote_ref=?3,remote_synced_at=?4,synced_version=?5
+                 WHERE id=?1 AND account_id=?2",
+                params![
+                    draft_id,
+                    self.account_id,
+                    outcome.remote_ref,
+                    now(),
+                    snapshot.version
+                ],
+            )?;
+            if changed != 0 {
+                if let Some(gmail_id) = &outcome.gmail_message_id {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO gmail_draft_messages(draft_id,gmail_id) VALUES (?1,?2)",
+                        params![draft_id, gmail_id],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM gmail_draft_messages WHERE draft_id=?1", [draft_id])?;
+                }
+            }
+            Ok(())
+        })?;
         self.emit_updated();
         if let Some(message) = outcome.cleanup_warning {
             self.events.emit(MailEvent::Toast {

@@ -93,6 +93,7 @@ struct MessageListView: View {
             Section {
                 ForEach(section.messages, id: \.id) { summary in
                     messageRow(summary, showsWakeTime: store.mailbox.role == "snoozed")
+                        .task { store.loadOlderIfNeeded(appearing: summary.id) }
                 }
             } header: {
                 sectionHeader(sectionTitles[section.key], count: section.messages.count)
@@ -748,7 +749,7 @@ private struct MessageRow: View {
                                 .layoutPriority(2)
                                 .accessibilityLabel("唤醒时间：\(wake)")
                         } else {
-                            Text(MailDateFormatter.listTimestamp(for: summary.receivedAt))
+                            Text(MailDateFormatter.listTimestamp(for: summary.listSortAt))
                                 .font(.system(size: 11.5, weight: hasUnread ? .semibold : .regular))
                                 .monospacedDigit()
                                 .foregroundStyle(timestampStyle)
