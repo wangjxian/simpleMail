@@ -42,7 +42,7 @@ final class RichEditor {
 struct RichComposeWebView: RichComposeRepresentable {
     let editor: RichEditor
     let initialHTML: String
-    var changed: (String) -> Void
+    var changed: (String, Bool) -> Void
     var attach: ([URL]) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(initialHTML: initialHTML, changed: changed) }
@@ -163,11 +163,11 @@ struct RichComposeWebView: RichComposeRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        var changed: (String) -> Void
+        var changed: (String, Bool) -> Void
         let initialHTML: String
         var initial = true
 
-        init(initialHTML: String, changed: @escaping (String) -> Void) {
+        init(initialHTML: String, changed: @escaping (String, Bool) -> Void) {
             self.initialHTML = initialHTML
             self.changed = changed
         }
@@ -186,16 +186,16 @@ struct RichComposeWebView: RichComposeRepresentable {
             const updatePlaceholder = () =>
                 editor.classList.toggle('is-empty', editor.textContent.trim() === '' && !editor.querySelector('img'));
             updatePlaceholder();
-            const send = () => {
+            const send = (inlineImage) => {
                 updatePlaceholder();
-                window.webkit.messageHandlers.compose.postMessage(editor.innerHTML);
+                window.webkit.messageHandlers.compose.postMessage({ html: editor.innerHTML, inlineImage: inlineImage === true });
             };
             let selection;
             document.addEventListener('selectionchange', () => {
                 const current = window.getSelection();
                 if (current.rangeCount && editor.contains(current.anchorNode)) selection = current.getRangeAt(0).cloneRange();
             });
-            window.smCommand = (name, value) => {
+            window.smCommand = (name, value, inlineImage) => {
                 editor.focus();
                 if (selection) {
                     const current = window.getSelection();
@@ -203,7 +203,7 @@ struct RichComposeWebView: RichComposeRepresentable {
                     current.addRange(selection);
                 }
                 document.execCommand(name, false, value);
-                send();
+                send(inlineImage);
             };
             window.smSignature = (html) => {
                 let signature = editor.querySelector('[data-sm-signature]');
@@ -233,7 +233,7 @@ struct RichComposeWebView: RichComposeRepresentable {
                     canvas.width = image.width;
                     canvas.height = image.height;
                     canvas.getContext('2d').drawImage(image, 0, 0);
-                    window.smCommand('insertImage', canvas.toDataURL('image/png'));
+                    window.smCommand('insertImage', canvas.toDataURL('image/png'), true);
                 };
                 reader.readAsDataURL(file);
             });
@@ -242,8 +242,9 @@ struct RichComposeWebView: RichComposeRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.frameInfo.isMainFrame, let html = message.body as? String else { return }
-            changed(html)
+            guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
+                  let html = body["html"] as? String else { return }
+            changed(html, body["inlineImage"] as? Bool == true)
         }
     }
 }

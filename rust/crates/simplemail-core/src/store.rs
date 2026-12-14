@@ -156,6 +156,7 @@ pub struct MessagePageResult {
 #[derive(Debug)]
 pub struct MessageSummary {
     pub message: CachedMessage,
+    pub list_sort_at: i64,
     pub thread_count: u32,
     pub thread_unread: bool,
     pub thread_starred: bool,
@@ -188,6 +189,7 @@ impl MessageSummary {
                 u8::from(message.has_attachments),
             ));
         Self {
+            list_sort_at: message.received_at,
             message,
             thread_count,
             thread_unread: unread != 0,
@@ -199,19 +201,18 @@ impl MessageSummary {
 }
 
 impl MessagePageResult {
-    pub(crate) fn from_rows(mut items: Vec<(MessageSummary, i64)>, limit: u32) -> Self {
+    pub(crate) fn from_rows(mut items: Vec<MessageSummary>, limit: u32) -> Self {
         let has_more = items.len() > limit as usize;
         items.truncate(limit as usize);
-        let next_cursor =
-            items
-                .last()
-                .filter(|_| has_more)
-                .map(|(message, sort_at)| MessagePageCursor {
-                    received_at: *sort_at,
-                    id: message.id,
-                });
+        let next_cursor = items
+            .last()
+            .filter(|_| has_more)
+            .map(|message| MessagePageCursor {
+                received_at: message.list_sort_at,
+                id: message.id,
+            });
         Self {
-            items: items.into_iter().map(|(summary, _)| summary).collect(),
+            items,
             next_cursor,
             has_more,
         }
@@ -376,6 +377,12 @@ impl MailStore {
             tx.execute_batch(include_str!("schema_m32.sql"))?;
             tx.pragma_update(None, "user_version", 5)?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gmail_draft_messages (
+                 draft_id INTEGER PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
+                 gmail_id TEXT
+             );",
+        )?;
         tx.commit()?;
         Ok(db)
     }
@@ -918,10 +925,10 @@ impl MailStore {
                 } else {
                     None
                 };
-                Ok((
-                    MessageSummary::with_wake_at(CachedMessage::row(r)?, thread, r.get("wake_at")?),
-                    r.get("list_sort_at")?,
-                ))
+                let mut summary =
+                    MessageSummary::with_wake_at(CachedMessage::row(r)?, thread, r.get("wake_at")?);
+                summary.list_sort_at = r.get("list_sort_at")?;
+                Ok(summary)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         snapshot.commit()?;
@@ -1424,6 +1431,23 @@ fn message_list_query<'a>(
     };
     if probe_unread && by_membership {
         from_where.push_str(" AND mf.message_id IN (SELECT id FROM messages WHERE is_read=0)");
+    }
+    if let [(folder_id, _, _, Some(folder_role))] = folders.as_slice()
+        && folder.is_some()
+        && folder_role == FolderRole::Drafts.as_str()
+    {
+        from_where.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM drafts d
+                 WHERE d.account_id=m.account_id
+                 AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft_id=d.id AND o.state<>'sent')
+                 AND (EXISTS (SELECT 1 FROM gmail_draft_messages g
+                              WHERE g.draft_id=d.id AND g.gmail_id=m.gmail_id)
+                      OR (m.gmail_id IS NULL AND EXISTS (
+                          SELECT 1 FROM message_folders dm JOIN folders df ON df.id=dm.folder_id
+                           WHERE dm.message_id=m.id AND df.id=? AND dm.uid>0 AND df.uid_validity>0
+                           AND d.remote_ref=df.remote_name||char(0)||df.uid_validity||':'||dm.uid))))",
+        );
+        args.push(Value::Integer(*folder_id));
     }
     for (enabled, condition) in [
         (filter.unread_only, " AND m.is_read=0"),

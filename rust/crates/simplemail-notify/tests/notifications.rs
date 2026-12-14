@@ -131,6 +131,11 @@ async fn overdue_snooze_wakes_at_startup_and_notification_is_claimed_once_across
         let first = store.list_messages_page(None, Some(FolderRole::Inbox), 0, None, 1)?;
         assert_eq!(first.items[0].id, message_id);
         assert_eq!(first.items[0].received_at, 0);
+        assert_eq!(
+            first.items[0].list_sort_at,
+            first.next_cursor.unwrap().received_at
+        );
+        assert!(first.items[0].list_sort_at > first.items[0].received_at);
         assert!(!first.items[0].is_read);
         let second =
             store.list_messages_page(None, Some(FolderRole::Inbox), 0, first.next_cursor, 1)?;

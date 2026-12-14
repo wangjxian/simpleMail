@@ -188,6 +188,7 @@ pub struct FfiMessageSummary {
     pub from_name: String,
     pub snippet: String,
     pub received_at: i64,
+    pub list_sort_at: i64,
     pub is_read: bool,
     pub is_starred: bool,
     pub has_attachments: bool,
@@ -210,6 +211,7 @@ impl From<CachedMessage> for FfiMessageSummary {
             from_name: m.from_name,
             snippet: m.snippet,
             received_at: m.received_at,
+            list_sort_at: m.received_at,
             is_read: m.is_read,
             is_starred: m.is_starred,
             has_attachments: m.has_attachments,
@@ -227,6 +229,7 @@ impl From<CachedMessage> for FfiMessageSummary {
 impl From<MessageSummary> for FfiMessageSummary {
     fn from(m: MessageSummary) -> Self {
         Self {
+            list_sort_at: m.list_sort_at,
             thread_count: m.thread_count,
             thread_unread: m.thread_unread,
             thread_starred: m.thread_starred,

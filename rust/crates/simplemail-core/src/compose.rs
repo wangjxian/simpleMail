@@ -69,6 +69,27 @@ pub struct ComposedMessage {
     pub raw_mime: Vec<u8>,
 }
 
+fn prepare_composed_body(
+    html: &str,
+    message_uuid: &str,
+) -> StoreResult<(simplemail_mime::ComposedBody, u64)> {
+    let composed = simplemail_mime::sanitize_composed_body(
+        html,
+        message_uuid,
+        MAX_COMPOSE_ATTACHMENTS as usize,
+    )?;
+    let used: u64 = composed
+        .inline_images
+        .iter()
+        .map(|image| image.bytes.len() as u64)
+        .sum();
+    Ok((composed, MAX_COMPOSE_ATTACHMENTS - used))
+}
+
+pub fn compose_attachment_budget(html: &str) -> StoreResult<u64> {
+    prepare_composed_body(html, &Uuid::new_v4().to_string()).map(|(_, budget)| budget)
+}
+
 pub fn compose_message(
     payload: &ComposePayload,
     include_bcc_header: bool,
@@ -140,19 +161,13 @@ pub(crate) fn compose(
             ));
     }
 
-    let composed = simplemail_mime::sanitize_composed_body(
-        &payload.body_html,
-        &message_uuid,
-        MAX_COMPOSE_ATTACHMENTS as usize,
-    )?;
+    let (composed, mut remaining) = prepare_composed_body(&payload.body_html, &message_uuid)?;
     let alternative = MultiPart::alternative().singlepart(SinglePart::plain(composed.plain));
-    let mut remaining = MAX_COMPOSE_ATTACHMENTS;
     let alternative = if composed.inline_images.is_empty() {
         alternative.singlepart(SinglePart::html(composed.html))
     } else {
         let mut related = MultiPart::related().singlepart(SinglePart::html(composed.html));
         for image in composed.inline_images {
-            remaining -= image.bytes.len() as u64;
             related = related.singlepart(
                 Attachment::new_inline(image.content_id)
                     .body(image.bytes, ContentType::parse(&image.mime_type)?),

@@ -177,6 +177,11 @@ struct MessageRef {
     id: String,
 }
 #[derive(Deserialize)]
+struct DraftRef {
+    id: String,
+    message: Option<MessageRef>,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Metadata {
     id: String,
@@ -1107,6 +1112,25 @@ impl Gmail {
         check_status(response.status())
     }
 
+    async fn untrash_message(&self, id: &str) -> ProviderResult<()> {
+        let response = self
+            .send(self.request(Method::POST, &["messages", id, "untrash"]))
+            .await?;
+        let status = response.status();
+        // A retry after the Inbox update failed may find the message already restored from Trash.
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND)
+            && !self
+                .metadata(id)
+                .await?
+                .label_ids
+                .iter()
+                .any(|label| label == "TRASH")
+        {
+            return Ok(());
+        }
+        check_status(status)
+    }
+
     pub async fn empty_folder(&self, label: &str) -> ProviderResult<()> {
         if !matches!(label, "TRASH" | "SPAM") {
             return Err(ProviderError::Permanent(
@@ -1384,20 +1408,45 @@ impl MailProvider for Gmail {
                     .await?;
                 if response.status() != StatusCode::NOT_FOUND {
                     check_status(response.status())?;
-                    let updated: MessageRef = response.json().await.map_err(http_error)?;
+                    let updated: DraftRef = response.json().await.map_err(http_error)?;
                     return Ok(DraftUploadOutcome {
                         remote_ref: updated.id,
+                        gmail_message_id: updated.message.map(|message| message.id),
                         cleanup_warning: None,
                     });
                 }
             }
-            let created: MessageRef = self
+            let created: DraftRef = self
                 .json(self.upload(Method::POST, &["drafts"], raw_mime))
                 .await?;
             Ok(DraftUploadOutcome {
                 remote_ref: created.id,
+                gmail_message_id: created.message.map(|message| message.id),
                 cleanup_warning: None,
             })
+        })
+    }
+
+    fn gmail_draft_message_id<'a>(
+        &'a self,
+        remote_ref: &'a str,
+    ) -> ProviderFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let response = self
+                .send(
+                    self.request(Method::GET, &["drafts", remote_ref])
+                        .query(&[("fields", "id,message(id)")]),
+                )
+                .await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            check_status(response.status())?;
+            let draft: DraftRef = response.json().await.map_err(http_error)?;
+            let message = draft.message.ok_or_else(|| {
+                ProviderError::Other("Gmail draft response has no message".into())
+            })?;
+            Ok(Some(message.id))
         })
     }
 
@@ -1558,14 +1607,17 @@ impl MailProvider for Gmail {
             return MailProvider::trash_message(self, loc, None);
         }
         Box::pin(async move {
-            let remove = gmail_move_source(
-                loc.locations
-                    .iter()
-                    .map(|entry| entry.folder.as_str())
-                    .filter(|source| *source != folder),
+            let id = gmail_id(loc)?;
+            let source = gmail_move_source(
+                loc.locations.iter().map(|entry| entry.folder.as_str()),
+                folder,
             );
-            self.modify_labels(gmail_id(loc)?, &[folder], remove.as_slice())
-                .await?;
+            if folder == "INBOX" && source == Some("TRASH") {
+                self.untrash_message(id).await?;
+                self.modify_labels(id, &[folder], &[]).await?;
+            } else {
+                self.modify_labels(id, &[folder], source.as_slice()).await?;
+            }
             Ok(MoveOutcome::default())
         })
     }
@@ -1686,6 +1738,10 @@ impl MailProvider for Gmail {
                 "TRASH" => {
                     self.trash_message(id).await?;
                     self.modify_labels(id, &[], &[snoozed]).await?;
+                }
+                "INBOX" if loc.locations.iter().any(|entry| entry.folder == "TRASH") => {
+                    self.untrash_message(id).await?;
+                    self.modify_labels(id, &[destination], &[snoozed]).await?;
                 }
                 name if name != snoozed => self.modify_labels(id, &[name], &[snoozed]).await?,
                 _ => {}

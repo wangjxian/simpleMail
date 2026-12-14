@@ -172,12 +172,18 @@ struct MessageDetailView: View {
                     .help("推迟所选邮件 (H)")
                 }
 
-                Button(role: .destructive) {
-                    store.withListActionIDs(selected) { store.trash(ids: $0) }
-                } label: {
-                    Label("删除", systemImage: "trash")
+                if store.isViewingTrash {
+                    Button("恢复到收件箱", systemImage: "tray.and.arrow.down") { store.restoreToInbox(selected) }
+                        .buttonStyle(.bordered)
+                        .disabled(selected.isEmpty || store.isEmptyingFolders)
+                } else {
+                    Button(role: .destructive) {
+                        store.withListActionIDs(selected) { store.trash(ids: $0) }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             }
         }
         .padding(32)
@@ -439,13 +445,21 @@ private struct ReadingPane: View {
                     .disabled(!interactive)
             }
 
-            Button {
-                store.trash(ids: [summary.id])
-            } label: {
-                Label("删除", systemImage: "trash")
+            if store.isViewingTrash {
+                Button("恢复到收件箱", systemImage: "tray.and.arrow.down") {
+                    store.restoreToInbox(store.selectedMessages)
+                }
+                .help("恢复此会话中已删除的邮件到收件箱")
+                .disabled(!interactive || store.selectedMessages.isEmpty || store.isEmptyingFolders)
+            } else {
+                Button {
+                    store.trash(ids: [summary.id])
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                .help("删除 (⌫)")
+                .disabled(!interactive)
             }
-            .help("删除 (⌫)")
-            .disabled(!interactive)
         }
 
         ToolbarSpacer(.fixed, placement: .automatic)
@@ -971,16 +985,21 @@ private struct ReadingPane: View {
             panel.directoryURL = files.urls(for: .downloadsDirectory, in: .userDomainMask).first
             panel.nameFieldStringValue = attachment.filename
             guard await panel.begin() == .OK, let output = panel.url else { return }
-            if files.fileExists(atPath: output.path) {
-                let temporary = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: output, create: true)
-                defer { try? files.removeItem(at: temporary) }
-                let copy = temporary.appendingPathComponent(url.lastPathComponent)
-                try files.copyItem(at: url, to: copy)
-                _ = try files.replaceItemAt(output, withItemAt: copy)
-            } else {
-                try files.copyItem(at: url, to: output)
-            }
-            try QuarantineHelper.apply(to: output)
+            try await Task.detached(priority: .userInitiated) {
+                let files = FileManager.default
+                let scoped = output.startAccessingSecurityScopedResource()
+                defer { if scoped { output.stopAccessingSecurityScopedResource() } }
+                if files.fileExists(atPath: output.path) {
+                    let temporary = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: output, create: true)
+                    defer { try? files.removeItem(at: temporary) }
+                    let copy = temporary.appendingPathComponent(url.lastPathComponent)
+                    try files.copyItem(at: url, to: copy)
+                    _ = try files.replaceItemAt(output, withItemAt: copy)
+                } else {
+                    try files.copyItem(at: url, to: output)
+                }
+                try QuarantineHelper.apply(to: output)
+            }.value
             store.showToast("附件已保存至「\(output.deletingLastPathComponent().lastPathComponent)」")
         }
     }

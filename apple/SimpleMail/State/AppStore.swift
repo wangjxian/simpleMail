@@ -46,6 +46,8 @@ final class TranslationMemoryCache {
     }
 }
 
+typealias EmptyFolderPrompt = (folders: [FfiFolder], scope: String)
+
 private struct PendingRefreshFlags {
     var accounts = false
     var folders: Set<String> = []
@@ -125,6 +127,9 @@ final class AppStore {
         }
     }
     private(set) var senderFilter: (email: String, name: String)?
+    var isViewingTrash: Bool {
+        mailbox.role == "trash" && senderFilter == nil && !showingSearchResults
+    }
     var groupedThreads: Bool { !showingSearchResults && groupsMailboxThreads }
     var showsAccountBadges: Bool {
         mailbox.showsAccountBadges || senderFilter != nil || (showingSearchResults && !searchCurrentAccountOnly)
@@ -164,6 +169,8 @@ final class AppStore {
     var selectedMessages: [FfiMessageSummary] { visibleMessages.filter { selection.contains($0.id) } }
     var snoozePickerMessageIDs: [Int64] = []
     var pendingArchivePrompt: ArchivePrompt?
+    var pendingEmptyFolderPrompt: EmptyFolderPrompt?
+    private(set) var isEmptyingFolders = false
     private(set) var selection: Set<Int64> = []
     private(set) var selectedAccountID: String?
     private(set) var detail: FfiMessageDetail?
@@ -198,6 +205,7 @@ final class AppStore {
     private var expanded = UserDefaults.standard.dictionary(forKey: "mailboxExpansion") as? [String: Bool] ?? [:]
     private var toastQueue: [Toast] = []
     private var nextPageCursor: MessagePageCursor?
+    @ObservationIgnored private var reconcileSelection: Set<Int64> = []
     private var lastMailbox: Mailbox?
     private var lastSelectedMessage: (id: Int64, account: String)?
     private var lastInlineDraftID: Int64?
@@ -206,6 +214,8 @@ final class AppStore {
     private var refreshTask: Task<Void, Never>?
     private var listTask: Task<Void, Never>?
     @ObservationIgnored private var pendingListRefresh = false
+    @ObservationIgnored private var pendingOlderPage = false
+    @ObservationIgnored private var listTaskLoadsOlder = false
     @ObservationIgnored private var scrollingMessages = false
     private var detailTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
@@ -234,6 +244,7 @@ final class AppStore {
                 notificationBridge: NotificationBridge.shared,
                 eventListener: EventBridge { [weak self] event in self?.receive(event) }
             )
+            await ComposeDraftState.pruneAttachmentCopies(support: support, engine: engine)
             self.engine = engine
             monitor = NetworkMonitor(engine: engine)
             startupError = nil
@@ -243,12 +254,18 @@ final class AppStore {
         } catch { startupError = message(for: error) }
     }
 
-    func shutdown() async {
-        inlineCompose?.persistLocally()
-        for draft in composeWindows.values { draft.persistLocally() }
+    @discardableResult
+    func shutdown() async -> String? {
+        let editing = ([inlineCompose].compactMap { $0 } + composeWindows.values).filter(\.active)
+        guard !editing.contains(where: \.busy) else { return "邮件正在处理中，请稍后再退出。" }
+        for draft in editing where !draft.persistLocally() {
+            if draft === inlineCompose && !isMainWindowVisible { openMain?() }
+            return "草稿未能保存。\(draft.status)"
+        }
+        cancelListRefresh()
         monitor = nil
-        listTask?.cancel()
         await engine?.shutdown()
+        return nil
     }
 
     func refresh() {
@@ -292,6 +309,7 @@ final class AppStore {
     func enterTrayBackgroundMode() {
         guard isMainWindowVisible else { return }
         isMainWindowVisible = false
+        cancelListRefresh()
         pendingRefresh = PendingRefreshFlags(outbox: pendingRefresh.outbox)
         if let draft = inlineCompose, !draft.busy {
             if draft.close() {
@@ -352,9 +370,7 @@ final class AppStore {
     }
 
     private func clearMailbox() {
-        listTask?.cancel()
-        listTask = nil
-        pendingListRefresh = false
+        cancelListRefresh()
         scrollingMessages = false
         clearDetail()
         selection = []
@@ -401,10 +417,25 @@ final class AppStore {
         if !scrolling, pendingListRefresh, let engine { refreshMessages(engine) }
     }
 
+    func loadOlderIfNeeded(appearing id: Int64) {
+        guard isMainWindowVisible, !showingSearchResults, olderMessagesAvailable,
+              messages.suffix(10).contains(where: { $0.id == id }) else { return }
+        refreshList(older: true)
+    }
+
+    private func cancelListRefresh() {
+        listTask?.cancel()
+        listTask = nil
+        pendingListRefresh = false
+        pendingOlderPage = false
+        reconcileSelection = []
+    }
+
     private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) {
         guard let scope = mailboxListScope else { return }
         guard listTask == nil else {
-            if !older { pendingListRefresh = true }
+            // Rows near the end keep asking while their page loads; only a refresh defers a page.
+            if !older { pendingListRefresh = true } else if !listTaskLoadsOlder { pendingOlderPage = true }
             return
         }
         let filter = FfiMessageListFilter(focus: focusFilter, unreadOnly: listFilter == .unread,
@@ -412,6 +443,7 @@ final class AppStore {
                                           senderAddr: senderFilter?.email, groupedThreads: groupsMailboxThreads)
         let previous = MessagePage(items: messages, nextCursor: nextPageCursor, hasMore: olderMessagesAvailable)
         if !older { pendingListRefresh = false }
+        listTaskLoadsOlder = older
         listTask = Task {
             do {
                 let (page, sections) = try await Self.readMessages(engine, scope: scope, filter: filter,
@@ -423,6 +455,13 @@ final class AppStore {
                 }
                 nextPageCursor = page.nextCursor
                 olderMessagesAvailable = page.hasMore
+                // Moved messages leave the selection only once a complete refresh shows they are gone.
+                if !older && !pendingListRefresh && !reconcileSelection.isEmpty {
+                    if !showingSearchResults {
+                        choose(selection.subtracting(reconcileSelection.subtracting(messages.map(\.id))))
+                    }
+                    reconcileSelection = []
+                }
                 if sections != nil, !detailLoading, threadMessages.isEmpty {
                     try refreshThread(engine)
                 }
@@ -431,32 +470,28 @@ final class AppStore {
                 showToast(message(for: error))
             }
             listTask = nil
-            if pendingListRefresh && !scrollingMessages { refreshMessages(engine) }
+            if pendingListRefresh && !scrollingMessages {
+                refreshMessages(engine)
+            } else if pendingOlderPage {
+                pendingOlderPage = false
+                refreshList(older: true)
+            }
         }
     }
 
+    // Folder events carry no changed IDs, so a refresh rereads the whole loaded range off the main actor.
     @concurrent
     private static func readMessages(_ engine: SimpleMailEngine, scope: MessageListScope, filter: FfiMessageListFilter,
                                      previous: MessagePage, older: Bool) async throws -> (MessagePage, [MessageDateSection]?) {
         try Task.checkCancellation()
         let pageSize = 150
-        let limit = older ? pageSize : min(max(previous.items.count, pageSize), pageSize * 3)
+        let limit = older ? pageSize : max(previous.items.count, pageSize)
         var page = try engine.listMessagesPage(scope: scope, filter: filter, cursor: older ? previous.nextCursor : nil,
                                                limit: UInt32(limit))
         try Task.checkCancellation()
         if older {
             var ids = Set(previous.items.map(\.id))
             page.items = previous.items + page.items.filter { ids.insert($0.id).inserted }
-        } else if previous.items.count > limit, page.hasMore, let boundary = page.items.last {
-            var ids = Set(page.items.map(\.id))
-            let tail = previous.items.filter {
-                ($0.receivedAt, $0.id) < (boundary.receivedAt, boundary.id) && ids.insert($0.id).inserted
-            }
-            if !tail.isEmpty {
-                page.items += tail
-                page.nextCursor = previous.nextCursor
-                page.hasMore = previous.hasMore
-            }
         }
         return (page, page.items == previous.items ? nil : MailDateFormatter.sections(page.items))
     }
@@ -600,8 +635,11 @@ final class AppStore {
         if searchResults != ordered { searchResults = ordered }
     }
 
-    private func removeFromSearch(_ ids: [Int64]) {
-        guard showingSearchResults else { return }
+    private func didMoveMessages(_ ids: [Int64]) {
+        guard showingSearchResults else {
+            reconcileSelection.formUnion(selection.intersection(ids))
+            return
+        }
         let removed = Set(ids)
         removedSearchIDs.formUnion(removed)
         searchResults.removeAll { removed.contains($0.id) }
@@ -694,7 +732,7 @@ final class AppStore {
         if pending.favorites { run { favorites = try engine.listFavoriteFolders() } }
         if pending.drafts && mailbox.role == "drafts" { run { drafts = try engine.listDrafts(accountId: mailbox.accountID) } }
         if pending.outbox && mailbox.role == "outbox" { refreshOutbox() }
-        if pending.messages == mailbox {
+        if pending.messages == mailbox || (pending.drafts && mailbox.role == "drafts" && mailbox.accountID != nil) {
             if scrollingMessages { pendingListRefresh = true }
             else { refreshMessages(engine) }
         }
@@ -727,7 +765,7 @@ final class AppStore {
             clearDetail()
             return
         }
-        loadDetail(account: message.accountId, id: id)
+        loadDetail(account: message.accountId, id: id, preferUnread: true)
     }
 
     private func clearDetail() {
@@ -759,7 +797,7 @@ final class AppStore {
         }
     }
 
-    func loadDetail(account: String, id: Int64, expanding: Bool = false) {
+    func loadDetail(account: String, id: Int64, expanding: Bool = false, preferUnread: Bool = false) {
         guard isMainWindowVisible, let engine else { return }
         detailTask?.cancel()
         let originalSelection = selection
@@ -774,12 +812,7 @@ final class AppStore {
                 // A directly opened notification may not be in the paged list.
                 let conversation = !expanding && groupedThreads && listedCount != 1
                     ? (try? engine.listThreadMessages(messageId: id)) ?? [] : []
-                let opened: FfiMessageSummary? = if conversation.count > 1 {
-                    conversation.first { !$0.isRead } ?? conversation.first { $0.id == id } ?? conversation.last
-                } else {
-                    nil
-                }
-                let activeID = opened?.id ?? id
+                let activeID = preferUnread ? conversation.first(where: { !$0.isRead })?.id ?? id : id
                 activeThreadMessageID = activeID
                 let loaded = try await engine.loadMessageDetail(accountId: account, messageId: activeID)
                 guard !Task.isCancelled, selection == originalSelection else { return }
@@ -938,7 +971,7 @@ final class AppStore {
         guard !ids.isEmpty, let engine else { return }
         do {
             try engine.archiveMessages(messageIds: ids)
-            removeFromSearch(ids)
+            didMoveMessages(ids)
         } catch MailError.ArchiveFolderMissing(let accountID) {
             pendingArchivePrompt = (accountID, accountNames[accountID] ?? accountID, ids)
         } catch {
@@ -947,10 +980,56 @@ final class AppStore {
     }
 
     func trash(ids: [Int64]) {
-        guard !ids.isEmpty, let engine else { return }
+        guard !isViewingTrash, !ids.isEmpty, let engine else { return }
         run {
             try engine.trashMessages(messageIds: ids)
-            removeFromSearch(ids)
+            didMoveMessages(ids)
+        }
+    }
+
+    func requestEmptyFolder(_ target: Mailbox) {
+        guard engine != nil, !isEmptyingFolders else { return }
+        switch target {
+        case .unified("trash"):
+            let trashFolders = accounts.flatMap { account in
+                folders[account.id, default: []].filter { $0.role == "trash" }
+            }
+            guard !trashFolders.isEmpty else {
+                showToast("尚未找到已删除邮件文件夹")
+                return
+            }
+            pendingEmptyFolderPrompt = (trashFolders, "所有账户的「已删除邮件」")
+        case let .folder(id, accountID, _):
+            guard let folder = folders[accountID]?.first(where: { $0.id == id }),
+                  folder.role == "trash" || folder.role == "junk" else { return }
+            let name = MailFolderPresentation.folderTitle(folder, accounts: accounts)
+            let accountName = accountNames[accountID] ?? accountID
+            pendingEmptyFolderPrompt = ([folder], "「\(accountName)」的「\(name)」")
+        default:
+            break
+        }
+    }
+
+    func emptyFolders(_ prompt: EmptyFolderPrompt) {
+        guard let engine, !isEmptyingFolders else { return }
+        isEmptyingFolders = true
+        perform {
+            var failures: [String] = []
+            for folder in prompt.folders {
+                do {
+                    try await engine.emptyFolder(folderId: folder.id)
+                } catch {
+                    let account = self.accountNames[folder.accountId] ?? folder.accountId
+                    failures.append("「\(account)」清空失败（\(message(for: error))）")
+                }
+            }
+            self.isEmptyingFolders = false
+            if !self.showingSearchResults, self.senderFilter == nil,
+               self.mailbox.role == "trash" || self.mailbox.role == "junk" {
+                self.reconcileSelection = self.selection
+            }
+            self.refresh()
+            self.showToast(failures.isEmpty ? "已清空\(prompt.scope)" : failures.joined(separator: "\n"))
         }
     }
 
@@ -959,12 +1038,30 @@ final class AppStore {
         guard !ids.isEmpty, let engine else { return false }
         do {
             try engine.moveMessages(messageIds: ids, toFolderId: folderID)
-            removeFromSearch(ids)
+            didMoveMessages(ids)
             return true
         } catch {
             showToast(message(for: error))
             return false
         }
+    }
+
+    func restoreToInbox(_ messages: [FfiMessageSummary]) {
+        guard isViewingTrash, !isEmptyingFolders else { return }
+        var moved: Set<Int64> = []
+        for (accountID, rows) in Dictionary(grouping: messages, by: \.accountId) {
+            guard let inbox = folders[accountID]?.first(where: { $0.role == "inbox" }) else {
+                let name = accountNames[accountID] ?? accountID
+                showToast("找不到「\(name)」的收件箱")
+                continue
+            }
+            withListActionIDs(rows) { ids in
+                if move(ids: ids, to: inbox.id) { moved.formUnion(ids) }
+            }
+        }
+        guard !moved.isEmpty else { return }
+        refreshList()
+        choose(selection.subtracting(moved))
     }
 
     func confirmCreateArchiveFolder(_ prompt: ArchivePrompt) {
@@ -991,7 +1088,7 @@ final class AppStore {
             }
             if create {
                 try await engine.createArchiveAndArchive(accountId: prompt.accountID, messageIds: accountMessages)
-                self.removeFromSearch(accountMessages)
+                self.didMoveMessages(accountMessages)
             } else {
                 try await engine.disableArchive(accountId: prompt.accountID)
                 self.showToast("已为该账户禁用存档")
@@ -1003,8 +1100,8 @@ final class AppStore {
         guard let engine, !messageIDs.isEmpty else { return }
         run {
             try engine.snoozeMessages(messageIds: messageIDs, wakeAt: wakeAt)
-            removeFromSearch(messageIDs)
-            try refreshAfterSnooze(engine, ids: messageIDs, removedFrom: "inbox")
+            didMoveMessages(messageIDs)
+            try refreshAfterSnooze(engine, ids: messageIDs)
         }
     }
 
@@ -1012,15 +1109,15 @@ final class AppStore {
         guard let engine, !messageIDs.isEmpty else { return }
         run {
             try engine.unsnoozeMessages(messageIds: messageIDs)
-            try refreshAfterSnooze(engine, ids: messageIDs, removedFrom: "snoozed")
+            try refreshAfterSnooze(engine, ids: messageIDs)
         }
     }
 
-    private func refreshAfterSnooze(_ engine: SimpleMailEngine, ids: [Int64], removedFrom role: String) throws {
-        if !showingSearchResults, senderFilter == nil, mailbox.role == role {
-            choose(selection.subtracting(ids))
-        }
+    private func refreshAfterSnooze(_ engine: SimpleMailEngine, ids: [Int64]) throws {
         counts = try engine.unifiedCounts()
+        if !showingSearchResults && mailbox.role == "snoozed" {
+            reconcileSelection.formUnion(selection.intersection(ids))
+        }
         refreshList()
         if let id = detail?.summary.id, ids.contains(id) { try updateDetailFlags(engine, id: id) }
         for index in searchResults.indices where ids.contains(searchResults[index].id) {
@@ -1067,14 +1164,19 @@ final class AppStore {
         inlineCompose = ComposeDraftState(store: self, account: account, replyingTo: detail, mode: mode)
     }
 
-    func openDraft(_ draft: FfiDraft) {
+    func openDraft(_ draft: FfiDraft, preservingInline: Bool = false) {
         if let existing = composeWindows.first(where: { $0.value.draftID == draft.id }) {
             openCompose?(ComposeWindowTarget(token: existing.key, draftID: draft.id))
             return
         }
         if inlineCompose?.draftID == draft.id { return }
-        guard closeInline() else { return }
-        inlineCompose = ComposeDraftState(store: self, draft: draft)
+        if preservingInline, inlineCompose != nil, let openCompose {
+            let editing = ComposeDraftState(store: self, draft: draft)
+            composeWindows[editing.token] = editing
+            openCompose(ComposeWindowTarget(token: editing.token, draftID: draft.id))
+        } else if closeInline() {
+            inlineCompose = ComposeDraftState(store: self, draft: draft)
+        }
     }
 
     @discardableResult
@@ -1092,7 +1194,7 @@ final class AppStore {
         perform {
             guard let engine = self.engine, let id = try await engine.recallOutbox(outboxId: item.id),
                   let draft = try engine.getDraft(draftId: id) else { return }
-            self.openDraft(draft)
+            self.openDraft(draft, preservingInline: true)
             self.refresh()
         }
     }

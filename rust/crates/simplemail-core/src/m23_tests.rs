@@ -21,11 +21,14 @@ use crate::{
     drafts::{DraftSyncer, load_local_draft, save_local_draft},
     outbox::{AlreadySendingOrSent, OutboxRunner},
     provider::{
-        DraftUploadOutcome, MailAddress, MailEvent, MailProvider, MessageLocation, MoveOutcome,
-        ProviderError, ProviderFuture, RemoteFolder, RemoteMessageState, SendOutcome,
-        SentCopyStatus,
+        DraftUploadOutcome, FolderRole, MailAddress, MailEvent, MailProvider, MessageLocation,
+        MessageMetadata, MoveOutcome, ProviderError, ProviderFuture, RemoteFolder,
+        RemoteMessageState, SendOutcome, SentCopyStatus,
     },
-    store::{MailStore, StoreResult, now, tests::account},
+    store::{
+        Draft, MailStore, StoreResult, now,
+        tests::{account, remote},
+    },
 };
 
 struct TestDir(PathBuf);
@@ -99,6 +102,7 @@ impl MailProvider for Server {
             }
             Ok(DraftUploadOutcome {
                 remote_ref: "remote-draft".into(),
+                gmail_message_id: None,
                 cleanup_warning: None,
             })
         })
@@ -137,6 +141,43 @@ impl MailProvider for Server {
     fn find_sent_by_message_id<'a>(&'a self, _: &'a str) -> ProviderFuture<'a, bool> {
         Box::pin(async { Ok(self.already_sent.load(Ordering::SeqCst)) })
     }
+}
+
+#[test]
+fn imap_draft_list_hides_only_the_matching_folder_epoch_and_uid() -> StoreResult<()> {
+    let store = MailStore::open_in_memory()?;
+    store.insert_account(&account("test", "imap"))?;
+    let drafts = store.upsert_folder("test", &remote("Drafts", Some(FolderRole::Drafts)))?;
+    store
+        .write_db()?
+        .execute("UPDATE folders SET uid_validity=7 WHERE id=?1", [drafts])?;
+    let local = Draft {
+        account_id: "test".into(),
+        subject: "Same subject".into(),
+        remote_ref: Some("Drafts\0".to_owned() + "7:4"),
+        ..Default::default()
+    };
+    store.save_draft(&local)?;
+    let metadata = MessageMetadata {
+        subject: local.subject,
+        ..Default::default()
+    };
+    let independent = store.upsert_imap_message(drafts, 3, &metadata)?;
+    let duplicate = store.upsert_imap_message(drafts, 4, &metadata)?;
+
+    let page = store.list_messages_page(Some(drafts), None, 0, None, 1)?;
+    assert_eq!(page.items[0].id, independent);
+    assert!(!page.has_more);
+    assert_eq!(store.editable_drafts(Some("test"))?.len(), 1);
+    assert!(store.message(duplicate)?.is_some());
+
+    store
+        .write_db()?
+        .execute("UPDATE folders SET uid_validity=8 WHERE id=?1", [drafts])?;
+    let page = store.list_messages_page(Some(drafts), None, 0, None, 1)?;
+    assert_eq!(page.items[0].id, duplicate);
+    assert!(page.has_more);
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

@@ -278,15 +278,14 @@ fn predict(
                             .retain(|loc| !matches!(loc.folder.as_str(), "INBOX" | "SPAM"));
                         set_label(state, "TRASH", true);
                     } else if folder.remote_name != GMAIL_ARCHIVE {
-                        if !was_snoozed
-                            && let Some(source) = gmail_move_source(
-                                state
-                                    .locations
-                                    .iter()
-                                    .map(|loc| loc.folder.as_str())
-                                    .filter(|name| *name != folder.remote_name),
-                            )
-                            .map(str::to_owned)
+                        if let Some(source) = gmail_move_source(
+                            state.locations.iter().map(|loc| loc.folder.as_str()),
+                            &folder.remote_name,
+                        )
+                        .filter(|source| {
+                            !was_snoozed || (folder.remote_name == "INBOX" && *source == "TRASH")
+                        })
+                        .map(str::to_owned)
                         {
                             set_label(state, &source, false);
                         }

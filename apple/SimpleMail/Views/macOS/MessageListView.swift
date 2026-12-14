@@ -95,6 +95,7 @@ struct MessageListView: View {
             Section {
                 ForEach(section.messages, id: \.id) { summary in
                     messageRow(summary, showsWakeTime: store.mailbox.role == "snoozed")
+                        .task { store.loadOlderIfNeeded(appearing: summary.id) }
                 }
             } header: {
                 sectionHeader(MailDateFormatter.sectionTitles[section.key], count: section.messages.count)
@@ -160,8 +161,13 @@ struct MessageListView: View {
             }
         }
         Divider()
-        Button("删除", systemImage: "trash", role: .destructive) {
-            store.withListActionIDs(selected) { store.trash(ids: $0) }
+        if store.isViewingTrash {
+            Button("恢复到收件箱", systemImage: "tray.and.arrow.down") { store.restoreToInbox(selected) }
+                .disabled(store.isEmptyingFolders)
+        } else {
+            Button("删除", systemImage: "trash", role: .destructive) {
+                store.withListActionIDs(selected) { store.trash(ids: $0) }
+            }
         }
     }
 
@@ -295,6 +301,11 @@ private struct MessageListHeader: View {
                 HStack(spacing: 8) {
                     if store.mailbox.role == "inbox" {
                         FocusSegmentBar(selection: $store.focusFilter)
+                    } else if store.isViewingTrash {
+                        HoverPillButton(title: "清空已删除邮件", systemImage: "trash", destructive: true) {
+                            store.requestEmptyFolder(store.mailbox)
+                        }
+                        .disabled(store.engine == nil || store.isEmptyingFolders)
                     }
                     Spacer(minLength: 0)
                     Menu {
@@ -742,7 +753,7 @@ private struct MessageRow: View {
                                 .layoutPriority(2)
                                 .accessibilityLabel("唤醒时间：\(wake)")
                         } else {
-                            Text(MailDateFormatter.listTimestamp(for: summary.receivedAt))
+                            Text(MailDateFormatter.listTimestamp(for: summary.listSortAt))
                                 .font(.system(size: 11.5, weight: hasUnread ? .semibold : .regular))
                                 .monospacedDigit()
                                 .foregroundStyle(timestampStyle)
@@ -819,14 +830,21 @@ private struct MessageRow: View {
                             store.withListActionIDs([summary]) { store.archive(ids: $0) }
                         }
                     }
-                    HoverIconButton(
-                        label: "删除",
-                        systemImage: "trash",
-                        hoverTint: MailTheme.Colors.danger,
-                        size: 24,
-                        iconSize: 12
-                    ) {
-                        store.withListActionIDs([summary]) { store.trash(ids: $0) }
+                    if store.isViewingTrash {
+                        HoverIconButton(label: "恢复到收件箱", systemImage: "tray.and.arrow.down", size: 24, iconSize: 12) {
+                            store.restoreToInbox([summary])
+                        }
+                        .disabled(store.isEmptyingFolders)
+                    } else {
+                        HoverIconButton(
+                            label: "删除",
+                            systemImage: "trash",
+                            hoverTint: MailTheme.Colors.danger,
+                            size: 24,
+                            iconSize: 12
+                        ) {
+                            store.withListActionIDs([summary]) { store.trash(ids: $0) }
+                        }
                     }
                 }
                 .padding(.horizontal, 4)
@@ -876,7 +894,7 @@ func mailKey(_ key: KeyPress, store: AppStore, reading: Bool = false) -> KeyPres
         else { store.withListActionIDs(selected, action) }
     }
     if key.key == .delete || key.key == .deleteForward {
-        apply { store.trash(ids: $0) }
+        if !store.isViewingTrash { apply { store.trash(ids: $0) } }
         return .handled
     }
     switch input {

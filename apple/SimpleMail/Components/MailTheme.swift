@@ -281,7 +281,7 @@ enum MailDateFormatter {
         let week = calendar.dateInterval(of: .weekOfYear, for: now)
         let month = calendar.dateInterval(of: .month, for: now)
         let groups = Dictionary(grouping: messages) { summary -> Int in
-            let date = Date(timeIntervalSince1970: Double(summary.receivedAt))
+            let date = Date(timeIntervalSince1970: Double(summary.listSortAt))
             if date >= today && date < tomorrow { return 0 }
             if date >= yesterday && date < today { return 1 }
             if let week, date >= week.start && date < week.end { return 2 }

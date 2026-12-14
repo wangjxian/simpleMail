@@ -93,7 +93,7 @@ struct PhoneComposeView: View {
                 }
                 Section("正文") {
                     formatBar
-                    RichComposeWebView(editor: editor, initialHTML: initial.bodyHtml, changed: { input.bodyHtml = $0 })
+                    RichComposeWebView(editor: editor, initialHTML: initial.bodyHtml, changed: { html, _ in input.bodyHtml = html })
                     .frame(minHeight: 250)
                     .listRowInsets(EdgeInsets())
                 }
