@@ -6,14 +6,16 @@ final class NetworkMonitor {
     private let monitor = NWPathMonitor()
 
     init(engine: SimpleMailEngine) {
-        let wasOnline = Mutex(false)
+        let lastRoute = Mutex<[String]?>(nil)
         monitor.pathUpdateHandler = { path in
-            let online = path.status == .satisfied
-            let recovered = wasOnline.withLock { previous in
-                defer { previous = online }
-                return online && !previous
+            // Wi-Fi/cellular handoffs and VPN reconnects keep the path satisfied but strand open
+            // connections, so any change of interfaces wakes the sync loops just like reconnecting.
+            let route = path.status == .satisfied ? path.availableInterfaces.map(\.name) : nil
+            let changed = lastRoute.withLock { previous in
+                defer { previous = route }
+                return route != nil && route != previous
             }
-            if recovered { try? engine.onNetworkOnline() }
+            if changed { try? engine.onNetworkOnline() }
         }
         monitor.start(queue: DispatchQueue(label: "dev.wangjx.SimpleMail.network"))
     }

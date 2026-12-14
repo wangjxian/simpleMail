@@ -22,9 +22,9 @@ struct SimpleMailiOSApp: App {
                 .tint(MailTheme.Colors.accent)
                 .preferredColorScheme(appearance.colorScheme)
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    if phase == .active { Task { await mailbox.start() } }
+                    if phase == .active { Task { await mailbox.resume() } }
                     if phase == .background {
-                        mailbox.engine?.releaseMemory()
+                        mailbox.suspend()
                         scheduleRefresh()
                     }
                 }
@@ -109,6 +109,7 @@ final class PhoneMailbox {
     private(set) var engine: SimpleMailEngine?
     private var monitor: NetworkMonitor?
     private var opening = false
+    @ObservationIgnored private var suspended = false
     private var refreshTask: Task<Void, Never>?
     private var manualSyncing = false
     private var syncFeedback: [String: PhoneSyncFeedback] = [:]
@@ -165,6 +166,22 @@ final class PhoneMailbox {
     }
 
     func syncIssue(for accountID: String) -> String? { syncFeedback[accountID]?.issue }
+
+    func suspend() {
+        suspended = true
+        engine?.releaseMemory()
+    }
+
+    /// iOS freezes the core's poll and retry timers while the app is suspended, and connections
+    /// opened before often died meanwhile, so sync right away instead of waiting out the timers.
+    func resume() async {
+        let wake = suspended && engine != nil
+        suspended = false
+        await start()
+        if wake, let engine {
+            Task.detached(priority: .utility) { try? engine.onNetworkOnline() }
+        }
+    }
 
     func start() async {
         if engine != nil {

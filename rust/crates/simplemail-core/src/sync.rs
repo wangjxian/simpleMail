@@ -60,11 +60,13 @@ pub struct PollConfig {
 
 impl Default for PollConfig {
     fn default() -> Self {
-        let idle = IdleConfig::default();
+        let interval = Duration::from_secs(60);
         Self {
-            interval: Duration::from_secs(60),
-            retry_base: idle.retry_base,
-            retry_max: idle.retry_max,
+            interval,
+            retry_base: IdleConfig::default().retry_base,
+            // A healthy account polls every minute, so a failed one should not wait longer than that
+            // to recover. Gmail's own Retry-After still extends the wait when it rate limits.
+            retry_max: interval,
         }
     }
 }
