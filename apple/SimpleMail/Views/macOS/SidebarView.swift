@@ -4,59 +4,6 @@ import SimpleMailCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-extension Mailbox {
-    static let unifiedFolders: [(key: String, title: String, icon: String)] = [
-        ("inbox", "收件箱", "tray"),
-        ("drafts", "草稿", "doc.text"),
-        ("outbox", "发件箱", "tray.and.arrow.up"),
-        ("archive", "存档", "archivebox"),
-        ("sent", "已发送邮件", "paperplane"),
-        ("snoozed", "已推迟", "clock"),
-        ("trash", "已删除邮件", "trash"),
-        ("junk", "垃圾邮件", "xmark.bin"),
-    ]
-
-    static func iconName(forRole role: String?, selected: Bool = false) -> String {
-        switch role {
-        case "inbox": selected ? "tray.fill" : "tray"
-        case "drafts": selected ? "doc.text.fill" : "doc.text"
-        case "outbox": selected ? "tray.and.arrow.up.fill" : "tray.and.arrow.up"
-        case "archive": selected ? "archivebox.fill" : "archivebox"
-        case "sent": selected ? "paperplane.fill" : "paperplane"
-        case "trash": selected ? "trash.fill" : "trash"
-        case "junk": selected ? "xmark.bin.fill" : "xmark.bin"
-        case "starred": selected ? "star.fill" : "star"
-        case "important": selected ? "bookmark.fill" : "bookmark"
-        case "snoozed": selected ? "clock.fill" : "clock"
-        default: selected ? "folder.fill" : "folder"
-        }
-    }
-
-    static func folderTitle(_ folder: FfiFolder, accounts: [FfiAccount]) -> String {
-        if let standard = unifiedFolders.first(where: { $0.key == folder.role }) {
-            return standard.title
-        }
-        switch folder.role {
-        case "starred": return "已加星标"
-        case "important": return "重要邮件"
-        default: break
-        }
-        guard accounts.contains(where: { $0.id == folder.accountId && $0.transport == "gmail_api" }) else {
-            return folder.name
-        }
-        switch folder.name {
-        case "CATEGORY_PERSONAL": return "主要"
-        case "CATEGORY_SOCIAL": return "社交"
-        case "CATEGORY_PROMOTIONS": return "推广"
-        case "CATEGORY_UPDATES": return "动态"
-        case "CATEGORY_FORUMS": return "论坛"
-        case "CHAT": return "聊天记录"
-        case "UNREAD": return "未读邮件"
-        default: return folder.name
-        }
-    }
-}
-
 struct MessageDrag: Codable, Transferable {
     let account: String
     let ids: [Int64]
@@ -100,12 +47,12 @@ struct SidebarView: View {
                 }
 
                 Section(isExpanded: expansion("unified")) {
-                    ForEach(Mailbox.unifiedFolders, id: \.key) { entry in
+                    ForEach(MailFolderPresentation.unifiedFolders, id: \.key) { entry in
                         let target = Mailbox.unified(entry.key)
                         let selected = store.mailbox == target
                         row(
                             entry.title,
-                            icon: Mailbox.iconName(forRole: entry.key, selected: selected),
+                            icon: MailFolderPresentation.iconName(forRole: entry.key, selected: selected),
                             count: count(entry.key),
                             target: target,
                             countLabel: entry.key == "snoozed" ? "共" : entry.key == "drafts" ? "草稿" : entry.key == "outbox" ? "发件箱邮件" : "未读邮件"
@@ -214,18 +161,18 @@ struct SidebarView: View {
 
     private func accountFolders(_ account: FfiAccount) -> some View {
         let folders = store.folders[account.id] ?? []
-        let common = Mailbox.unifiedFolders.compactMap { entry in
+        let common = MailFolderPresentation.unifiedFolders.compactMap { entry in
             entry.key == "snoozed" ? nil : folders.first { $0.role == entry.key }
         }
         let commonIDs = Set(common.map(\.id))
         let other = folders.filter { !commonIDs.contains($0.id) }
         return DisclosureGroup(isExpanded: expansion(account.id)) {
-            ForEach(Mailbox.unifiedFolders, id: \.key) { entry in
+            ForEach(MailFolderPresentation.unifiedFolders, id: \.key) { entry in
                 if entry.key == "outbox" {
                     let target = Mailbox.accountOutbox(account.id)
                     let selected = store.mailbox == target
                     let waiting = store.allOutbox.count { $0.accountId == account.id }
-                    row(entry.title, icon: Mailbox.iconName(forRole: entry.key, selected: selected),
+                    row(entry.title, icon: MailFolderPresentation.iconName(forRole: entry.key, selected: selected),
                         count: Int64(waiting), target: target, countLabel: "待发")
                 } else if let folder = common.first(where: { $0.role == entry.key }) {
                     item(folder)
@@ -240,7 +187,7 @@ struct SidebarView: View {
                     if !other.isEmpty {
                         Menu("其他文件夹") {
                             ForEach(other, id: \.id) { folder in
-                                Button(Mailbox.folderTitle(folder, accounts: store.accounts)) {
+                                Button(MailFolderPresentation.folderTitle(folder, accounts: store.accounts)) {
                                     guard store.closeInline() else { return }
                                     store.setExpanded(account.id, true)
                                     store.mailbox = .folder(folder.id, folder.accountId, folder.role)
@@ -405,8 +352,8 @@ struct SidebarView: View {
         let target = Mailbox.folder(folder.id, folder.accountId, folder.role)
         let selected = store.mailbox == target
         return row(
-            Mailbox.folderTitle(folder, accounts: store.accounts),
-            icon: Mailbox.iconName(forRole: folder.role, selected: selected),
+            MailFolderPresentation.folderTitle(folder, accounts: store.accounts),
+            icon: MailFolderPresentation.iconName(forRole: folder.role, selected: selected),
             count: folder.unread,
             target: target,
             dropTargeted: dropTargetedFolderID == folder.id

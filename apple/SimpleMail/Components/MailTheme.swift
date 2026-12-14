@@ -1,4 +1,9 @@
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
+import SimpleMailCore
 import SwiftUI
 
 // MARK: - Semantic Design Tokens
@@ -21,39 +26,40 @@ enum MailTheme {
     }
 
     enum Colors {
-        static let accent = Color(nsColor: dynamic(light: 0x2563EB, dark: 0x5B9BFF))
-        static let accentSoft = Color(nsColor: dynamicAlpha(light: 0x2563EB, lightAlpha: 0.11, dark: 0x5B9BFF, darkAlpha: 0.18))
-        static let accentBorder = Color(nsColor: dynamicAlpha(light: 0x2563EB, lightAlpha: 0.32, dark: 0x5B9BFF, darkAlpha: 0.42))
+        static let accent = dynamic(light: 0x2563EB, dark: 0x5B9BFF)
+        static let accentSoft = dynamicAlpha(light: 0x2563EB, lightAlpha: 0.11, dark: 0x5B9BFF, darkAlpha: 0.18)
+        static let accentBorder = dynamicAlpha(light: 0x2563EB, lightAlpha: 0.32, dark: 0x5B9BFF, darkAlpha: 0.42)
 
-        static let surfaceCanvas = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x1C1E22))
-        static let surfaceSubtle = Color(nsColor: dynamic(light: 0xF7F9FC, dark: 0x23262C))
-        static let surfaceElevated = Color(nsColor: dynamic(light: 0xFFFFFF, dark: 0x262A31))
-        static let surfaceMuted = Color(nsColor: dynamic(light: 0xF1F5F9, dark: 0x2C3038))
-        static let hoverFill = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.055, dark: 0xFFFFFF, darkAlpha: 0.08))
-        static let activeFill = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.09, dark: 0xFFFFFF, darkAlpha: 0.13))
-        static let hairline = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.085, dark: 0xFFFFFF, darkAlpha: 0.09))
-        static let border = Color(nsColor: dynamicAlpha(light: 0x0F172A, lightAlpha: 0.12, dark: 0xFFFFFF, darkAlpha: 0.14))
+        static let surfaceCanvas = dynamic(light: 0xFFFFFF, dark: 0x1C1E22)
+        static let surfaceSubtle = dynamic(light: 0xF7F9FC, dark: 0x23262C)
+        static let surfaceElevated = dynamic(light: 0xFFFFFF, dark: 0x262A31)
+        static let surfaceMuted = dynamic(light: 0xF1F5F9, dark: 0x2C3038)
+        static let hoverFill = dynamicAlpha(light: 0x0F172A, lightAlpha: 0.055, dark: 0xFFFFFF, darkAlpha: 0.08)
+        static let activeFill = dynamicAlpha(light: 0x0F172A, lightAlpha: 0.09, dark: 0xFFFFFF, darkAlpha: 0.13)
+        static let hairline = dynamicAlpha(light: 0x0F172A, lightAlpha: 0.085, dark: 0xFFFFFF, darkAlpha: 0.09)
+        static let border = dynamicAlpha(light: 0x0F172A, lightAlpha: 0.12, dark: 0xFFFFFF, darkAlpha: 0.14)
 
-        static let success = Color(nsColor: dynamic(light: 0x059669, dark: 0x34D399))
-        static let successSoft = Color(nsColor: dynamicAlpha(light: 0x059669, lightAlpha: 0.11, dark: 0x34D399, darkAlpha: 0.16))
-        static let warning = Color(nsColor: dynamic(light: 0xD97706, dark: 0xFBBF24))
-        static let warningSoft = Color(nsColor: dynamicAlpha(light: 0xD97706, lightAlpha: 0.12, dark: 0xFBBF24, darkAlpha: 0.16))
-        static let danger = Color(nsColor: dynamic(light: 0xDC2626, dark: 0xF87171))
-        static let dangerSoft = Color(nsColor: dynamicAlpha(light: 0xDC2626, lightAlpha: 0.11, dark: 0xF87171, darkAlpha: 0.18))
-        static let star = Color(nsColor: dynamic(light: 0xEAB308, dark: 0xFACC15))
+        static let success = dynamic(light: 0x059669, dark: 0x34D399)
+        static let successSoft = dynamicAlpha(light: 0x059669, lightAlpha: 0.11, dark: 0x34D399, darkAlpha: 0.16)
+        static let warning = dynamic(light: 0xD97706, dark: 0xFBBF24)
+        static let warningSoft = dynamicAlpha(light: 0xD97706, lightAlpha: 0.12, dark: 0xFBBF24, darkAlpha: 0.16)
+        static let danger = dynamic(light: 0xDC2626, dark: 0xF87171)
+        static let dangerSoft = dynamicAlpha(light: 0xDC2626, lightAlpha: 0.11, dark: 0xF87171, darkAlpha: 0.18)
+        static let star = dynamic(light: 0xEAB308, dark: 0xFACC15)
 
-        private static func dynamic(light: UInt32, dark: UInt32) -> NSColor {
-            NSColor(name: nil) { appearance in
+#if os(macOS)
+        private static func dynamic(light: UInt32, dark: UInt32) -> Color {
+            Color(nsColor: NSColor(name: nil) { appearance in
                 let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                 return hexColor(isDark ? dark : light, alpha: 1.0)
-            }
+            })
         }
 
-        private static func dynamicAlpha(light: UInt32, lightAlpha: CGFloat, dark: UInt32, darkAlpha: CGFloat) -> NSColor {
-            NSColor(name: nil) { appearance in
+        private static func dynamicAlpha(light: UInt32, lightAlpha: CGFloat, dark: UInt32, darkAlpha: CGFloat) -> Color {
+            Color(nsColor: NSColor(name: nil) { appearance in
                 let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
                 return hexColor(isDark ? dark : light, alpha: isDark ? darkAlpha : lightAlpha)
-            }
+            })
         }
 
         private static func hexColor(_ hex: UInt32, alpha: CGFloat) -> NSColor {
@@ -64,6 +70,24 @@ enum MailTheme {
                 alpha: alpha
             )
         }
+#else
+        private static func dynamic(light: UInt32, dark: UInt32) -> Color {
+            dynamicAlpha(light: light, lightAlpha: 1, dark: dark, darkAlpha: 1)
+        }
+
+        private static func dynamicAlpha(light: UInt32, lightAlpha: CGFloat, dark: UInt32, darkAlpha: CGFloat) -> Color {
+            Color(uiColor: UIColor { traits in
+                let isDark = traits.userInterfaceStyle == .dark
+                let hex = isDark ? dark : light
+                return UIColor(
+                    red: CGFloat((hex >> 16) & 0xFF) / 255,
+                    green: CGFloat((hex >> 8) & 0xFF) / 255,
+                    blue: CGFloat(hex & 0xFF) / 255,
+                    alpha: isDark ? darkAlpha : lightAlpha
+                )
+            })
+        }
+#endif
     }
 
     static func animation(_ reducedMotion: Bool, duration: Double = 0.16) -> Animation? {
@@ -102,6 +126,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         AppearanceMode(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .system
     }
 
+    #if os(macOS)
     @MainActor
     func apply() {
         NSApp.appearance = switch self {
@@ -110,8 +135,18 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         case .dark: NSAppearance(named: .darkAqua)
         }
     }
+    #else
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+    #endif
 }
 
+#if os(macOS)
 extension View {
     /// Renders a `Menu` with its custom label exactly as drawn: no system tint, no extra indicator chevron.
     func mailMenuStyle() -> some View {
@@ -122,12 +157,16 @@ extension View {
     }
 }
 
+#endif
+
 // MARK: - Harmonious Sender Avatar
 
 struct SenderAvatar: View {
     let name: String
     let email: String
     var size: CGFloat = 36
+    @AppStorage(SenderIconStore.enabledKey) private var brandIcons = true
+    @State private var loaded: (host: String, icon: SenderIcon?)?
 
     private static let palette: [(top: Color, bottom: Color)] = [
         (Color(red: 0.23, green: 0.51, blue: 0.96), Color(red: 0.15, green: 0.39, blue: 0.92)), // Cobalt
@@ -171,8 +210,30 @@ struct SenderAvatar: View {
     }
 
     var body: some View {
-        let colors = gradientColors
+        let host = brandIcons ? SenderIconStore.host(for: email) : nil
+        let icon = host.flatMap { host in
+            loaded?.host == host ? loaded?.icon : SenderIconStore.shared.cachedIcon(for: host) ?? nil
+        }
         ZStack {
+            if let icon {
+                brand(icon)
+            } else {
+                monogram
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .task(id: host) {
+            guard let host else { return }
+            let icon = await SenderIconStore.shared.icon(for: host)
+            guard !Task.isCancelled else { return }
+            loaded = (host, icon)
+        }
+    }
+
+    private var monogram: some View {
+        let colors = gradientColors
+        return ZStack {
             Circle()
                 .fill(LinearGradient(colors: [colors.top, colors.bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
             Circle()
@@ -182,14 +243,65 @@ struct SenderAvatar: View {
                 .foregroundStyle(.white)
                 .minimumScaleFactor(0.75)
         }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+    }
+
+    private func brand(_ icon: SenderIcon) -> some View {
+        let image = Image(decorative: icon.image, scale: 1).resizable().interpolation(.high)
+        return ZStack {
+            Circle().fill(icon.darkPlate ? Color(red: 0.12, green: 0.14, blue: 0.17) : .white)
+            if icon.fillsAvatar {
+                image.scaledToFill().frame(width: size, height: size).clipShape(Circle())
+            } else {
+                image.scaledToFit().frame(width: size * 0.62, height: size * 0.62)
+            }
+            Circle().strokeBorder(MailTheme.Colors.border, lineWidth: 0.5)
+        }
     }
 }
 
 // MARK: - Smart Relative Dates
 
+struct MessageDateSection {
+    let key: Int
+    let messages: [FfiMessageSummary]
+}
+
+typealias ArchivePrompt = (accountID: String, accountLabel: String, messageIDs: [Int64])
+
 enum MailDateFormatter {
+    static let sectionTitles = ["今天", "昨天", "本周", "本月", "更早"]
+
+    static func sections(_ messages: [FfiMessageSummary]) -> [MessageDateSection] {
+        guard !messages.isEmpty else { return [] }
+        let calendar = Calendar.current
+        let now = Date.now
+        let today = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        let week = calendar.dateInterval(of: .weekOfYear, for: now)
+        let month = calendar.dateInterval(of: .month, for: now)
+        let groups = Dictionary(grouping: messages) { summary -> Int in
+            let date = Date(timeIntervalSince1970: Double(summary.receivedAt))
+            if date >= today && date < tomorrow { return 0 }
+            if date >= yesterday && date < today { return 1 }
+            if let week, date >= week.start && date < week.end { return 2 }
+            if let month, date >= month.start && date < month.end { return 3 }
+            return 4
+        }
+        return groups.keys.sorted().map { MessageDateSection(key: $0, messages: groups[$0] ?? []) }
+    }
+
+    static func snoozePresets(after now: Date, calendar: Calendar) -> [(title: String, date: Date)] {
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
+        let dates = [
+            ("今天晚些时候 (+3h)", Optional(now.addingTimeInterval(3 * 3600))),
+            ("明天上午 (09:00)", tomorrow.flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }),
+            ("本周末 (周六 09:00)", calendar.nextDate(after: now, matching: DateComponents(hour: 9, minute: 0, second: 0, weekday: 7), matchingPolicy: .nextTime)),
+            ("下周一 (09:00)", tomorrow.flatMap { calendar.nextDate(after: $0, matching: DateComponents(hour: 9, minute: 0, second: 0, weekday: 2), matchingPolicy: .nextTime) }),
+        ]
+        return dates.compactMap { label, date in date.map { (label, $0) } }
+    }
+
     static func listTimestamp(for epochSeconds: Int64, now: Date = .now) -> String {
         let date = Date(timeIntervalSince1970: Double(epochSeconds))
         let calendar = Calendar.current
@@ -591,5 +703,91 @@ struct FlowLayout: Layout {
                 proposal: ProposedViewSize(width: frame.width, height: frame.height)
             )
         }
+    }
+}
+
+enum Mailbox: Hashable {
+    case unified(String)
+    case folder(Int64, String, String?)
+    case accountOutbox(String)
+
+    var accountID: String? {
+        switch self {
+        case let .folder(_, account, _), let .accountOutbox(account): account
+        case .unified: nil
+        }
+    }
+
+    var showsAccountBadges: Bool { accountID == nil }
+
+    var role: String? {
+        switch self {
+        case let .unified(role), let .folder(_, _, role?): role
+        case .accountOutbox: "outbox"
+        case .folder: nil
+        }
+    }
+}
+
+enum MailFolderPresentation {
+    static let unifiedFolders: [(key: String, title: String, icon: String)] = [
+        ("inbox", "收件箱", "tray"),
+        ("drafts", "草稿", "doc.text"),
+        ("outbox", "发件箱", "tray.and.arrow.up"),
+        ("archive", "存档", "archivebox"),
+        ("sent", "已发送邮件", "paperplane"),
+        ("snoozed", "已推迟", "clock"),
+        ("trash", "已删除邮件", "trash"),
+        ("junk", "垃圾邮件", "xmark.bin"),
+    ]
+
+    static func iconName(forRole role: String?, selected: Bool = false) -> String {
+        switch role {
+        case "inbox": selected ? "tray.fill" : "tray"
+        case "drafts": selected ? "doc.text.fill" : "doc.text"
+        case "outbox": selected ? "tray.and.arrow.up.fill" : "tray.and.arrow.up"
+        case "archive": selected ? "archivebox.fill" : "archivebox"
+        case "sent": selected ? "paperplane.fill" : "paperplane"
+        case "trash": selected ? "trash.fill" : "trash"
+        case "junk": selected ? "xmark.bin.fill" : "xmark.bin"
+        case "starred": selected ? "star.fill" : "star"
+        case "important": selected ? "bookmark.fill" : "bookmark"
+        case "snoozed": selected ? "clock.fill" : "clock"
+        default: selected ? "folder.fill" : "folder"
+        }
+    }
+
+    static func folderTitle(_ folder: FfiFolder, accounts: [FfiAccount]) -> String {
+        if let standard = unifiedFolders.first(where: { $0.key == folder.role }) {
+            return standard.title
+        }
+        switch folder.role {
+        case "starred": return "已加星标"
+        case "important": return "重要邮件"
+        default: break
+        }
+        guard accounts.contains(where: { $0.id == folder.accountId && $0.transport == "gmail_api" }) else {
+            return folder.name
+        }
+        switch folder.name {
+        case "CATEGORY_PERSONAL": return "主要"
+        case "CATEGORY_SOCIAL": return "社交"
+        case "CATEGORY_PROMOTIONS": return "推广"
+        case "CATEGORY_UPDATES": return "动态"
+        case "CATEGORY_FORUMS": return "论坛"
+        case "CHAT": return "聊天记录"
+        case "UNREAD": return "未读邮件"
+        default: return folder.name
+        }
+    }
+}
+
+extension Color {
+    init?(hex: String) {
+        let bytes = hex.utf8
+        guard bytes.count == 7, bytes.first == 35,
+              bytes.dropFirst().allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+              let rgb = UInt32(hex.dropFirst(), radix: 16) else { return nil }
+        self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
     }
 }

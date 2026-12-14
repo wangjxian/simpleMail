@@ -115,19 +115,7 @@ final class ComposeDraftState {
     func attach(_ urls: [URL]) {
         for url in urls {
             do {
-                let allowed = url.startAccessingSecurityScopedResource()
-                defer { if allowed { url.stopAccessingSecurityScopedResource() } }
-                let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentTypeKey])
-                guard info.isRegularFile == true, info.isSymbolicLink != true,
-                      let size = info.fileSize, size <= 20 * 1024 * 1024 else {
-                    throw AppError("请选择不超过 20 MB 的普通文件")
-                }
-                let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                let folder = support.appendingPathComponent("dev.wangjx.SimpleMail/compose-files/\(UUID().uuidString)", isDirectory: true)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                let local = folder.appendingPathComponent(url.lastPathComponent)
-                try FileManager.default.copyItem(at: url, to: local)
-                input.attachments.append(FfiComposeAttachment(path: local.path, filename: url.lastPathComponent, mimeType: info.contentType?.preferredMIMEType ?? "application/octet-stream"))
+                input.attachments.append(try stageComposeAttachment(url))
                 changed()
             } catch { store.showToast(message(for: error)) }
         }

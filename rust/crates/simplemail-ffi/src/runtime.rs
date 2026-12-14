@@ -340,6 +340,8 @@ impl SimpleMailEngine {
                 .map_err(failure)?,
         );
         let cache = LocalCache::new(cache_dir).await.map_err(failure)?;
+        #[cfg(target_os = "ios")]
+        cache.rebase_ios_paths(&store).await.map_err(failure)?;
         let cache_cleanup = cache.prune_orphans(&store).await;
         let outbox_cleanup = OutboxRunner::prune_orphans(&store, &cache).await;
         let runtime = build_runtime()?;

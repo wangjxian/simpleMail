@@ -1,4 +1,10 @@
+#if os(macOS)
 import AppKit
+private typealias RichComposeRepresentable = NSViewRepresentable
+#else
+import UIKit
+private typealias RichComposeRepresentable = UIViewRepresentable
+#endif
 import SwiftUI
 import WebKit
 
@@ -6,12 +12,19 @@ import WebKit
 final class RichEditor {
     weak var web: WKWebView?
 
+    static func isAllowedLink(_ value: String) -> Bool {
+        guard let url = URL(string: value), let scheme = url.scheme?.lowercased() else { return false }
+        if scheme == "mailto" { return !url.path.isEmpty }
+        return ["http", "https"].contains(scheme) && url.host != nil
+    }
+
     func command(_ name: String, value: String? = nil) {
         if name == "createLink" {
-            guard let value, let url = URL(string: value), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? ""),
-                  url.scheme?.lowercased() == "mailto" ? !url.path.isEmpty : url.host != nil else { return }
+            guard let value, Self.isAllowedLink(value) else { return }
         }
+#if os(macOS)
         web?.window?.makeFirstResponder(web)
+#endif
         web?.callAsyncJavaScript("window.smCommand(name, value)", arguments: ["name": name, "value": value ?? ""], in: nil, in: .defaultClient, completionHandler: nil)
     }
 
@@ -21,32 +34,65 @@ final class RichEditor {
 
     func currentHTML() async -> String? {
         guard let web else { return nil }
-        return try? await web.callAsyncJavaScript("return document.getElementById('editor').innerHTML", arguments: [:], in: nil, contentWorld: .defaultClient) as? String
+        return try? await web.callAsyncJavaScript("return window.smCommand ? document.getElementById('editor').innerHTML : null",
+                                                  arguments: [:], in: nil, contentWorld: .defaultClient) as? String
     }
 }
 
-struct RichComposeWebView: NSViewRepresentable {
+struct RichComposeWebView: RichComposeRepresentable {
     let editor: RichEditor
     let initialHTML: String
     var changed: (String) -> Void
-    var attach: ([URL]) -> Void
+    var attach: ([URL]) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(initialHTML: initialHTML, changed: changed) }
 
-    func makeNSView(context: Context) -> WKWebView {
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+
+    func updateNSView(_ web: WKWebView, context: Context) {
+        context.coordinator.changed = changed
+        (web as? EditorWebView)?.attach = attach
+    }
+
+    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) { dismantle(web) }
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
+
+    func updateUIView(_ web: WKWebView, context: Context) { context.coordinator.changed = changed }
+
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) { dismantle(web) }
+    #endif
+
+    private static func dismantle(_ web: WKWebView) {
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "compose", contentWorld: .defaultClient)
+    }
+
+    private func makeWebView(coordinator: Coordinator) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        configuration.userContentController.add(context.coordinator, contentWorld: .defaultClient, name: "compose")
+        configuration.userContentController.add(coordinator, contentWorld: .defaultClient, name: "compose")
+        #if os(macOS)
         let web = EditorWebView(frame: .zero, configuration: configuration)
         web.setValue(false, forKey: "drawsBackground")
         web.useUnobscuredViewport()
         web.attach = attach
         web.registerForDraggedTypes([.fileURL])
-        web.navigationDelegate = context.coordinator
+        let viewport = ""
+        let phoneStyle = ""
+        #else
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        let viewport = #"<meta name="viewport" content="width=device-width, initial-scale=1">"#
+        let phoneStyle = "html, body { font: -apple-system-body; line-height: 1.55; }"
+        #endif
+        web.navigationDelegate = coordinator
         editor.web = web
         web.loadHTMLString("""
         <!doctype html><meta charset="utf-8">
+        \(viewport)
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src sm-cid: data:; style-src 'unsafe-inline';">
         <style>
         :root { color-scheme: light dark; }
@@ -58,6 +104,7 @@ struct RichComposeWebView: NSViewRepresentable {
             font: 14.5px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
             -webkit-font-smoothing: antialiased;
         }
+        \(phoneStyle)
         #editor {
             box-sizing: border-box;
             min-height: 100vh;
@@ -92,15 +139,7 @@ struct RichComposeWebView: NSViewRepresentable {
         return web
     }
 
-    func updateNSView(_ web: WKWebView, context: Context) {
-        context.coordinator.changed = changed
-        (web as? EditorWebView)?.attach = attach
-    }
-
-    static func dismantleNSView(_ web: WKWebView, coordinator: Coordinator) {
-        web.configuration.userContentController.removeScriptMessageHandler(forName: "compose", contentWorld: .defaultClient)
-    }
-
+    #if os(macOS)
     final class EditorWebView: WKWebView {
         var attach: (([URL]) -> Void)?
 
@@ -119,6 +158,8 @@ struct RichComposeWebView: NSViewRepresentable {
             return true
         }
     }
+
+    #endif
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {

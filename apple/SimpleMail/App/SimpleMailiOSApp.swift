@@ -1,37 +1,56 @@
+import BackgroundTasks
 import Foundation
 import Observation
 import OSLog
 import SimpleMailCore
 import SwiftUI
+import UIKit
+import UserNotifications
 
 @main
 struct SimpleMailiOSApp: App {
+    private static let refreshID = "dev.wangjx.SimpleMail.ios.refresh"
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
     @State private var mailbox = PhoneMailbox()
+
+    init() { UNUserNotificationCenter.current().delegate = NotificationBridge.shared }
 
     var body: some Scene {
         WindowGroup {
             PhoneMailboxView(mailbox: mailbox)
+                .tint(MailTheme.Colors.accent)
+                .preferredColorScheme(appearance.colorScheme)
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active { Task { await mailbox.start() } }
-                    if phase == .background { mailbox.engine?.releaseMemory() }
+                    if phase == .background {
+                        mailbox.engine?.releaseMemory()
+                        scheduleRefresh()
+                    }
                 }
         }
+        .backgroundTask(.appRefresh(Self.refreshID)) {
+            await mailbox.refreshInBackground()
+            await scheduleRefresh()
+        }
+    }
+
+    @MainActor
+    private func scheduleRefresh() {
+        guard UIApplication.shared.backgroundRefreshStatus == .available,
+              mailbox.accounts.contains(where: { !$0.syncPaused }) else { return }
+        let request = BGAppRefreshTaskRequest(identifier: Self.refreshID)
+        request.earliestBeginDate = .now.addingTimeInterval(15 * 60)
+        do { try BGTaskScheduler.shared.submit(request) }
+        catch { Logger(subsystem: "dev.wangjx.SimpleMail.ios", category: "Background").debug("Background refresh unavailable: \(error.localizedDescription)") }
     }
 }
 
-enum PhoneFolder: String, CaseIterable, Identifiable {
-    case inbox, sent, drafts, outbox
-
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .inbox: "收件箱"
-        case .sent: "已发送"
-        case .drafts: "草稿箱"
-        case .outbox: "发件箱"
-        }
-    }
+struct PhoneNotificationRoute: Equatable {
+    let id = UUID()
+    let accountID: String
+    let messageID: Int64
+    let outbox: Bool
 }
 
 struct PhoneArchivePrompt {
@@ -39,9 +58,56 @@ struct PhoneArchivePrompt {
     let messageIDs: [Int64]
 }
 
+private struct PhoneMailboxInfo: Sendable {
+    let accounts: [FfiAccount]
+    let favorites: [FfiFolder]
+    let counts: FfiUnifiedCounts
+    let general: FfiGeneralSettings
+    let folders: [String: [FfiFolder]]
+
+    static func read(_ engine: SimpleMailEngine) async throws -> Self {
+        let accounts = try engine.listAccounts()
+        let folders = try Dictionary(uniqueKeysWithValues: accounts.map { account in
+            (account.id, try engine.listFolders(accountId: account.id))
+        })
+        return try Self(accounts: accounts, favorites: engine.listFavoriteFolders(),
+                        counts: engine.unifiedCounts(), general: engine.getGeneralSettings(), folders: folders)
+    }
+}
+
+private struct PhoneMailboxPage: Sendable {
+    let drafts: [FfiDraft]
+    let outbox: [FfiOutboxItem]
+    let messages: [FfiMessageSummary]
+    let sections: [MessageDateSection]?
+    let nextCursor: MessagePageCursor?
+    let hasMore: Bool
+
+    static func read(_ engine: SimpleMailEngine, mailbox: Mailbox, scope: MessageListScope?,
+                     filter: FfiMessageListFilter, cursor: MessagePageCursor?, limit: UInt32,
+                     previous: [FfiMessageSummary]) async throws -> Self {
+        try Task.checkCancellation()
+        let role = filter.senderAddr == nil ? mailbox.role : nil
+        let drafts = role == "drafts" ? try engine.listDrafts(accountId: mailbox.accountID) : []
+        let outbox = role == "outbox" ? try engine.listOutbox(accountId: mailbox.accountID) : []
+        let page = try scope.map { try engine.listMessagesPage(scope: $0, filter: filter, cursor: cursor, limit: limit) }
+        try Task.checkCancellation()
+        var items = page?.items ?? []
+        if cursor != nil {
+            let existing = Set(previous.map(\.id))
+            items = previous + items.filter { !existing.contains($0.id) }
+        }
+        return Self(drafts: drafts, outbox: outbox, messages: items,
+                    sections: items == previous ? nil : MailDateFormatter.sections(items),
+                    nextCursor: page?.nextCursor, hasMore: page?.hasMore ?? false)
+    }
+}
+
 @MainActor @Observable
 final class PhoneMailbox {
+    let translation = AppleTranslationBridge()
     private(set) var engine: SimpleMailEngine?
+    private var monitor: NetworkMonitor?
     private var opening = false
     private var refreshTask: Task<Void, Never>?
     private var manualSyncing = false
@@ -49,22 +115,42 @@ final class PhoneMailbox {
     private(set) var allSyncError: String?
     private(set) var accounts: [FfiAccount] = []
     private(set) var messages: [FfiMessageSummary] = []
+    private(set) var messageRevision = 0
+    @ObservationIgnored private var listTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingReload = false
+    @ObservationIgnored private var scrollingMessages = false
+    @ObservationIgnored private var deferredMailUpdate = false
+    private(set) var loadingPage = false
+    private(set) var dateSections: [MessageDateSection] = []
     private(set) var drafts: [FfiDraft] = []
     private(set) var outbox: [FfiOutboxItem] = []
     private(set) var hasMore = false
     let search = PhoneMailSearch()
     private var messageLimit: UInt32 = 50
-    var folder: PhoneFolder = .inbox { didSet { changeScope() } }
-    var accountID: String? {
+    private var nextCursor: MessagePageCursor?
+    private(set) var folders: [String: [FfiFolder]] = [:]
+    private(set) var favorites: [FfiFolder] = []
+    private(set) var counts = FfiUnifiedCounts(inbox: 0, drafts: 0, outbox: 0, archive: 0, sent: 0, trash: 0, junk: 0, snoozed: 0)
+    private(set) var general: FfiGeneralSettings?
+    var scope: Mailbox = .unified("inbox") {
         didSet {
-            search.accountID = accountID
+            guard scope != oldValue else { return }
+            sender = nil
+            filter = .all
+            inboxFocus = .focused
             changeScope()
         }
     }
-    var inboxFocus: FfiFocusFilter = .focused { didSet { changeScope() } }
+    var accountID: String? { scope.accountID }
+    var isInbox: Bool { scope.role == "inbox" && sender == nil }
+    var groupsThreads: Bool { sender != nil || !["drafts", "outbox", "snoozed"].contains(scope.role ?? "") }
+    private(set) var sender: FfiAddress?
+    var inboxFocus: FfiFocusFilter = .focused { didSet { if inboxFocus != oldValue { changeScope() } } }
+    var filter: MessageFilter = .all { didSet { if filter != oldValue { changeScope() } } }
     var readError: String?
     var notice: String?
     var archivePrompt: PhoneArchivePrompt?
+    var notificationRoute: PhoneNotificationRoute?
     private(set) var resolvingArchive = false
 
     private let logger = Logger(subsystem: "dev.wangjx.SimpleMail.ios", category: "Core")
@@ -102,13 +188,17 @@ final class PhoneMailbox {
                 dbPath: support.appending(path: "mail.db").path,
                 cacheDir: support.appending(path: "cache", directoryHint: .isDirectory).path,
                 proxyResolver: SystemProxyBridge(), secretStore: KeychainSecretStore(),
-                appleTranslator: callbacks, notificationBridge: NotificationBridge.shared,
+                appleTranslator: translation, notificationBridge: NotificationBridge.shared,
                 eventListener: callbacks
             )
-            accounts = try core.listAccounts()
+            apply(try await PhoneMailboxInfo.read(core))
             engine = core
+            monitor = NetworkMonitor(engine: core)
             search.connect(core)
-            reload()
+            reloadMessages()
+            NotificationBridge.shared.routeClicks { [weak self] account, message, outbox in
+                self?.notificationRoute = .init(accountID: account, messageID: message, outbox: outbox)
+            }
             logger.notice("Rust listAccounts succeeded (count=\(self.accounts.count, privacy: .public))")
         } catch {
             readError = phoneError(error)
@@ -116,62 +206,175 @@ final class PhoneMailbox {
     }
 
     private func changeScope() {
+        if listTask != nil {
+            listTask?.cancel()
+            listTask = nil
+            pendingReload = true
+        }
         messageLimit = 50
+        nextCursor = nil
         messages = []
+        dateSections = []
         drafts = []
         outbox = []
         hasMore = false
-        reload()
+        reloadMessages()
+    }
+
+    func filterBySender(_ address: FfiAddress?) {
+        guard sender != address else { return }
+        sender = address
+        filter = .all
+        changeScope()
     }
 
     func loadMore() {
-        messageLimit += 50
-        reload()
+        guard let nextCursor, listTask == nil else { return }
+        reloadMessages(older: nextCursor)
     }
 
-    private func messageScope(_ engine: SimpleMailEngine) throws -> MessageListScope? {
-        guard let accountID else { return .unified(role: folder.rawValue) }
-        return try engine.listFolders(accountId: accountID)
-            .first { $0.role == folder.rawValue }.map { .folder(folderId: $0.id) }
+    private var messageScope: MessageListScope? {
+        if sender != nil { return .unified(role: "all") }
+        switch scope {
+        case .unified(let role) where role != "drafts" && role != "outbox": return .unified(role: role)
+        case .folder(let id, _, _): return .folder(folderId: id)
+        default: return nil
+        }
+    }
+
+    private func apply(_ info: PhoneMailboxInfo) {
+        if accounts != info.accounts { accounts = info.accounts }
+        if favorites != info.favorites { favorites = info.favorites }
+        if counts != info.counts { counts = info.counts }
+        if general != info.general { general = info.general }
+        if folders != info.folders { folders = info.folders }
     }
 
     func reload() {
-        guard let engine else { return }
-        do {
-            accounts = try engine.listAccounts()
-            if folder == .outbox {
-                outbox = try engine.listOutbox(accountId: accountID)
-            } else if folder == .drafts {
-                drafts = try engine.listDrafts(accountId: accountID)
-            } else if let scope = try messageScope(engine) {
-                if folder == .inbox {
-                    let filter = FfiMessageListFilter(focus: inboxFocus, unreadOnly: false, starredOnly: false,
-                                                      hasAttachments: false, senderAddr: nil, groupedThreads: true)
-                    let page = try engine.listMessagesPage(scope: scope, filter: filter, cursor: nil, limit: messageLimit)
-                    messages = page.items
-                    hasMore = page.hasMore
-                } else {
-                    let rows = try engine.listMessages(scope: scope, filter: .all, limit: messageLimit + 1, offset: 0)
-                    messages = Array(rows.prefix(Int(messageLimit)))
-                    hasMore = rows.count > Int(messageLimit)
-                }
-            } else {
-                messages = []
-                hasMore = false
-            }
-            readError = nil
-        } catch { readError = phoneError(error) }
+        pendingReload = true
+        if listTask == nil { reloadMessages() }
     }
 
-    func sync() async {
-        guard !syncing, let engine else { return }
-        let target = accountID
+    func setScrollingMessages(_ scrolling: Bool) {
+        scrollingMessages = scrolling
+        if !scrolling && deferredMailUpdate {
+            deferredMailUpdate = false
+            reload()
+        }
+    }
+
+    private func reloadMessages(older: MessagePageCursor? = nil) {
+        guard let engine else { return }
+        loadingPage = true
+        listTask = Task {
+            guard !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    listTask = nil
+                    loadingPage = false
+                    if pendingReload { reloadMessages() }
+                }
+            }
+            do {
+                if pendingReload {
+                    pendingReload = false
+                    let info = try await PhoneMailboxInfo.read(engine)
+                    try Task.checkCancellation()
+                    apply(info)
+                }
+                let filter = FfiMessageListFilter(focus: isInbox ? inboxFocus : .all, unreadOnly: filter == .unread,
+                    starredOnly: filter == .starred, hasAttachments: filter == .withAttachments,
+                    senderAddr: sender?.email, groupedThreads: groupsThreads)
+                let page = try await PhoneMailboxPage.read(engine, mailbox: scope, scope: messageScope,
+                    filter: filter, cursor: older, limit: older == nil ? messageLimit : 50, previous: messages)
+                try Task.checkCancellation()
+                if drafts != page.drafts { drafts = page.drafts }
+                if outbox != page.outbox { outbox = page.outbox }
+                if let sections = page.sections {
+                    messages = page.messages
+                    dateSections = sections
+                    messageRevision &+= 1
+                }
+                if older != nil { messageLimit = UInt32(clamping: messages.count) }
+                nextCursor = page.nextCursor
+                hasMore = page.hasMore
+                readError = nil
+            } catch {
+                if !Task.isCancelled { readError = phoneError(error) }
+            }
+        }
+    }
+
+    func perform(_ action: () throws -> Void) {
+        do { try action() } catch { notice = phoneError(error) }
+    }
+
+    func perform(_ action: @MainActor () async throws -> Void) async {
+        do { try await action(); reload() } catch { notice = phoneError(error) }
+    }
+
+    func count(for role: String) -> Int64 {
+        switch role {
+        case "inbox": counts.inbox
+        case "drafts": counts.drafts
+        case "outbox": counts.outbox
+        case "archive": counts.archive
+        case "sent": counts.sent
+        case "snoozed": counts.snoozed
+        case "trash": counts.trash
+        case "junk": counts.junk
+        default: 0
+        }
+    }
+
+    func title(for scope: Mailbox) -> String {
+        switch scope {
+        case .unified(let role):
+            MailFolderPresentation.unifiedFolders.first { $0.key == role }?.title ?? "邮箱"
+        case .accountOutbox:
+            "发件箱"
+        case .folder(let id, let account, _):
+            folders[account]?.first { $0.id == id }.map { MailFolderPresentation.folderTitle($0, accounts: accounts) } ?? "文件夹"
+        }
+    }
+
+    var selectedFolder: FfiFolder? {
+        guard case let .folder(id, account, _) = scope else { return nil }
+        return folders[account]?.first { $0.id == id }
+    }
+
+    func toggleFavorite(_ folder: FfiFolder) {
+        perform {
+            try engine?.setFolderFavorite(folderId: folder.id, isFavorite: !folder.favorite, order: nil)
+            reload()
+        }
+    }
+
+    func syncAll() async { await sync(scope: .unified("all")) }
+
+    func refreshInBackground() async {
+        guard UIApplication.shared.isProtectedDataAvailable else { return }
+        await start()
+        guard !Task.isCancelled, let engine else { return }
+        do { try await engine.syncAll() }
+        catch {
+            if !Task.isCancelled { logger.debug("Background refresh did not complete: \(phoneError(error))") }
+        }
+        engine.releaseMemory()
+    }
+
+    func sync(scope requestedScope: Mailbox? = nil) async {
+        let scope = requestedScope ?? scope
+        let target = scope.accountID
+        guard !manualSyncing, let engine,
+              !accounts.contains(where: { (target == nil || target == $0.id) && syncFeedback[$0.id]?.status == .syncing }) else { return }
         manualSyncing = true
         if let target { syncFeedback[target, default: .init()].error = nil }
         else { allSyncError = nil }
         defer { manualSyncing = false; reload() }
         do {
-            if let target { try await engine.syncAccount(accountId: target) }
+            if case let .folder(id, account, _) = scope { try await engine.syncFolder(accountId: account, folderId: id) }
+            else if let target { try await engine.syncAccount(accountId: target) }
             else { try await engine.syncAll() }
             logger.notice("Rust mailbox sync completed")
         } catch {
@@ -182,8 +385,7 @@ final class PhoneMailbox {
 
     func added(_ account: FfiAccount) {
         search.query = ""
-        folder = .inbox
-        accountID = account.id
+        reload()
         logger.notice("Rust account connected (transport=\(account.transport, privacy: .public))")
     }
 
@@ -201,14 +403,11 @@ final class PhoneMailbox {
         }
     }
 
-    func inboxActionIDs(for message: FfiMessageSummary) throws -> [Int64] {
-        guard folder == .inbox, accountID == nil || accountID == message.accountId,
-              let engine, let scope = try messageScope(engine) else {
-            throw AppError("此会话已离开当前收件箱。")
-        }
-        let ids = try engine.threadMemberIds(messageIds: [message.id], scope: scope)
-        guard !ids.isEmpty else { throw AppError("此会话已离开当前收件箱。") }
-        return ids
+    func listActionIDs(for rows: [FfiMessageSummary]) throws -> [Int64] {
+        let ids = rows.map(\.id)
+        guard !search.active, groupsThreads, rows.contains(where: { $0.threadCount > 1 }),
+              let engine, let messageScope else { return ids }
+        return try engine.threadMemberIds(messageIds: ids, scope: messageScope)
     }
 
     func enqueueMailOperation(_ operation: (SimpleMailEngine) throws -> Void) throws {
@@ -232,10 +431,29 @@ final class PhoneMailbox {
         search.remove(ids)
     }
 
-    func moveDestinations(for message: FfiMessageSummary, excludesInbox: Bool) throws -> [FfiFolder] {
-        guard let engine else { throw AppError("请先打开邮箱。") }
-        return try engine.listFolders(accountId: message.accountId)
-            .filter { $0.accountId == message.accountId && (!excludesInbox || $0.role != "inbox") }
+    func moveDestinations(accountID: String, withinCurrentFolder: Bool = true) -> [FfiFolder] {
+        (folders[accountID] ?? []).filter { folder in
+            if withinCurrentFolder, case .folder(folder.id, _, _) = scope { return false }
+            return true
+        }
+    }
+
+    func setStarred(_ ids: [Int64], isStarred: Bool) throws {
+        try enqueueMailOperation { try $0.setMessagesStarred(messageIds: ids, isStarred: isStarred) }
+        search.setStarred(ids, isStarred: isStarred)
+    }
+
+    func snooze(_ ids: [Int64], until date: Date) throws {
+        guard date > .now else { throw AppError("请选择将来的时间。") }
+        try enqueueMailOperation {
+            try $0.snoozeMessages(messageIds: ids, wakeAt: Int64(date.timeIntervalSince1970.rounded(.up)))
+        }
+        search.remove(ids)
+    }
+
+    func unsnooze(_ ids: [Int64]) throws {
+        try enqueueMailOperation { try $0.unsnoozeMessages(messageIds: ids) }
+        search.clearSnooze(ids)
     }
 
     func supportsArchive(accountID: String) -> Bool {
@@ -258,9 +476,12 @@ final class PhoneMailbox {
         resolvingArchive = true
         defer { resolvingArchive = false }
         do {
+            let accountMessages = try prompt.messageIDs.filter { try engine.messageSummary(messageId: $0)?.accountId == prompt.accountID }
+            let remaining = prompt.messageIDs.filter { !accountMessages.contains($0) }
+            defer { if !remaining.isEmpty { archive(messageIDs: remaining) } }
             if create {
-                try await engine.createArchiveAndArchive(accountId: prompt.accountID, messageIds: prompt.messageIDs)
-                search.remove(prompt.messageIDs)
+                try await engine.createArchiveAndArchive(accountId: prompt.accountID, messageIds: accountMessages)
+                search.remove(accountMessages)
                 mailOperationQueued()
             } else {
                 try await engine.disableArchive(accountId: prompt.accountID)
@@ -279,14 +500,20 @@ final class PhoneMailbox {
 
     func queued(_ item: FfiOutboxItem) {
         search.query = ""
-        accountID = item.accountId
-        folder = .outbox
+        scope = .accountOutbox(item.accountId)
+        reload()
         logger.notice("Rust outbox accepted a message")
     }
 
     private func receive(_ event: FfiMailEvent) {
         switch event {
-        case .accountsUpdated, .foldersUpdated, .messagesUpdated, .newMessages, .outboxUpdated, .draftsUpdated:
+        case .foldersUpdated, .messagesUpdated, .newMessages:
+            // Do not move rows under a finger or interrupt momentum when sync delivers a batch.
+            if scrollingMessages {
+                deferredMailUpdate = true
+                return
+            }
+        case .accountsUpdated, .outboxUpdated, .draftsUpdated:
             break
         case .outboxSent:
             notice = "邮件已发送"
@@ -306,8 +533,6 @@ final class PhoneMailbox {
         case let .toast(_, message):
             notice = message
             return
-        default:
-            return
         }
         guard refreshTask == nil else { return }
         refreshTask = Task { [weak self] in
@@ -320,10 +545,10 @@ final class PhoneMailbox {
 
 @MainActor @Observable
 final class PhoneMailSearch {
-    var query = "" { didSet { restart() } }
+    var query = "" { didSet { if query != oldValue { restart() } } }
     var accountID: String? { didSet { if accountID != oldValue { restart() } } }
-    var unreadOnly = false { didSet { restart() } }
-    var hasAttachments = false { didSet { restart() } }
+    var unreadOnly = false { didSet { if unreadOnly != oldValue { restart() } } }
+    var hasAttachments = false { didSet { if hasAttachments != oldValue { restart() } } }
     var active: Bool { !trimmedQuery.isEmpty }
 
     private(set) var results: [FfiMessageSummary] = []
@@ -437,6 +662,18 @@ final class PhoneMailSearch {
         merge([])
     }
 
+    func setStarred(_ ids: [Int64], isStarred: Bool) {
+        guard active else { return }
+        for id in ids { candidates[id]?.isStarred = isStarred }
+        merge([])
+    }
+
+    func clearSnooze(_ ids: [Int64]) {
+        guard active else { return }
+        for id in ids { candidates[id]?.snoozeWakeAt = nil }
+        merge([])
+    }
+
     func remove(_ ids: [Int64]) {
         guard active else { return }
         removedIDs.formUnion(ids)
@@ -455,18 +692,13 @@ final class PhoneMailSearch {
     }
 }
 
-private final class PhoneCoreCallbacks: AppleTranslatorBridge, MailEventListener {
+private final class PhoneCoreCallbacks: MailEventListener {
     let handle: @MainActor @Sendable (FfiMailEvent) -> Void
 
     init(handle: @escaping @MainActor @Sendable (FfiMailEvent) -> Void) { self.handle = handle }
 
     func onEvent(event: FfiMailEvent) { Task { @MainActor in handle(event) } }
 
-    func detectSourceLanguage(text: String) -> String? { nil }
-
-    func translateTexts(sourceLang: String, targetLang: String, texts: [String]) async throws -> [String] {
-        throw MailError.Failed(message: "此版本未提供 Apple 翻译")
-    }
 }
 
 func phoneError(_ error: any Error) -> String {

@@ -191,7 +191,10 @@ def compile_probe(tree, scratch, bundle, baseline):
     probe_main = scratch / "SimpleMailApp.swift"
     probe_main.write_text(text.replace(init_anchor, init_anchor + "\n    init() { M25Probe.seed() }\n")
                          .replace(appear_anchor, appear_anchor + "\n                .onAppear { M25Probe.start(store) }"))
-    sources = sorted(path for path in target.rglob("*.swift") if path != app_source)
+    sources = sorted(
+        path for path in target.rglob("*.swift")
+        if path != app_source and path.name != "SimpleMailiOSApp.swift" and "iOS" not in path.relative_to(target).parts
+    )
     resources = bundle / "Contents/Resources"
     resources.mkdir(exist_ok=True)
     for schema in ("schema.sql", "schema_m23.sql"):

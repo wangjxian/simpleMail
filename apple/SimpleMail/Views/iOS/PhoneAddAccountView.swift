@@ -13,15 +13,21 @@ struct PhoneAddAccountView: View {
     @State private var profile = "qq"
     @State private var email = ""
     @State private var password = ""
+    @State private var displayName = ""
+    @State private var senderName = ""
+    @State private var colorHex: String?
+    @State private var proxyID: String?
+    @State private var proxies: [ProxyInput] = []
     @State private var clientID = ""
     @State private var imap = Server(port: "993")
     @State private var smtp = Server(port: "465")
     @State private var busy = false
     @State private var error: String?
+    @State private var report: ConnectionTestReport?
 
     private var isGmail: Bool { existingAccount.map { $0.transport == "gmail_api" } ?? gmail }
 
-    private struct Server {
+    struct Server {
         var host = ""
         var port: String
         var startTLS = false
@@ -64,6 +70,7 @@ struct PhoneAddAccountView: View {
                                 ForEach(profiles, id: \.id) { Text($0.name).tag($0.id) }
                                 Text("其他 IMAP").tag("custom")
                             }
+                            .pickerStyle(.navigationLink)
                             TextField("邮箱地址", text: $email)
                                 .keyboardType(.emailAddress).textContentType(.username)
                                 .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -78,13 +85,32 @@ struct PhoneAddAccountView: View {
                     }
                 }
                 .disabled(busy)
+                if existingAccount == nil {
+                    Section("账户信息") {
+                        TextField("显示名称", text: $displayName)
+                        TextField("发件人名称", text: $senderName)
+                        PhoneAccountColorPicker(selection: $colorHex)
+                        ProxyPicker(proxies: proxies, selection: $proxyID)
+                            .pickerStyle(.navigationLink)
+                    }
+                    .disabled(busy)
+                }
                 if let error { Section("无法完成授权") { Text(error).font(.callout) } }
                 Section {
                     if busy { ProgressView(isGmail ? "正在完成 Google 登录…" : "正在处理邮箱授权…") }
                     else {
-                        Button(isGmail ? "使用 Google 登录" : (existingAccount == nil ? "验证并添加邮箱" : "保存授权码并重试同步"),
-                               action: connect)
+                        if !isGmail, existingAccount == nil {
+                            Button("测试连接", systemImage: "network", action: testDirect)
+                        }
+                        Button(action: connect) {
+                            Text(isGmail ? "使用 Google 登录" : (existingAccount == nil ? "验证并添加邮箱" : "保存授权码并重试同步"))
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(MailTheme.Colors.surfaceCanvas)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
+                    if let report { PhoneConnectionResult(report: report) }
                 }
             }
             .navigationTitle(existingAccount == nil ? "添加邮箱" : "重新授权")
@@ -96,8 +122,10 @@ struct PhoneAddAccountView: View {
         .interactiveDismissDisabled(busy)
         .onChange(of: gmail) { _, _ in error = nil }
         .task {
+            guard profiles.isEmpty else { return }
             clientID = (try? engine.getGeneralSettings().googleClientId) ?? ""
             if clientID.isEmpty { clientID = existingAccount?.clientId ?? "" }
+            do { proxies = try engine.listProxies() } catch { self.error = phoneError(error) }
             if existingAccount == nil { profiles = await providerProfiles() }
         }
     }
@@ -106,7 +134,8 @@ struct PhoneAddAccountView: View {
         Section(title) {
             TextField("服务器地址", text: server.host)
                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-            TextField("端口", text: server.port).keyboardType(.numberPad)
+                .phoneFieldLabel("服务器地址")
+            TextField("端口号", text: server.port).keyboardType(.numberPad).phoneFieldLabel("端口")
             Picker("加密", selection: server.startTLS) {
                 Text("TLS").tag(false)
                 Text("STARTTLS").tag(true)
@@ -139,6 +168,18 @@ struct PhoneAddAccountView: View {
     }
 
     private func connectDirect() async throws -> FfiAccount {
+        let settings = try directSettings()
+        let result = try await engine.testDirectConnection(settings: settings, proxy: engine.resolveProxy(id: proxyID))
+        report = result
+        guard result.imapError == nil, result.smtpError == nil else {
+            throw AppError("账号连接失败，请检查下方 IMAP 和 SMTP 结果。")
+        }
+        return try await engine.addDirectAccount(input: DirectAccountInput(profileId: profile, email: settings.email,
+            displayName: displayName, senderName: senderName, proxyId: proxyID, imap: settings.imap, smtp: settings.smtp,
+            colorHex: colorHex), password: password)
+    }
+
+    private func directSettings() throws -> DirectSettings {
         let address = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard validEmail(address) else { throw AppError("请填写有效的邮箱地址。") }
         guard !password.isEmpty else { throw AppError("请填写邮箱授权码或应用专用密码。") }
@@ -146,13 +187,19 @@ struct PhoneAddAccountView: View {
         let incoming = custom ? imap.endpoint : nil
         let outgoing = custom ? smtp.endpoint : nil
         if custom && (incoming == nil || outgoing == nil) { throw AppError("请填写有效的 IMAP 和 SMTP 服务器地址与端口。") }
-        let settings = DirectSettings(profileId: profile, email: address, senderName: "", password: password,
-                                      imap: incoming, smtp: outgoing)
-        let result = try await engine.testDirectConnection(settings: settings, proxy: .direct)
-        let failures = [result.imapError.map { "IMAP · \($0)" }, result.smtpError.map { "SMTP · \($0)" }].compactMap { $0 }
-        guard failures.isEmpty else { throw AppError(failures.joined(separator: "\n")) }
-        return try await engine.addDirectAccount(input: DirectAccountInput(profileId: profile, email: address,
-            displayName: "", senderName: "", proxyId: nil, imap: incoming, smtp: outgoing), password: password)
+        return DirectSettings(profileId: profile, email: address, senderName: senderName, password: password,
+                              imap: incoming, smtp: outgoing)
+    }
+
+    private func testDirect() {
+        busy = true
+        error = nil
+        report = nil
+        Task {
+            defer { busy = false }
+            do { report = try await engine.testDirectConnection(settings: directSettings(), proxy: engine.resolveProxy(id: proxyID)) }
+            catch { self.error = phoneError(error) }
+        }
     }
 
     private func connectGoogle() async throws -> FfiAccount {
@@ -163,11 +210,12 @@ struct PhoneAddAccountView: View {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive }
         guard let window = scene?.keyWindow else { throw AppError("无法打开 Google 登录窗口，请返回应用后重试。") }
+        let route = try engine.resolveProxy(id: existingAccount?.proxyId ?? proxyID)
         let authorization = try await OAuthSession(window: window).authorize(clientID: client, redirectURI: redirect)
-        let tokens = try await engine.exchangeGoogleCode(proxy: .direct, clientId: client,
+        let tokens = try await engine.exchangeGoogleCode(proxy: route, clientId: client,
                                                         code: authorization.code, verifier: authorization.verifier)
         guard let refresh = tokens.refreshToken else { throw AppError("Google 未返回刷新令牌，请重新授权。") }
-        let account = try engine.gmail(proxy: .direct, accessToken: tokens.accessToken)
+        let account = try engine.gmail(proxy: route, accessToken: tokens.accessToken)
         let address = try await account.email()
         if let existingAccount {
             guard existingAccount.email.caseInsensitiveCompare(address) == .orderedSame else {
@@ -177,51 +225,7 @@ struct PhoneAddAccountView: View {
                                                refreshToken: refresh, accessToken: tokens.accessToken)
             return existingAccount
         }
-        return try await engine.addGmailAccount(input: GmailAccountInput(email: address, displayName: "", senderName: "",
-            clientId: client, proxyId: nil), refreshToken: refresh, accessToken: tokens.accessToken)
-    }
-}
-
-struct PhoneAccountSettingsView: View {
-    let mailbox: PhoneMailbox
-    let engine: SimpleMailEngine
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var sheet: SettingsSheet?
-
-    private enum SettingsSheet: Identifiable {
-        case backup, authorize(FfiAccount)
-        var id: String {
-            switch self {
-            case .backup: "backup"
-            case .authorize(let account): account.id
-            }
-        }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Button("账号备份", systemImage: "lock.doc") { sheet = .backup }
-                ForEach(mailbox.accounts, id: \.id) { account in
-                    Section(account.email) {
-                        if let issue = mailbox.syncIssue(for: account.id) {
-                            Text(issue).font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Button("重新授权") { sheet = .authorize(account) }
-                    }
-                }
-            }
-            .navigationTitle("邮箱设置")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-            .sheet(item: $sheet) { item in
-                switch item {
-                case .backup:
-                    AccountBackupView(engine: engine, canExport: !mailbox.accounts.isEmpty, restored: mailbox.reload)
-                case .authorize(let account):
-                    PhoneAddAccountView(engine: engine, existingAccount: account) { _ in mailbox.reload() }
-                }
-            }
-        }
+        return try await engine.addGmailAccount(input: GmailAccountInput(email: address, displayName: displayName, senderName: senderName,
+            clientId: client, proxyId: proxyID, colorHex: colorHex), refreshToken: refresh, accessToken: tokens.accessToken)
     }
 }

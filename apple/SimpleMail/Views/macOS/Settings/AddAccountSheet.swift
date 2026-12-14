@@ -25,10 +25,6 @@ struct AddAccountSheet: View {
     @State private var report: ConnectionTestReport?
     @State private var operation: Task<Void, Never>?
 
-    private let colorNames = [
-        "#2563EB": "蓝色", "#DC2626": "红色", "#D97706": "琥珀色", "#059669": "绿色",
-        "#7C3AED": "紫色", "#DB2777": "粉色", "#0891B2": "青色", "#4F46E5": "靛色",
-    ]
     private var busy: Bool { operation != nil }
     private var address: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -376,7 +372,7 @@ struct AddAccountSheet: View {
                                 .accessibilityLabel("当前颜色 \(colorHex)")
                         }
                         ForEach(AppStore.accountPalette, id: \.self) { hex in
-                            colorSwatch(hex, name: colorNames[hex] ?? hex)
+                            colorSwatch(hex, name: AccountColor.names[hex] ?? hex)
                         }
                     }
                     .frame(height: 32)

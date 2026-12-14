@@ -453,6 +453,79 @@ async fn waiting_outbox_survives_runner_abort_and_database_reopen() -> StoreResu
 }
 
 #[tokio::test]
+async fn ios_upgrade_retains_cache_draft_attachments_and_waiting_outbox() -> StoreResult<()> {
+    use sha2::{Digest, Sha256};
+    let temp = TestDir::new()?;
+    let applications = temp.0.canonicalize()?.join("Containers/Data/Application");
+    let previous = applications.join(Uuid::new_v4().to_string());
+    let current = applications.join(Uuid::new_v4().to_string());
+    let support = PathBuf::from("Library/Application Support");
+    let cache_dir = support.join("SimpleMail/cache");
+    let database = support.join("SimpleMail/mail.db");
+    let draft_file = support.join(format!(
+        "dev.wangjx.SimpleMail/compose-files/{}/fixture.txt",
+        Uuid::new_v4()
+    ));
+    let account_key = format!("{:x}", Sha256::digest(b"test"));
+    let body = cache_dir.join(format!("bodies/{account_key}/1/body.json"));
+    let attachment = cache_dir.join(format!("attachments/{account_key}/1/cache.txt"));
+    let server = Arc::new(Server::default());
+    let (events, _) = broadcast::channel(32);
+    let events = Arc::new(events);
+    let (outbox_id, draft_id) = {
+        let cache = LocalCache::new(previous.join(&cache_dir)).await?;
+        let store = MailStore::open(previous.join(&database))?;
+        store.insert_account(&account("test", "imap"))?;
+        let file_path = previous.join(&draft_file);
+        let mut input = payload();
+        input.attachments.push(ComposeAttachment {
+            path: file_path.clone(),
+            filename: "fixture.txt".into(),
+            mime_type: "text/plain".into(),
+        });
+        for path in [file_path, previous.join(&body), previous.join(&attachment)] {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"staged fixture")?;
+        }
+        {
+            let db = store.write_db()?;
+            db.execute(
+                "INSERT INTO messages(id,account_id,thread_key,received_at,body_path)
+                 VALUES(1,'test','fixture',0,?1)",
+                [previous.join(&body).to_str().unwrap()],
+            )?;
+            db.execute(
+                "INSERT INTO attachments(id,message_id,part_id,filename,mime_type,size,local_path)
+                 VALUES(1,1,'1','cache.txt','text/plain',14,?1)",
+                [previous.join(&attachment).to_str().unwrap()],
+            )?;
+        }
+        let draft = save_local_draft(&store, None, "test", &input)?;
+        let runner = OutboxRunner::new(store, cache, "test".into(), server.clone(), events.clone());
+        let item = runner.enqueue_send(None, input, 20).await?;
+        (item.id, draft.id)
+    };
+    fs::rename(&previous, &current)?;
+    let cache = LocalCache::new(current.join(&cache_dir)).await?;
+    let store = MailStore::open(current.join(&database))?;
+    cache.rebase_ios_paths(&store).await?;
+    cache.rebase_ios_paths(&store).await?;
+    cache.prune_orphans(&store).await?;
+    OutboxRunner::prune_orphans(&store, &cache).await?;
+    assert!(current.join(&body).is_file());
+    assert!(current.join(&attachment).is_file());
+    let draft = load_local_draft(&store, draft_id, "test")?.unwrap();
+    assert_eq!(draft.attachments[0].path, current.join(&draft_file));
+    assert!(compose_message(&draft, false).is_ok());
+    let runner = OutboxRunner::new(store.clone(), cache, "test".into(), server.clone(), events);
+    runner.send_now(outbox_id)?;
+    runner.tick().await?;
+    assert_eq!(server.send_count.load(Ordering::SeqCst), 1);
+    assert_eq!(store.outbox_item(outbox_id)?.unwrap().state, "sent");
+    Ok(())
+}
+
+#[tokio::test]
 async fn outbox_sends_new_mail_and_reply_from_a_saved_draft() -> StoreResult<()> {
     let temp = TestDir::new()?;
     let store = MailStore::open_in_memory()?;

@@ -6,8 +6,6 @@ struct MessageListView: View {
     @Environment(AppStore.self) private var store
     @FocusState private var listFocused: Bool
 
-    private let sectionTitles = ["今天", "昨天", "本周", "本月", "更早"]
-
     var body: some View {
         VStack(spacing: 0) {
             MessageListHeader()
@@ -43,9 +41,13 @@ struct MessageListView: View {
                 }
                 .listStyle(.inset(alternatesRowBackgrounds: false))
                 .focused($listFocused)
+                .onScrollPhaseChange { _, phase in store.setScrollingMessages(phase.isScrolling) }
+                .onDisappear { store.setScrollingMessages(false) }
                 .overlay {
                     if !store.showingSearchResults && store.messages.isEmpty && (store.mailbox.role != "drafts" || store.drafts.isEmpty) {
-                        if store.listFilter != .all || store.senderFilter != nil {
+                        if store.loadingMessages {
+                            ProgressView("正在加载邮件…")
+                        } else if store.listFilter != .all || store.senderFilter != nil {
                             MailEmptyState(
                                 icon: "line.3.horizontal.decrease.circle",
                                 title: "没有符合条件的邮件",
@@ -60,7 +62,7 @@ struct MessageListView: View {
                             }
                         } else {
                             MailEmptyState(
-                                icon: Mailbox.iconName(forRole: store.mailbox.role),
+                                icon: MailFolderPresentation.iconName(forRole: store.mailbox.role),
                                 title: "没有邮件",
                                 subtitle: store.mailbox.role == "inbox" ? "收件箱干净整洁，享受专注时光" : "此文件夹暂无邮件"
                             )
@@ -95,12 +97,12 @@ struct MessageListView: View {
                     messageRow(summary, showsWakeTime: store.mailbox.role == "snoozed")
                 }
             } header: {
-                sectionHeader(sectionTitles[section.key], count: section.messages.count)
+                sectionHeader(MailDateFormatter.sectionTitles[section.key], count: section.messages.count)
             }
         }
 
         if store.olderMessagesAvailable && !store.messages.isEmpty {
-            HoverPillButton(title: "加载更早邮件", systemImage: "arrow.down.circle") { store.refreshList(older: true) }
+            LoadOlderMessagesButton()
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
                 .listRowSeparator(.hidden)
@@ -172,6 +174,15 @@ struct MessageListView: View {
     }
 }
 
+private struct LoadOlderMessagesButton: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        HoverPillButton(title: "加载更早邮件", systemImage: "arrow.down.circle") { store.refreshList(older: true) }
+            .disabled(store.loadingMessages)
+    }
+}
+
 private struct MessageListHeader: View {
     @Environment(AppStore.self) private var store
     @FocusState private var searchFocused: Bool
@@ -182,10 +193,10 @@ private struct MessageListHeader: View {
         }
         if case let .folder(id, accountID, _) = store.mailbox {
             guard let folder = store.folders[accountID]?.first(where: { $0.id == id }) else { return "邮件" }
-            return Mailbox.folderTitle(folder, accounts: store.accounts)
+            return MailFolderPresentation.folderTitle(folder, accounts: store.accounts)
         }
         let role = store.mailbox.role
-        return Mailbox.unifiedFolders.first(where: { $0.key == role })?.title ?? role ?? "邮件"
+        return MailFolderPresentation.unifiedFolders.first(where: { $0.key == role })?.title ?? role ?? "邮件"
     }
 
     private var accountSubtitle: (name: String, color: Color)? {
@@ -490,14 +501,7 @@ struct SnoozePickerView: View {
     }
 
     static func presets(after now: Date, calendar: Calendar) -> [(title: String, date: Date)] {
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
-        let dates = [
-            ("今天晚些时候 (+3h)", Optional(now.addingTimeInterval(3 * 3600))),
-            ("明天上午 (09:00)", tomorrow.flatMap { calendar.date(bySettingHour: 9, minute: 0, second: 0, of: $0) }),
-            ("本周末 (周六 09:00)", calendar.nextDate(after: now, matching: DateComponents(hour: 9, minute: 0, second: 0, weekday: 7), matchingPolicy: .nextTime)),
-            ("下周一 (09:00)", tomorrow.flatMap { calendar.nextDate(after: $0, matching: DateComponents(hour: 9, minute: 0, second: 0, weekday: 2), matchingPolicy: .nextTime) }),
-        ]
-        return dates.compactMap { label, date in date.map { (label, $0) } }
+        MailDateFormatter.snoozePresets(after: now, calendar: calendar)
     }
 
     private func schedule(_ date: Date) {

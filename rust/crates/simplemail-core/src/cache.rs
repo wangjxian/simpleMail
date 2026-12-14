@@ -66,6 +66,42 @@ enum CacheLookup<T, M> {
     Miss(M),
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn ios_support_root(path: &Path) -> Option<&Path> {
+    if !path.is_absolute() {
+        return None;
+    }
+    path.ancestors().find(|candidate| {
+        if !candidate.ends_with("Library/Application Support") {
+            return false;
+        }
+        let Some(container) = candidate.ancestors().nth(2) else {
+            return false;
+        };
+        container
+            .parent()
+            .is_some_and(|parent| parent.ends_with("Containers/Data/Application"))
+            && container
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    })
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn rebase_ios_path(stored: &str, root: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(stored);
+    let previous = ios_support_root(path)?;
+    let relative = path.strip_prefix(previous).ok()?;
+    (previous != root
+        && relative.starts_with(prefix)
+        && relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))))
+    .then(|| root.join(relative))
+}
+
 #[derive(Clone)]
 pub struct LocalCache {
     pub(crate) cache_dir: PathBuf,
@@ -86,6 +122,75 @@ impl LocalCache {
             Ok(cache)
         })
         .await?
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub async fn rebase_ios_paths(&self, store: &MailStore) -> StoreResult<()> {
+        let (cache, store) = (self.clone(), store.clone());
+        tokio::task::spawn_blocking(move || cache.rebase_ios_paths_in_store(&store)).await?
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn rebase_ios_paths_in_store(&self, store: &MailStore) -> StoreResult<()> {
+        const KEY: &str = "ios_application_support_root";
+        let Some(root) = ios_support_root(&self.cache_dir) else {
+            return Ok(());
+        };
+        let root_string = self.path_string(root)?;
+        if store.setting::<String>(KEY)?.as_deref() == Some(root_string) {
+            return Ok(());
+        }
+        // iOS can move the app container on upgrade. Rebase before orphan cleanup sees the files.
+        store.write(|tx| {
+            for (table, column, prefix) in [
+                ("messages", "body_path", "SimpleMail/cache/bodies"),
+                ("attachments", "local_path", "SimpleMail/cache/attachments"),
+                ("outbox", "mime_path", "SimpleMail/cache/outbox"),
+            ] {
+                let entries = rows(
+                    tx,
+                    &format!("SELECT id,{column} FROM {table} WHERE {column} IS NOT NULL"),
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )?;
+                let mut update =
+                    tx.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE id=?2"))?;
+                for (id, old) in entries {
+                    if let Some(path) = rebase_ios_path(&old, root, prefix) {
+                        update.execute(params![self.path_string(&path)?, id])?;
+                    }
+                }
+            }
+            let drafts = rows(
+                tx,
+                "SELECT id,attachments_json FROM drafts WHERE attachments_json<>'[]'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            for (id, json) in drafts {
+                let Ok(mut attachments) =
+                    serde_json::from_str::<Vec<crate::compose::ComposeAttachment>>(&json)
+                else {
+                    continue;
+                };
+                let mut moved = false;
+                for attachment in &mut attachments {
+                    if let Some(path) = attachment.path.to_str().and_then(|old| {
+                        rebase_ios_path(old, root, "dev.wangjx.SimpleMail/compose-files")
+                    }) {
+                        attachment.path = path;
+                        moved = true;
+                    }
+                }
+                if moved {
+                    tx.execute(
+                        "UPDATE drafts SET attachments_json=?1 WHERE id=?2",
+                        params![serde_json::to_string(&attachments)?, id],
+                    )?;
+                }
+            }
+            write_setting(tx, KEY, &root_string)
+        })
     }
 
     pub async fn load_or_fetch_message_body(

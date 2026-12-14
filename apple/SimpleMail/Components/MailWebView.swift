@@ -17,6 +17,10 @@ struct MailWebView: MailWebViewRepresentable {
     var preferLightPaper: Bool = false
     let reloadToken: Int
     var remoteImageLoadFailed: (Bool) -> Void
+    #if os(iOS)
+    /// iPhone reading header. It sits in the scroll view's top inset and scrolls away with the message.
+    var header: AnyView?
+    #endif
 
     func makeCoordinator() -> Coordinator { Coordinator(engine: engine) }
 
@@ -35,13 +39,19 @@ struct MailWebView: MailWebViewRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.setURLSchemeHandler(coordinator, forURLScheme: "sm-cid")
-        let web = WKWebView(frame: .zero, configuration: configuration)
         #if os(macOS)
+        let web = WKWebView(frame: .zero, configuration: configuration)
         web.setValue(false, forKey: "drawsBackground")
         web.useUnobscuredViewport()
         #else
+        // Page scripts stay disabled. This script runs in the app's own content world.
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.fitToWidthScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .defaultClient))
+        let web = MailReaderWebView(frame: .zero, configuration: configuration)
         web.isOpaque = false
         web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
+        web.scrollView.keyboardDismissMode = .onDrag
         #endif
         web.navigationDelegate = coordinator
         return web
@@ -53,6 +63,11 @@ struct MailWebView: MailWebViewRepresentable {
         coordinator.blocks = blocks
         coordinator.preferLightPaper = preferLightPaper
         coordinator.remoteImageLoadFailed = showRemoteImages && detail.hasRemoteImages ? remoteImageLoadFailed : nil
+        #if os(iOS)
+        let reader = web as? MailReaderWebView
+        reader?.setHeader(header)
+        if coordinator.message != summary.id { reader?.scrollToTop() }
+        #endif
         if coordinator.message != summary.id || coordinator.csp != csp || coordinator.reloadToken != reloadToken {
             coordinator.cancelLoads()
             web.stopLoading()
@@ -71,7 +86,13 @@ struct MailWebView: MailWebViewRepresentable {
             let htmlClass = preferLightPaper ? "sm-light-paper" : ""
             #if os(iOS)
             let viewport = #"<meta name="viewport" content="width=device-width, initial-scale=1">"#
-            let platformStyle = "body { font: -apple-system-body; line-height: 1.55; padding: 12px 16px 24px; }"
+            // The phone shows light paper edge to edge: a narrow card left dark stripes beside wide messages.
+            let platformStyle = """
+            html { -webkit-text-size-adjust: 100%; }
+            body { font: -apple-system-body; line-height: 1.55; padding: 16px 16px 28px; }
+            html.sm-light-paper { background: #FFFFFF; }
+            html.sm-light-paper body { margin: 0; border-radius: 0; min-height: 0; }
+            """
             #else
             let viewport = ""
             let platformStyle = ""
@@ -198,6 +219,9 @@ struct MailWebView: MailWebViewRepresentable {
             ready = true
             applyPaperMode(in: webView)
             applyTranslation(in: webView)
+            #if os(iOS)
+            webView.callAsyncJavaScript("window.__smFit?.();", arguments: [:], in: nil, in: .defaultClient, completionHandler: nil)
+            #endif
             if let report = remoteImageLoadFailed {
                 webView.callAsyncJavaScript("""
                 return Array.from(document.images).some(image =>
@@ -249,6 +273,7 @@ struct MailWebView: MailWebViewRepresentable {
                 element.innerHTML = html;
             }
             window.__smTranslated = new Set(byId.keys());
+            window.__smFit?.();
             """, arguments: ["blocks": values], in: nil, in: .defaultClient, completionHandler: nil)
         }
 
@@ -287,6 +312,101 @@ struct MailWebView: MailWebViewRepresentable {
         }
     }
 }
+
+#if os(iOS)
+extension MailWebView {
+    /// Shrinks messages laid out wider than the phone (fixed 600–700 px newsletters) until they fit.
+    /// CSS zoom keeps the layout the sender designed; pinch zoom still enlarges it.
+    /// Runs again when images arrive, the phone rotates or a translation replaces text.
+    static let fitToWidthScript = """
+    (() => {
+        const root = document.documentElement;
+        const fit = () => {
+            const body = document.body;
+            if (!body) return;
+            body.style.removeProperty('zoom');
+            const viewport = root.clientWidth;
+            const overflow = Math.max(root.scrollWidth, body.scrollWidth);
+            if (viewport > 0 && overflow > viewport + 1) {
+                // Overflow stops at the content edge; keep the right padding to match the left.
+                const width = overflow + (parseFloat(getComputedStyle(body).paddingRight) || 0);
+                body.style.setProperty('zoom', String(Math.max(viewport / width, 0.25)));
+            }
+        };
+        window.__smFit = fit;
+        fit();
+        window.addEventListener('load', fit);
+        window.addEventListener('resize', fit);
+        document.addEventListener('load', event => {
+            if (event.target instanceof HTMLImageElement) fit();
+        }, true);
+    })();
+    """
+}
+
+/// Reading web view for iPhone. The SwiftUI header lives inside the scroll view's top inset,
+/// so it scrolls with the message and a drag that starts on it scrolls the page.
+final class MailReaderWebView: WKWebView {
+    private var host: UIHostingController<AnyView>?
+    private var headerHeight: CGFloat = 0
+    private var pendingScrollToTop = false
+    private var offsetObservation: NSKeyValueObservation?
+
+    func setHeader(_ header: AnyView?) {
+        if let header {
+            if let host {
+                host.rootView = header
+                host.view.isHidden = false
+            } else {
+                let host = UIHostingController(rootView: header)
+                host.safeAreaRegions = []
+                host.view.backgroundColor = .clear
+                scrollView.addSubview(host.view)
+                self.host = host
+                // Keep the header in view horizontally while a zoomed message is panned sideways.
+                offsetObservation = scrollView.observe(\.contentOffset) { [weak self] _, _ in
+                    MainActor.assumeIsolated { self?.pinHeader() }
+                }
+            }
+        } else {
+            host?.view.isHidden = true
+        }
+        setNeedsLayout()
+    }
+
+    func scrollToTop() {
+        pendingScrollToTop = true
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let width = scrollView.bounds.width
+        guard width > 0 else { return }
+        var height: CGFloat = 0
+        if let host, !host.view.isHidden {
+            host.view.setNeedsLayout()
+            height = ceil(host.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height)
+        }
+        if height != headerHeight {
+            let atTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 1
+            headerHeight = height
+            scrollView.contentInset.top = height
+            if atTop { pendingScrollToTop = true }
+        }
+        if pendingScrollToTop {
+            pendingScrollToTop = false
+            scrollView.contentOffset = CGPoint(x: 0, y: -scrollView.adjustedContentInset.top)
+        }
+        host?.view.frame = CGRect(x: scrollView.contentOffset.x, y: -height, width: width, height: height)
+    }
+
+    private func pinHeader() {
+        guard let view = host?.view, view.frame.origin.x != scrollView.contentOffset.x else { return }
+        view.frame.origin.x = scrollView.contentOffset.x
+    }
+}
+#endif
 
 #if os(macOS)
 @MainActor

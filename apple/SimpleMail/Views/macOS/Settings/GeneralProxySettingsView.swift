@@ -4,6 +4,7 @@ import SwiftUI
 struct GeneralProxySettingsView: View {
     @Environment(AppStore.self) private var store
     @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
+    @AppStorage(SenderIconStore.enabledKey) private var brandIcons = true
     @State private var settings: FfiGeneralSettings?
     @State private var contacts: [FfiContact] = []
     @State private var proxy: ProxyInput?
@@ -27,6 +28,10 @@ struct GeneralProxySettingsView: View {
                             }
                         }
                         .onChange(of: appearance) { _, mode in mode.apply() }
+                        Toggle("显示发件人品牌图标", isOn: $brandIcons)
+                        Text("开启后会把企业发件人的域名发送到 \(SenderIconStore.serviceHost) 获取图标，并在本机缓存。邮箱地址和个人邮箱域名（如 Gmail、QQ 邮箱）不会发送。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         LabeledContent {
                             HStack(spacing: 10) {
                                 Slider(

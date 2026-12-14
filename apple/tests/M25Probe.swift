@@ -96,6 +96,7 @@ enum M25Probe {
         }
         // Use a specific folder so reopen verifies a meaningful mailbox anchor.
         store.mailbox = .folder(1, "fixture", "inbox")
+        try await waitFor("folder contents") { store.messages.count == 60 }
         for step in 1...50 {
             let id = Int64(61 - step)
             store.stepSelection(1)
@@ -138,6 +139,39 @@ enum M25Probe {
         try await waitFor("hidden Quick Look panel with cleared ownership") {
             !panel.isVisible && panel.dataSource == nil && panel.delegate == nil
                 && preview.numberOfPreviewItems(in: panel) == 0
+        }
+        store.refreshList()
+        store.listFilter = .unread
+        try await waitFor("superseded page discarded") {
+            !store.loadingMessages && store.messages.isEmpty && store.dateSections.isEmpty
+        }
+        store.listFilter = .all
+        try await waitFor("restored folder contents") { store.messages.count == 60 }
+        store.setScrollingMessages(true)
+        try store.engine!.setMessagesStarred(messageIds: [60], isStarred: true)
+        try await Task.sleep(for: .milliseconds(250))
+        precondition(store.messages.first?.isStarred == false)
+        store.setScrollingMessages(false)
+        try await waitFor("sync applied after scrolling") { store.messages.first?.isStarred == true }
+        store.choose([60])
+        try await waitFor("single message") { await rendered(store, id: 60) }
+        // Simulate a sync backfilling an older member without changing the selected row ID.
+        var db: OpaquePointer?
+        precondition(sqlite3_open(support.appendingPathComponent("mail.db").path, &db) == SQLITE_OK)
+        precondition(sqlite3_exec(db, "UPDATE messages SET thread_key='thread-60' WHERE id=59", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        store.receive(.messagesUpdated(accountId: "fixture", folderIds: [1]))
+        try await waitFor("thread updated with the list") {
+            store.messages.first?.threadCount == 2 && store.threadMessages.map(\.id) == [59, 60]
+        }
+        store.refreshList()
+        store.snooze(messageIDs: [60], wakeAt: Int64(Date.now.timeIntervalSince1970) + 3600)
+        store.mainWindow!.close()
+        precondition(!store.isMainWindowVisible && store.selection.isEmpty)
+        store.openMain?()
+        try await waitFor("reopen after snooze during refresh") {
+            store.isMainWindowVisible && store.selection.isEmpty && store.messages.first?.id == 59
+                && store.dateSections.flatMap(\.messages) == store.messages
         }
         try await checkpoint(53)
         #endif

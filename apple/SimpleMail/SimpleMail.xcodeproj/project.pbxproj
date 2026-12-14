@@ -53,6 +53,17 @@
 		F43BA0030000000000000001 /* Platform/AccountBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F43BA0010000000000000001 /* Platform/AccountBackup.swift */; };
 		F43BA0020000000000000002 /* Components/AccountBackupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F43BA0010000000000000002 /* Components/AccountBackupView.swift */; };
 		F43BA0030000000000000002 /* Components/AccountBackupView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F43BA0010000000000000002 /* Components/AccountBackupView.swift */; };
+		A00000000000000000030020 /* Components/MailTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010015 /* Components/MailTheme.swift */; };
+		A00000000000000000030021 /* Views/iOS/PhoneFolderList.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031021 /* Views/iOS/PhoneFolderList.swift */; };
+		A00000000000000000030022 /* Components/RichComposeWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010003 /* Components/RichComposeWebView.swift */; };
+		A00000000000000000030023 /* Platform/AppleTranslationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */; };
+		A00000000000000000030024 /* Platform/NetworkMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010005 /* Platform/NetworkMonitor.swift */; };
+		A00000000000000000030025 /* Views/iOS/PhoneSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031025 /* Views/iOS/PhoneSettingsView.swift */; };
+		A00000000000000000030026 /* Components/MailSettingsControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031026 /* Components/MailSettingsControls.swift */; };
+		A00000000000000000020026 /* Components/MailSettingsControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031026 /* Components/MailSettingsControls.swift */; };
+		A00000000000000000020028 /* Components/SenderIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031028 /* Components/SenderIcon.swift */; };
+		A00000000000000000030028 /* Components/SenderIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031028 /* Components/SenderIcon.swift */; };
+		A00000000000000000030027 /* Views/iOS/PhoneMessageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000031027 /* Views/iOS/PhoneMessageView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -97,6 +108,11 @@
 		A0000000000000000003001C /* State/PhoneSyncFeedback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/PhoneSyncFeedback.swift; sourceTree = "<group>"; };
 		F43BA0010000000000000001 /* Platform/AccountBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AccountBackup.swift; sourceTree = "<group>"; };
 		F43BA0010000000000000002 /* Components/AccountBackupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/AccountBackupView.swift; sourceTree = "<group>"; };
+		A00000000000000000031021 /* Views/iOS/PhoneFolderList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/iOS/PhoneFolderList.swift; sourceTree = "<group>"; };
+		A00000000000000000031025 /* Views/iOS/PhoneSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/iOS/PhoneSettingsView.swift; sourceTree = "<group>"; };
+		A00000000000000000031026 /* Components/MailSettingsControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/MailSettingsControls.swift; sourceTree = "<group>"; };
+		A00000000000000000031028 /* Components/SenderIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components/SenderIcon.swift; sourceTree = "<group>"; };
+		A00000000000000000031027 /* Views/iOS/PhoneMessageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/iOS/PhoneMessageView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -160,6 +176,11 @@
 				A00000000000000000030018 /* Views/iOS/PhoneMailboxView.swift */,
 				A00000000000000000030019 /* Views/iOS/PhoneAddAccountView.swift */,
 				A0000000000000000003001A /* Views/iOS/PhoneComposeView.swift */,
+				A00000000000000000031027 /* Views/iOS/PhoneMessageView.swift */,
+				A00000000000000000031026 /* Components/MailSettingsControls.swift */,
+				A00000000000000000031028 /* Components/SenderIcon.swift */,
+				A00000000000000000031025 /* Views/iOS/PhoneSettingsView.swift */,
+				A00000000000000000031021 /* Views/iOS/PhoneFolderList.swift */,
 				A0000000000000000003001C /* State/PhoneSyncFeedback.swift */,
 				A00000000000000000000003 /* Products */,
 			);
@@ -301,6 +322,8 @@
 				A00000000000000000020013 /* Views/macOS/Settings/TranslationSettingsView.swift in Sources */,
 				A00000000000000000020014 /* Views/macOS/SidebarView.swift in Sources */,
 				A00000000000000000020015 /* Components/MailTheme.swift in Sources */,
+				A00000000000000000020026 /* Components/MailSettingsControls.swift in Sources */,
+				A00000000000000000020028 /* Components/SenderIcon.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -320,6 +343,15 @@
 				A00000000000000000030015 /* Views/iOS/PhoneMailboxView.swift in Sources */,
 				A00000000000000000030016 /* Views/iOS/PhoneAddAccountView.swift in Sources */,
 				A00000000000000000030017 /* Views/iOS/PhoneComposeView.swift in Sources */,
+				A00000000000000000030027 /* Views/iOS/PhoneMessageView.swift in Sources */,
+				A00000000000000000030026 /* Components/MailSettingsControls.swift in Sources */,
+				A00000000000000000030028 /* Components/SenderIcon.swift in Sources */,
+				A00000000000000000030025 /* Views/iOS/PhoneSettingsView.swift in Sources */,
+				A00000000000000000030024 /* Platform/NetworkMonitor.swift in Sources */,
+				A00000000000000000030023 /* Platform/AppleTranslationBridge.swift in Sources */,
+				A00000000000000000030022 /* Components/RichComposeWebView.swift in Sources */,
+				A00000000000000000030021 /* Views/iOS/PhoneFolderList.swift in Sources */,
+				A00000000000000000030020 /* Components/MailTheme.swift in Sources */,
 				A0000000000000000003001B /* State/PhoneSyncFeedback.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

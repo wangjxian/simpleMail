@@ -3,36 +3,9 @@ import Observation
 import SimpleMailCore
 import SwiftUI
 
-enum Mailbox: Hashable {
-    case unified(String)
-    case folder(Int64, String, String?)
-    case accountOutbox(String)
-
-    var accountID: String? {
-        switch self {
-        case let .folder(_, account, _), let .accountOutbox(account): account
-        case .unified: nil
-        }
-    }
-
-    var showsAccountBadges: Bool { accountID == nil }
-
-    var role: String? {
-        switch self {
-        case let .unified(role), let .folder(_, _, role?): role
-        case .accountOutbox: "outbox"
-        case .folder: nil
-        }
-    }
-}
-
 enum ReadingTranslation {
     case idle, translating, translated(FfiTranslationOutcome), sameLanguage, failed(String)
     case languagePackMissing(source: String, target: String)
-}
-
-func languageName(_ code: String) -> String {
-    Locale(identifier: "zh-Hans").localizedString(forIdentifier: code) ?? code
 }
 
 @MainActor @Observable
@@ -73,13 +46,6 @@ final class TranslationMemoryCache {
     }
 }
 
-struct MessageDateSection {
-    let key: Int
-    let messages: [FfiMessageSummary]
-}
-
-typealias ArchivePrompt = (accountID: String, accountLabel: String, messageIDs: [Int64])
-
 private struct PendingRefreshFlags {
     var accounts = false
     var folders: Set<String> = []
@@ -87,16 +53,6 @@ private struct PendingRefreshFlags {
     var drafts = false
     var outbox = false
     var messages: Mailbox?
-}
-
-extension Color {
-    init?(hex: String) {
-        let bytes = hex.utf8
-        guard bytes.count == 7, bytes.first == 35,
-              bytes.dropFirst().allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
-              let rgb = UInt32(hex.dropFirst(), radix: 16) else { return nil }
-        self.init(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
-    }
 }
 
 struct Toast: Identifiable {
@@ -123,7 +79,7 @@ final class EventBridge: MailEventListener {
 
 @MainActor @Observable
 final class AppStore {
-    static let accountPalette = ["#2563EB", "#DC2626", "#D97706", "#059669", "#7C3AED", "#DB2777", "#0891B2", "#4F46E5"]
+    static let accountPalette = AccountColor.palette
 
     var engine: SimpleMailEngine?
     var startupError: String?
@@ -173,9 +129,8 @@ final class AppStore {
     var showsAccountBadges: Bool {
         mailbox.showsAccountBadges || senderFilter != nil || (showingSearchResults && !searchCurrentAccountOnly)
     }
-    private(set) var messages: [FfiMessageSummary] = [] {
-        didSet { rebuildDateSections() }
-    }
+    private(set) var messages: [FfiMessageSummary] = []
+    var loadingMessages: Bool { listTask != nil }
     private(set) var dateSections: [MessageDateSection] = []
     private(set) var olderMessagesAvailable = false
     var searchQuery = "" {
@@ -249,6 +204,9 @@ final class AppStore {
     private var translationGeneration = 0
     private var pendingRefresh = PendingRefreshFlags()
     private var refreshTask: Task<Void, Never>?
+    private var listTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingListRefresh = false
+    @ObservationIgnored private var scrollingMessages = false
     private var detailTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var remoteSearchTask: Task<Void, Never>?
@@ -289,6 +247,7 @@ final class AppStore {
         inlineCompose?.persistLocally()
         for draft in composeWindows.values { draft.persistLocally() }
         monitor = nil
+        listTask?.cancel()
         await engine?.shutdown()
     }
 
@@ -351,13 +310,7 @@ final class AppStore {
         if searchActive { lastSelectedMessage = nil }
         endSearch()
         snoozePickerMessageIDs = []
-        clearDetail()
-        selection = []
-        if !messages.isEmpty { messages = [] }
-        nextPageCursor = nil
-        olderMessagesAvailable = true
-        drafts = []
-        outbox = []
+        clearMailbox()
         clearTranslations()
         engine?.releaseMemory()
     }
@@ -398,14 +351,23 @@ final class AppStore {
         resettingListFilters = false
     }
 
-    private func reloadMailbox() {
+    private func clearMailbox() {
+        listTask?.cancel()
+        listTask = nil
+        pendingListRefresh = false
+        scrollingMessages = false
         clearDetail()
         selection = []
-        if !messages.isEmpty { messages = [] }
+        messages = []
+        dateSections = []
         nextPageCursor = nil
         olderMessagesAvailable = false
         drafts = []
         outbox = []
+    }
+
+    private func reloadMailbox() {
+        clearMailbox()
         refreshList()
     }
 
@@ -421,7 +383,7 @@ final class AppStore {
                 return
             default: break
             }
-            try refreshMessages(engine, older: older)
+            refreshMessages(engine, older: older)
         }
     }
 
@@ -434,36 +396,69 @@ final class AppStore {
         }
     }
 
-    private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) throws {
+    func setScrollingMessages(_ scrolling: Bool) {
+        scrollingMessages = scrolling
+        if !scrolling, pendingListRefresh, let engine { refreshMessages(engine) }
+    }
+
+    private func refreshMessages(_ engine: SimpleMailEngine, older: Bool = false) {
         guard let scope = mailboxListScope else { return }
-        let pageSize = 150
-        let windowLimit = UInt32(min(max(messages.count, pageSize), pageSize * 3))
-        let pageFilter = FfiMessageListFilter(focus: focusFilter, unreadOnly: listFilter == .unread,
-                                              starredOnly: listFilter == .starred, hasAttachments: listFilter == .withAttachments,
-                                              senderAddr: senderFilter?.email, groupedThreads: groupsMailboxThreads)
-        let page = try engine.listMessagesPage(scope: scope, filter: pageFilter, cursor: older ? nextPageCursor : nil,
-                                              limit: older ? UInt32(pageSize) : windowLimit)
-        if older {
-            var ids = Set(messages.map(\.id))
-            let additions = page.items.filter { ids.insert($0.id).inserted }
-            if !additions.isEmpty { messages += additions }
-        } else {
-            var refreshed = page.items
-            if messages.count > Int(windowLimit), page.hasMore, let boundary = refreshed.last {
-                var ids = Set(refreshed.map(\.id))
-                let tail = messages.filter {
-                    ($0.receivedAt, $0.id) < (boundary.receivedAt, boundary.id) && ids.insert($0.id).inserted
-                }
-                if !tail.isEmpty {
-                    refreshed += tail
-                    if messages != refreshed { messages = refreshed }
-                    return
-                }
-            }
-            if messages != refreshed { messages = refreshed }
+        guard listTask == nil else {
+            if !older { pendingListRefresh = true }
+            return
         }
-        nextPageCursor = page.nextCursor
-        olderMessagesAvailable = page.hasMore
+        let filter = FfiMessageListFilter(focus: focusFilter, unreadOnly: listFilter == .unread,
+                                          starredOnly: listFilter == .starred, hasAttachments: listFilter == .withAttachments,
+                                          senderAddr: senderFilter?.email, groupedThreads: groupsMailboxThreads)
+        let previous = MessagePage(items: messages, nextCursor: nextPageCursor, hasMore: olderMessagesAvailable)
+        if !older { pendingListRefresh = false }
+        listTask = Task {
+            do {
+                let (page, sections) = try await Self.readMessages(engine, scope: scope, filter: filter,
+                                                                  previous: previous, older: older)
+                try Task.checkCancellation()
+                if let sections {
+                    messages = page.items
+                    dateSections = sections
+                }
+                nextPageCursor = page.nextCursor
+                olderMessagesAvailable = page.hasMore
+                if sections != nil, !detailLoading, threadMessages.isEmpty {
+                    try refreshThread(engine)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                showToast(message(for: error))
+            }
+            listTask = nil
+            if pendingListRefresh && !scrollingMessages { refreshMessages(engine) }
+        }
+    }
+
+    @concurrent
+    private static func readMessages(_ engine: SimpleMailEngine, scope: MessageListScope, filter: FfiMessageListFilter,
+                                     previous: MessagePage, older: Bool) async throws -> (MessagePage, [MessageDateSection]?) {
+        try Task.checkCancellation()
+        let pageSize = 150
+        let limit = older ? pageSize : min(max(previous.items.count, pageSize), pageSize * 3)
+        var page = try engine.listMessagesPage(scope: scope, filter: filter, cursor: older ? previous.nextCursor : nil,
+                                               limit: UInt32(limit))
+        try Task.checkCancellation()
+        if older {
+            var ids = Set(previous.items.map(\.id))
+            page.items = previous.items + page.items.filter { ids.insert($0.id).inserted }
+        } else if previous.items.count > limit, page.hasMore, let boundary = page.items.last {
+            var ids = Set(page.items.map(\.id))
+            let tail = previous.items.filter {
+                ($0.receivedAt, $0.id) < (boundary.receivedAt, boundary.id) && ids.insert($0.id).inserted
+            }
+            if !tail.isEmpty {
+                page.items += tail
+                page.nextCursor = previous.nextCursor
+                page.hasMore = previous.hasMore
+            }
+        }
+        return (page, page.items == previous.items ? nil : MailDateFormatter.sections(page.items))
     }
 
     private var groupsMailboxThreads: Bool {
@@ -618,23 +613,7 @@ final class AppStore {
     }
 
     func rebuildDateSections() {
-        guard !messages.isEmpty else { dateSections = []; return }
-        let calendar = Calendar.current
-        let now = Date.now
-        let today = calendar.startOfDay(for: now)
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) ?? today
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
-        let week = calendar.dateInterval(of: .weekOfYear, for: now)
-        let month = calendar.dateInterval(of: .month, for: now)
-        let groups = Dictionary(grouping: messages) { summary -> Int in
-            let date = Date(timeIntervalSince1970: Double(summary.receivedAt))
-            if date >= today && date < tomorrow { return 0 }
-            if date >= yesterday && date < today { return 1 }
-            if let week, date >= week.start && date < week.end { return 2 }
-            if let month, date >= month.start && date < month.end { return 3 }
-            return 4
-        }
-        dateSections = groups.keys.sorted().map { MessageDateSection(key: $0, messages: groups[$0] ?? []) }
+        dateSections = MailDateFormatter.sections(messages)
     }
 
     func receive(_ event: FfiMailEvent) {
@@ -707,23 +686,22 @@ final class AppStore {
         guard isMainWindowVisible else { return }
         for id in pending.folders where accounts.contains(where: { $0.id == id }) {
             run {
-                folders[id] = try engine.listFolders(accountId: id)
+                let updated = try engine.listFolders(accountId: id)
+                if folders[id] != updated { folders[id] = updated }
                 if mailbox.accountID == id { _ = fallbackFromMissingFolder() }
             }
         }
         if pending.favorites { run { favorites = try engine.listFavoriteFolders() } }
         if pending.drafts && mailbox.role == "drafts" { run { drafts = try engine.listDrafts(accountId: mailbox.accountID) } }
         if pending.outbox && mailbox.role == "outbox" { refreshOutbox() }
-        if pending.messages == mailbox { run { try refreshMessages(engine) } }
+        if pending.messages == mailbox {
+            if scrollingMessages { pendingListRefresh = true }
+            else { refreshMessages(engine) }
+        }
         if let detail, pending.folders.contains(detail.summary.accountId) {
             run {
                 try updateDetailFlags(engine, id: detail.summary.id)
-                if let anchor = selection.first, groupedThreads, !threadMessages.isEmpty || threadCount(anchor) > 1 {
-                    let updated = try engine.listThreadMessages(messageId: anchor)
-                    if updated.contains(where: { $0.id == detail.summary.id }), threadMessages != updated {
-                        threadMessages = updated
-                    }
-                }
+                if !threadMessages.isEmpty { try refreshThread(engine) }
             }
         }
     }
@@ -772,6 +750,15 @@ final class AppStore {
         messages.first(where: { $0.id == id })?.threadCount ?? 0
     }
 
+    private func refreshThread(_ engine: SimpleMailEngine) throws {
+        guard let detail, let anchor = selection.first, groupedThreads,
+              !threadMessages.isEmpty || threadCount(anchor) > 1 else { return }
+        let updated = try engine.listThreadMessages(messageId: anchor)
+        if updated.contains(where: { $0.id == detail.summary.id }), threadMessages != updated {
+            threadMessages = updated
+        }
+    }
+
     func loadDetail(account: String, id: Int64, expanding: Bool = false) {
         guard isMainWindowVisible, let engine else { return }
         detailTask?.cancel()
@@ -800,7 +787,10 @@ final class AppStore {
                 detail = loaded
                 detailIsRead = loaded.summary.isRead
                 detailIsStarred = loaded.summary.isStarred
-                run { try updateDetailFlags(engine, id: activeID) }
+                run {
+                    try updateDetailFlags(engine, id: activeID)
+                    if !expanding && listedCount == 1 { try refreshThread(engine) }
+                }
                 if !detailIsRead { markRead([activeID], isRead: true) }
             } catch {
                 guard !Task.isCancelled, selection == originalSelection else { return }
@@ -1014,7 +1004,7 @@ final class AppStore {
         run {
             try engine.snoozeMessages(messageIds: messageIDs, wakeAt: wakeAt)
             removeFromSearch(messageIDs)
-            try refreshAfterSnooze(engine, ids: messageIDs)
+            try refreshAfterSnooze(engine, ids: messageIDs, removedFrom: "inbox")
         }
     }
 
@@ -1022,19 +1012,19 @@ final class AppStore {
         guard let engine, !messageIDs.isEmpty else { return }
         run {
             try engine.unsnoozeMessages(messageIds: messageIDs)
-            try refreshAfterSnooze(engine, ids: messageIDs)
+            try refreshAfterSnooze(engine, ids: messageIDs, removedFrom: "snoozed")
         }
     }
 
-    private func refreshAfterSnooze(_ engine: SimpleMailEngine, ids: [Int64]) throws {
+    private func refreshAfterSnooze(_ engine: SimpleMailEngine, ids: [Int64], removedFrom role: String) throws {
+        if !showingSearchResults, senderFilter == nil, mailbox.role == role {
+            choose(selection.subtracting(ids))
+        }
         counts = try engine.unifiedCounts()
         refreshList()
         if let id = detail?.summary.id, ids.contains(id) { try updateDetailFlags(engine, id: id) }
         for index in searchResults.indices where ids.contains(searchResults[index].id) {
             searchResults[index].snoozeWakeAt = try engine.messageSummary(messageId: searchResults[index].id)?.snoozeWakeAt
-        }
-        if !showingSearchResults, mailbox.role == "inbox" || mailbox.role == "snoozed" {
-            choose(selection.subtracting(Set(ids).subtracting(messages.map(\.id))))
         }
     }
 

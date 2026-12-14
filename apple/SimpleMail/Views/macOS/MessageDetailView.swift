@@ -134,7 +134,7 @@ struct MessageDetailView: View {
                 Menu {
                     if sameAccount, let account {
                         ForEach(store.folders[account] ?? [], id: \.id) { folder in
-                            Button(Mailbox.folderTitle(folder, accounts: store.accounts)) {
+                            Button(MailFolderPresentation.folderTitle(folder, accounts: store.accounts)) {
                                 store.withListActionIDs(selected) { store.move(ids: $0, to: folder.id) }
                             }
                         }
