@@ -44,6 +44,7 @@ enum ReadConnections {
 #[derive(Default)]
 pub(crate) struct AccountRuntime {
     pub gate: RwLock<()>,
+    pub emptying: RwLock<()>,
     pub network: watch::Sender<()>,
     pub queue_auth_paused: AtomicBool,
     pub queue_wakeup: Notify,
@@ -94,6 +95,25 @@ model!(Account {
     sort_order: i64, sync_paused: bool, gmail_history_id: Option<String>,
     initial_sync_done_at: Option<i64>, updated_at: i64,
 });
+impl Account {
+    // The mailbox workers may advance these while an edit is waiting.
+    fn copy_runtime_from(&mut self, current: &Self) {
+        self.sent_autosave = current.sent_autosave;
+        self.archive_mode.clone_from(&current.archive_mode);
+        self.gmail_history_id.clone_from(&current.gmail_history_id);
+        self.initial_sync_done_at = current.initial_sync_done_at;
+        self.updated_at = current.updated_at;
+    }
+
+    pub fn check_edit_base(&self, current: &Self) -> StoreResult<()> {
+        let mut expected = self.clone();
+        expected.copy_runtime_from(current);
+        if expected != *current {
+            return Err("账号已更新，请重新打开后再修改。".into());
+        }
+        Ok(())
+    }
+}
 model!(CachedFolder {
     id: i64, account_id: String, remote_name: String, display_name: String,
     role: Option<String>, uid_validity: Option<u32>, uid_next: Option<u32>,
@@ -381,6 +401,10 @@ impl MailStore {
             "CREATE TABLE IF NOT EXISTS gmail_draft_messages (
                  draft_id INTEGER PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
                  gmail_id TEXT
+             );
+             CREATE TABLE IF NOT EXISTS share_imports (
+                 request_id TEXT PRIMARY KEY NOT NULL,
+                 draft_id INTEGER UNIQUE REFERENCES drafts(id) ON DELETE SET NULL
              );",
         )?;
         tx.commit()?;
@@ -516,7 +540,50 @@ impl MailStore {
         Self::save_account(&db, a, true)
     }
 
-    pub fn commit_account_restore(&self, accounts: &[Account]) -> StoreResult<()> {
+    pub fn commit_account_edit<G>(
+        &self,
+        expected: &Account,
+        account: &mut Account,
+        permit: impl FnOnce() -> StoreResult<G>,
+    ) -> StoreResult<()> {
+        self.write(|tx| {
+            let current = tx.query_row(
+                "SELECT * FROM accounts WHERE id=?1",
+                [&account.id],
+                Account::row,
+            )?;
+            expected.check_edit_base(&current)?;
+            account.copy_runtime_from(&current);
+            Self::save_account(tx, account, true)?;
+            permit()
+        })
+        .map(drop)
+    }
+
+    pub fn update_account_labels<G>(
+        &self,
+        id: &str,
+        display_name: &str,
+        sender_name: &str,
+        color_hex: &str,
+        permit: impl FnOnce() -> StoreResult<G>,
+    ) -> StoreResult<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE accounts SET display_name=?2,sender_name=?3,color_hex=?4 WHERE id=?1",
+                [id, display_name, sender_name, color_hex],
+            )?;
+            // Return the guard so write() holds it through COMMIT, after any SQLite lock wait.
+            permit()
+        })
+        .map(drop)
+    }
+
+    pub fn commit_account_restore<G>(
+        &self,
+        accounts: &[Account],
+        permit: impl FnOnce() -> StoreResult<G>,
+    ) -> StoreResult<()> {
         self.write(|tx| {
             for account in accounts {
                 Self::save_account(tx, account, false)?;
@@ -525,8 +592,9 @@ impl MailStore {
                 "DELETE FROM settings WHERE key=?1",
                 [ACCOUNT_RESTORE_JOURNAL],
             )?;
-            Ok(())
+            permit()
         })
+        .map(drop)
     }
 
     pub fn pending_account_restore(&self) -> StoreResult<Vec<String>> {
@@ -1505,8 +1573,9 @@ fn message_list_query<'a>(
             } else {
                 "t.received_at"
             };
+            // Without statistics SQLite can scan the entire focus index for each candidate thread.
             sql.push_str(&format!(
-                " AND (m.thread_key='' OR NOT EXISTS (SELECT 1 FROM messages t
+                " AND (m.thread_key='' OR NOT EXISTS (SELECT 1 FROM messages t INDEXED BY idx_messages_thread
                 WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key AND {scope}
                 AND ({thread_sort},t.id)>({sort},m.id)"
             ));

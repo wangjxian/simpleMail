@@ -1,6 +1,6 @@
 # SimpleMail 完整技术方案与 UI 交互细化规范（施工蓝图）
 
-> **修订说明（2026-12-08，评审后）**：macOS 先行，iPhone 与跨设备同步推后；同步范围收窄为「仅邮箱账号配置」；Gmail 保持 REST API；新邮件通知（macOS 系统通知 + 自建 Bark 推到 iPhone）进入 MVP；补齐基础数据表，以及推迟/存档、离线队列、译文回填、代理层的实现细节；验收标准改为可测量指标。
+> **修订说明（2026-12-08，评审后）**：macOS 先行，iPhone 与跨设备同步推后；同步范围收窄为「仅邮箱账号配置」；Gmail 保持 REST API；新邮件通知（本机系统通知）进入 MVP；补齐基础数据表，以及推迟/存档、离线队列、译文回填、代理层的实现细节；验收标准改为可测量指标。
 
 > **最终锁定边界**
 > - **使用定位**：个人自用（零商业中转服务器、无 Google CASA 审核包袱）
@@ -9,7 +9,7 @@
 > - **翻译设计**：引擎与参数统一收口在「设置 → 翻译」（默认 Apple 端侧离线免费 + BYOK DeepL / OpenAI 兼容 LLM / Ollama）；列表不预译、阅读区不双语对照、写信不做复杂翻译，**仅在邮件详情内保留一个「🌐 翻译 / 查看原文」按需按钮**
 > - **写信设计**：标准常规富文本写信（macOS 默认内嵌第三栏并支持弹出独立窗口；iPhone 的 Sheet + 最小化草稿条随 M4 一起做）
 > - **签名**：免费 Apple 个人账号（Personal Team）开发证书签名，MVP 不依赖任何付费 Entitlement
-> - **通知**：macOS 系统通知 + 自建 Bark 推送到 iPhone（MVP 阶段 iPhone 不需要安装 SimpleMail）
+> - **通知**：macOS 与 iPhone 本机系统通知，可选 iPhone APNs 远程通知
 > - **同步（推后到 M4）**：只同步邮箱账号配置，方案为 iCloud Drive 加密文件 `vault.smvault`（见 2.2.9）；代理、翻译、通知等属于本机设置，不同步
 
 ---
@@ -134,8 +134,8 @@ stateDiagram-v2
 #### B. 翻译设置 / 通知 / 常规与代理
 - **翻译设置**：目标语言下拉、三选一引擎卡片（**Apple 端侧本地离线 [默认]** / **DeepL API** / **OpenAI 兼容 LLM，含本地 Ollama**）、动态参数表单（API Key 存本机钥匙串）、`同时翻译邮件主题` 开关、可选折叠「自定义提示词」、`清空译文缓存` 与 **`测试翻译`** 按钮（选 Apple 引擎时会同时检查语言包，未下载则触发系统下载面板，见 2.2.4）。
 - **通知**：
-  - **系统通知**：启用开关、按账户勾选、仅推送重点邮件、免打扰时段。
-  - **自建 Bark**：启用开关、Bark Server URL、Device Key、推送模式（HTTPS 标准推送或与 Bark App 一致的加密模式）、推送内容（默认只含发件人与主题），以及 **`发送测试推送`**。
+  - **系统通知**：启用开关、按账户勾选、免打扰时段。
+  - **APNs 新邮件通知**按邮箱配对，见[部署与操作步骤](push/README.md)。
 - **常规与代理**：
   - 网络代理配置列表：新增/编辑/测试 HTTP 或 SOCKS5 代理（如 `127.0.0.1:7890`）。代理属于本机设置，以后做同步也不同步。
   - Google OAuth Client ID（iOS 类型客户端 ID，自动推导回调地址，供 Google 账户登录/重新授权使用）。
@@ -176,10 +176,9 @@ SimpleMail/
 │       ├── simplemail-mime/        # mail-parser、encoding_rs+chardetng(GB18030)、ammonia 安全净化、追踪器检测、lol_html 语义块切分
 │       ├── simplemail-store/       # SQLite WAL、Schema 迁移、jieba-rs 预分词 + FTS5、附件磁盘 LRU
 │       ├── simplemail-translate/   # TranslationRouter、按引擎的分段/占位符策略、Apple 回调桥接、DeepL/OpenAI 兼容并发翻译、安全回填、本地缓存
-│       ├── simplemail-notify/      # Bark HTTP 推送器（加密推送）+ 过滤规则 + 去重
+│       ├── simplemail-notify/      # 系统通知、过滤、去重、APNs 事件转发与可选监测程序 simplemail-pushd
 │       ├── simplemail-ffi/         # UniFFI 导出层（SimpleMailEngine + MailEventListener + AppleLocalTranslator + SystemProxyResolver）
-│       ├── simplemail-vault/       # （M4）账号配置加密文件格式与合并逻辑
-│       └── simplemail-pushd/       # （M4 之后，可选）Linux 守护进程：24×7 监控 + Bark 推送
+│       └── simplemail-vault/       # （M4）账号配置加密文件格式与合并逻辑
 └── apple/
     ├── Packages/SimpleMailCore/    # 本地 Swift Package（承载 XCFramework + UniFFI Swift 绑定）
     └── SimpleMail/                 # Xcode 工程，先只建 macOS target（macOS 26+，Swift 6）；iOS target 在 M4 加入
@@ -236,7 +235,7 @@ SimpleMail/
   - `HttpConnect`：建立 HTTP `CONNECT` 隧道（支持 Basic Auth）
   - `System`：通过 UniFFI 回调 Swift 的 `CFNetworkCopySystemProxySettings()` 读取系统代理，再复用上面的隧道建连；系统配置的是 PAC 自动代理时，测试连接提示「不支持 PAC，请改用显式代理」
 - **SMTP 库待 M1 验证**：`async-imap` 可以直接接受自建的连接流；`lettre` 能否接入自建流（走代理 + STARTTLS）目前没有确认。M1 先做验证，不行就换一个接受任意 `AsyncRead + AsyncWrite` 连接的 SMTP 库。
-- **HTTP 客户端**：Gmail REST API、OAuth token 换取、DeepL、LLM、Bark 共用同一份 `ProxyConfig` 生成 `reqwest::Client`（SOCKS5 用 `socks5h://`），实现 **Gmail 走 Clash 代理、QQ/163/Bark 走直连** 的分流。
+- **HTTP 客户端**：Gmail REST API、OAuth token 换取、DeepL、LLM 共用同一份 `ProxyConfig` 生成 `reqwest::Client`（SOCKS5 用 `socks5h://`），实现 **Gmail 走 Clash 代理、QQ/163 走直连** 的分流。
 - **代理是本机设置**：代理配置和每个账户选的代理都不同步（Mac 上的 `127.0.0.1:7890` 在 iPhone 上并不存在）。
 
 #### 4. HTML 安全沙箱与按需翻译
@@ -274,20 +273,16 @@ SimpleMail/
   - **禁用存档后**：该账户邮件不显示存档按钮，`E` 键无效，也不计入「所有账户 → 存档」。
 - **跨账户移动**：MVP 不支持。
 
-#### 6. 新邮件通知（macOS 系统通知 + Bark）
+#### 6. 新邮件通知（本机系统通知与 iPhone APNs）
 - **新邮件来源**：IMAP IDLE 推送的 `EXISTS`，以及 Gmail 每 60 秒一次的 `history.list`。只有账户首次同步完成（`accounts.initial_sync_done_at`）之后到达收件箱的邮件才通知，避免第一次同步刷屏。推迟到期的邮件同样通知。
 - **过滤规则**：按账户开关、仅重点邮件、免打扰时段；已屏蔽的发件人不通知。
-- **macOS 系统通知**：使用 `UNUserNotificationCenter` 本地通知（免费账号可用），按账户分组；点击通知打开 SimpleMail 并定位到这封邮件。
-- **Bark 推送到 iPhone**：
-  - MVP 阶段 iPhone 不需要安装 SimpleMail，由 Mac 直接调用自建 Bark 服务。
-  - 默认只推「发件人 + 主题」，并使用 Bark 的加密推送（密钥和算法与 Bark App 内的设置一致）。选择 HTTPS 标准推送时，Bark 服务可读取通知内容。
-  - **去重**：每封邮件推送后写 `messages.notified_at`，重启 App 或重新同步都不会重复推送。
-  - **只有一个发送方**：MVP 只有 Mac 发送；以后加 `simplemail-pushd` 时，开启 pushd 就自动关闭 Mac 端的 Bark 转发。
-  - **点击跳转**：通知 `url` 先留空。iPhone 版上线后改为 `simplemail://` 深链，用 `账户地址 + RFC Message-ID` 定位邮件（两台设备上的本地 id 不同）；iPhone 本地还没有这封邮件时，按 Message-ID 去服务器拉取（IMAP `SEARCH HEADER Message-ID` / Gmail `rfc822msgid:`）。
-- **局限**：Mac 睡眠或关机时没有通知。需要 24×7 时再做 `simplemail-pushd`；它的凭据要从 Mac 导出一份专用配置文件，因为 Linux 上没法走 Gmail 的授权流程。
+- **本机系统通知**：使用 `UNUserNotificationCenter` 本地通知（免费账号可用），按账户分组；点击通知打开 SimpleMail 并定位到这封邮件。
+- **iPhone 远程通知**由 Mac 或独立监测程序向自建 HTTPS 服务提交两个不透明标识和未读数。服务通过 APNs 发送通用提醒。iPhone 仅对已选择接收远程推送的邮箱暂停本地新邮件提醒。点击时核对绑定和邮件标识，必要时同步后再定位。
+- **去重**在投递前原子写入 `messages.notified_at`。服务在调用 APNs 前持久化邮箱与消息标识，网络异常时不重复投递。
+- **局限**仅靠 Mac 收信时，睡眠和关机会中断检测。需要持续监测可另行运行 `simplemail-pushd`，参见[推送说明](push/README.md)。
 
 #### 7. 凭据与签名（免费 Personal Team）
-- **凭据存储**：所有授权码、OAuth refresh token、API Key、Bark 密钥都存本机钥匙串（不设置 `kSecAttrSynchronizable`），SQLite 里只存引用。
+- **凭据存储**：所有授权码、OAuth refresh token、API Key、推送配对密钥和客户端授权码都存本机钥匙串（不设置 `kSecAttrSynchronizable`），SQLite 里只存引用。
 - **macOS 签名**：用 Personal Team **开发证书**签名，不用 ad-hoc 的「Sign to Run Locally」。ad-hoc 签名每次重新编译都会变，钥匙串会反复弹授权框。M1 实测「重新编译后读取钥匙串不弹框」。
 - **MVP 用到的能力都不需要付费账号**：App Sandbox（网络客户端、用户选择的文件）、本机钥匙串、本地通知、`ASWebAuthenticationSession`、Translation framework、MenuBarExtra。
 - **iPhone（M4）的限制**：免费账号装到 iPhone 上的签名 7 天过期，过期后要连 Xcode 重装；每台设备最多同时装 3 个这样的 App。到 M4 时再决定是接受每周重签，还是开通付费账号。
@@ -301,7 +296,7 @@ SimpleMail/
 
 #### 9. （M4，推后）账号配置同步
 - **同步范围只有邮箱账号配置**：地址、显示名、发件人名、服务商与服务器参数、签名、颜色与排序，以及凭据（授权码 / OAuth refresh token）。Gmail 账户连同它的 Google Client ID 一起同步，因为 refresh token 和 Client ID 是绑定的。
-- **不同步**：代理配置与账户的代理选择、翻译引擎与 API Key、通知与 Bark、信任白名单、推迟、界面状态（都属于本机设置）。
+- **不同步**：代理配置与账户的代理选择、翻译引擎与 API Key、通知、信任白名单、推迟、界面状态（都属于本机设置）。
 - **方案要点**（M4 开工前再定稿）：
   - **存储位置**：用户通过系统文件选择器选择 iCloud Drive 中的**目录**（如 `iCloud Drive/SimpleMail/`），每台设备各自保存 Security-Scoped Bookmark。必须选目录而不是文件，因为写入时要在同一目录建临时文件再替换。
   - **加密格式**：
@@ -508,7 +503,7 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
--- 其他本机设置（翻译引擎、通知、Bark、Recall 时长、Google Client ID 默认值等；密钥类只存钥匙串引用）
+-- 其他本机设置（翻译引擎、通知、Recall 时长、Google Client ID 默认值等；密钥类只存钥匙串引用）
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL
@@ -522,9 +517,9 @@ CREATE TABLE settings (
 | 阶段 | 核心产出 | 验收标准（可测量） |
 | :--- | :--- | :--- |
 | **M1：工程骨架与协议联通（macOS）** | Cargo Workspace + `xtask` 构建 macOS XCFramework + macOS App 工程；`ProxyTransport`（明文 / 隐式 TLS / STARTTLS）；10 个直连 Profile；Google OAuth2 + Gmail REST API；4 项技术验证 | 1. 一条命令编出 XCFramework，SwiftUI 成功调用一个 async 接口，并在 Swift 6 严格并发模式下编译通过<br>2. QQ、163（带 `ID`）、iCloud（SMTP 587 STARTTLS）、Gmail REST（走 SOCKS5 代理）四个账户各自能列出文件夹、拉取最近 50 封邮件头、发一封信，并且「已发送」里恰好出现 1 份<br>3. 4 项技术验证都有结论：① 重新编译后读钥匙串不弹框；② SMTP 库能走 SOCKS5 / HTTP CONNECT + STARTTLS；③ `TranslationSession(installedSource:target:)` 的最低系统版本；④ 同意屏幕「In production、未审核」下，refresh token 超过 7 天仍可用（M1 开始时授权，M2 期间检查） |
-| **M2：macOS MVP** | 三栏 UI + 侧边栏树 + 列表 + 阅读（沙箱、CSP、追踪拦截、附件 QuickLook）；常规富文本写信（草稿、Recall、发件箱）；设置 4 页；离线操作队列；按需翻译（Apple / DeepL / LLM）+ 缓存；新邮件通知（系统通知 + Bark）+ 菜单栏常驻；键盘快捷键 | 1. 断网时标记已读、移动共 20 封，联网后 1 分钟内服务器状态与本地一致<br>2. Recall 倒计时内强制退出 App，重启后邮件发出且只发 1 次<br>3. 翻译过的邮件在断网后仍能切换翻译 / 原文<br>4. 翻译安全用例：正文含提示注入的邮件经 LLM 翻译后，没有出现原文之外的链接或图片<br>5. 持续编辑草稿时，远端草稿每分钟最多上传 1 次<br>6. IMAP 账户新邮件到达后 10 秒内出现系统通知和 Bark 推送，Gmail 在轮询间隔 + 10 秒内；重启 App 不重复推送；首次添加账户不推送历史邮件 |
+| **M2：macOS MVP** | 三栏 UI + 侧边栏树 + 列表 + 阅读（沙箱、CSP、追踪拦截、附件 QuickLook）；常规富文本写信（草稿、Recall、发件箱）；设置 4 页；离线操作队列；按需翻译（Apple / DeepL / LLM）+ 缓存；新邮件通知（系统通知）+ 菜单栏常驻；键盘快捷键 | 1. 断网时标记已读、移动共 20 封，联网后 1 分钟内服务器状态与本地一致<br>2. Recall 倒计时内强制退出 App，重启后邮件发出且只发 1 次<br>3. 翻译过的邮件在断网后仍能切换翻译 / 原文<br>4. 翻译安全用例：正文含提示注入的邮件经 LLM 翻译后，没有出现原文之外的链接或图片<br>5. 持续编辑草稿时，远端草稿每分钟最多上传 1 次<br>6. IMAP 账户新邮件到达后 10 秒内出现系统通知，Gmail 在轮询间隔 + 10 秒内；重启 App 不重复推送；首次添加账户不推送历史邮件 |
 | **M3：体验闭环** | 会话聚合、重点/其他分流、推迟、存档规则、FTS5 中文搜索 + 远端补搜、深色模式适配 | 1. 本地 1 万封邮件时，两字中文词搜索 < 30 ms（Apple Silicon Mac）<br>2. 推迟到点后 1 分钟内邮件回到收件箱、标为未读并通知；App 没运行时，下次启动立即补处理<br>3. 没有存档文件夹的账户第一次存档时按规则提示创建或禁用 |
-| **M4（推后）：iPhone 与账号同步** | iOS target（`NavigationSplitView`、滑动手势、写信 Sheet、`BGAppRefreshTask`）；账号配置同步（2.2.9）；Bark 深链；可选 `simplemail-pushd` | 开工前先决定：接受 7 天重签，还是开通付费账号；验收标准届时再定 |
+| **M4（推后）：iPhone 与账号同步** | iOS target（`NavigationSplitView`、滑动手势、写信 Sheet、`BGAppRefreshTask`）；账号配置同步（2.2.9）；APNs 通知定位；可选 `simplemail-pushd` | 开工前先决定：接受 7 天重签，还是开通付费账号；验收标准届时再定 |
 
 ### 2.5 测试策略
 - **IMAP / SMTP 集成测试**：本地用容器跑 Dovecot + Postfix（或 GreenMail），覆盖 `CONDSTORE`、`MOVE` / `UIDPLUS`、`IDLE`；再准备一份关闭 `UIDPLUS` 的配置，测试移动后的重新定位。

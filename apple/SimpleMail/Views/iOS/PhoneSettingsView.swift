@@ -8,6 +8,7 @@ struct PhoneAccountSettingsView: View {
     @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
     @Environment(\.dismiss) private var dismiss
     @State private var adding = false
+    @State private var pending: SyncedAccount?
     @State private var backup = false
 
     var body: some View {
@@ -28,6 +29,7 @@ struct PhoneAccountSettingsView: View {
                     ForEach(mailbox.accounts, id: \.id) { account in
                         NavigationLink {
                             PhoneAccountEditor(account: account, mailbox: mailbox, engine: engine)
+                                .id(account.id)
                         } label: {
                             HStack(spacing: MailTheme.Spacing.md) {
                                 ProviderBadge(id: account.transport == "gmail_api" ? "google-oauth" : account.profileId, size: 36)
@@ -55,6 +57,16 @@ struct PhoneAccountSettingsView: View {
                     Button("添加邮箱", systemImage: "plus.circle") { adding = true }
                 }
                 Section {
+                    NavigationLink {
+                        AccountSyncView(sync: mailbox.accountSync) { pending = $0 }
+                            .navigationTitle("iCloud 同步")
+                            .onChange(of: mailbox.accountSync.verified) { _, verified in if !verified { pending = nil } }
+                            .sheet(item: $pending) { value in
+                                PhoneAddAccountView(engine: engine, suggested: value, added: mailbox.added)
+                            }
+                    } label: {
+                        settingsLabel("iCloud 同步", icon: "icloud", tint: MailTheme.Colors.accent)
+                    }
                     Button { backup = true } label: {
                         settingsLabel("账号备份", icon: "lock.doc.fill", tint: MailTheme.Colors.accent)
                     }
@@ -182,6 +194,8 @@ private struct PhoneAccountEditor: View {
     let engine: SimpleMailEngine
     @Environment(\.dismiss) private var dismiss
     @State private var account: FfiAccount
+    @State private var editBase: FfiAccount
+    @State private var saveTask: Task<Void, Never>?
     @State private var edit: UpdateAccountInput
     @State private var imapPort: String
     @State private var smtpPort: String
@@ -196,9 +210,11 @@ private struct PhoneAccountEditor: View {
         self.mailbox = mailbox
         self.engine = engine
         _account = State(initialValue: account)
+        _editBase = State(initialValue: account)
+        let missingServer = account.profileId == "custom" ? Endpoint(host: "", port: 0, starttls: false) : nil
         _edit = State(initialValue: UpdateAccountInput(id: account.id, displayName: account.displayName,
             senderName: account.senderName, proxyId: account.proxyId, signatureHtml: account.signatureHtml,
-            imap: account.imap, smtp: account.smtp, colorHex: account.colorHex))
+            imap: account.imap ?? missingServer, smtp: account.smtp ?? missingServer, colorHex: account.colorHex))
         _imapPort = State(initialValue: account.imap.map { String($0.port) } ?? "")
         _smtpPort = State(initialValue: account.smtp.map { String($0.port) } ?? "")
     }
@@ -227,7 +243,8 @@ private struct PhoneAccountEditor: View {
                     Button("测试连接", systemImage: "network") {
                         run {
                             let input = try validated()
-                            guard let secret = try KeychainStore.get("account:\(account.id):password") else {
+                            let secret = try await account.testPassword(engine)
+                            guard !secret.isEmpty else {
                                 throw AppError("请先重新授权此账户。")
                             }
                             report = try await engine.testDirectConnection(
@@ -257,6 +274,7 @@ private struct PhoneAccountEditor: View {
                     run {
                         try await engine.setAccountSyncPaused(accountId: account.id, paused: !account.syncPaused)
                         account.syncPaused.toggle()
+                        editBase.syncPaused = account.syncPaused
                     }
                 }
                 if let issue = mailbox.syncIssue(for: account.id) {
@@ -269,24 +287,31 @@ private struct PhoneAccountEditor: View {
         .navigationTitle("编辑账户")
         .navigationBarTitleDisplayMode(.inline)
         .settingsActions("保存账户", busy: busy, feedback: $feedback) {
-            run {
-                account = try await engine.updateAccount(input: validated(), newSecret: nil)
+            let expected = editBase
+            run(saving: true) {
+                let input = try validated()
+                let saved = try await withAccountVerification(expected: expected) { session in
+                    try await engine.updateAccount(input: input, newSecret: nil, session: session)
+                }
+                account = saved
+                editBase = saved
                 feedback = SettingsMessage("已保存", .success)
             }
         }
+        .onDisappear { saveTask?.cancel() }
         .task {
             do { proxies = try engine.listProxies() }
             catch { feedback = SettingsMessage(phoneError(error), .error) }
         }
         .sheet(isPresented: $reauthorize) {
-            PhoneAddAccountView(engine: engine, existingAccount: account) { _ in mailbox.reload() }
+            PhoneAddAccountView(engine: engine, existingAccount: account) { updated in account = updated; mailbox.reload() }
         }
         .confirmationDialog("移除本机邮箱账户？", isPresented: $remove, titleVisibility: .visible) {
             Button("移除账户", role: .destructive) {
                 run { try await engine.removeAccount(accountId: account.id); dismiss() }
             }
         } message: {
-            Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。")
+            Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。启用配置同步后，云端配置也会移除，其他设备的本机邮件将保留。")
         }
     }
 
@@ -306,13 +331,11 @@ private struct PhoneAccountEditor: View {
     private func validated() throws -> UpdateAccountInput {
         var input = edit
         if account.profileId == "custom" {
-            let incoming = input.imap?.host.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let outgoing = input.smtp?.host.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !incoming.isEmpty, !outgoing.isEmpty, let imap = UInt16(imapPort), imap > 0,
-                  let smtp = UInt16(smtpPort), smtp > 0 else { throw AppError("请填写有效的 IMAP 和 SMTP 服务器地址与端口。") }
-            input.imap?.host = incoming
+            guard let imap = UInt16(imapPort), let smtp = UInt16(smtpPort),
+                  validMailServer(host: input.imap?.host ?? "", port: imap),
+                  validMailServer(host: input.smtp?.host ?? "", port: smtp)
+            else { throw AppError("请填写有效的 IMAP 和 SMTP 服务器地址与端口。") }
             input.imap?.port = imap
-            input.smtp?.host = outgoing
             input.smtp?.port = smtp
         } else {
             input.imap = nil
@@ -321,16 +344,23 @@ private struct PhoneAccountEditor: View {
         return input
     }
 
-    private func run(_ action: @escaping () async throws -> Void) {
+    private func run(saving: Bool = false, _ action: @escaping () async throws -> Void) {
         guard !busy else { return }
         feedback = nil
         report = nil
         busy = true
-        Task {
-            defer { busy = false; mailbox.reload() }
+        let task = Task {
+            defer {
+                busy = false
+                if saving { saveTask = nil }
+                mailbox.reload()
+            }
             do { try await action() }
-            catch { feedback = SettingsMessage(phoneError(error), .error) }
+            catch {
+                if !Task.isCancelled { feedback = SettingsMessage(phoneError(error), .error) }
+            }
         }
+        if saving { saveTask = task }
     }
 }
 
@@ -676,17 +706,13 @@ private struct PhoneNotificationSettings: View {
     let engine: SimpleMailEngine
     let accounts: [FfiAccount]
     @State private var settings: FfiNotificationSettings?
-    @State private var proxies: [ProxyInput] = []
-    @State private var deviceKey = ""
-    @State private var encryptionKey = ""
-    @State private var hasDeviceKey = false
-    @State private var hasEncryptionKey = false
     @State private var feedback: SettingsMessage?
     @State private var busy = false
 
     var body: some View {
         Form {
             if let settings = Binding($settings) {
+                PushSettings(engine: engine, accounts: accounts)
                 Section("系统通知") {
                     Toggle("启用 iPhone 系统通知", isOn: settings.systemEnabled)
                     ForEach(accounts, id: \.id) { account in
@@ -698,32 +724,6 @@ private struct PhoneNotificationSettings: View {
                         DatePicker("结束时间", selection: minute(settings.dndEndMinute), displayedComponents: .hourAndMinute)
                     }
                 }
-                Section("自建 Bark 推送") {
-                    Toggle("启用 Bark 推送到 iPhone", isOn: settings.barkEnabled)
-                    TextField("服务器地址", text: settings.barkServerUrl, prompt: Text("https://bark.example.org"))
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .phoneFieldLabel("服务器地址")
-                    SecureField("设备密钥（Device Key）", text: $deviceKey, prompt: hasDeviceKey ? Text("留空则保持不变") : nil)
-                        .phoneFieldLabel("设备密钥")
-                    Picker("推送模式", selection: settings.barkAlgorithm) {
-                        Text("标准推送（HTTPS）").tag("none")
-                        Text("AES-256-CBC").tag("aes256_cbc")
-                        Text("AES-128-CBC").tag("aes128_cbc")
-                        Text("AES-256-GCM").tag("aes256_gcm")
-                        Text("AES-128-GCM").tag("aes128_gcm")
-                    }
-                    .pickerStyle(.navigationLink)
-                    if settings.wrappedValue.barkAlgorithm == "none" {
-                        Text("HTTPS 保护传输，Bark 服务可读取通知内容。").font(.footnote).foregroundStyle(.secondary)
-                    } else {
-                        SecureField("加密密钥", text: $encryptionKey, prompt: hasEncryptionKey ? Text("留空则保持不变") : nil)
-                            .phoneFieldLabel("加密密钥")
-                    }
-                    Toggle("推送中包含正文摘要", isOn: settings.barkIncludeSnippet)
-                    ProxyPicker(proxies: proxies, selection: settings.barkProxyId)
-                        .pickerStyle(.navigationLink)
-                    Button("发送测试推送", systemImage: "paperplane") { save(test: true) }
-                }
             } else if feedback == nil { ProgressView("正在加载…") }
         }
         .navigationTitle("通知")
@@ -733,9 +733,6 @@ private struct PhoneNotificationSettings: View {
             guard settings == nil else { return }
             do {
                 settings = try engine.getNotificationSettings()
-                proxies = try engine.listProxies()
-                hasDeviceKey = try KeychainStore.contains("notification:bark:device_key")
-                hasEncryptionKey = try KeychainStore.contains("notification:bark:encryption_key")
             } catch { feedback = SettingsMessage(phoneError(error), .error) }
         }
     }
@@ -759,28 +756,15 @@ private struct PhoneNotificationSettings: View {
         })
     }
 
-    private func save(test: Bool = false) {
+    private func save() {
         guard let settings, !busy else { return }
         busy = true
         feedback = nil
         Task {
             defer { busy = false }
             do {
-                if !deviceKey.isEmpty {
-                    try KeychainStore.set(deviceKey, for: "notification:bark:device_key")
-                    deviceKey = ""
-                    hasDeviceKey = true
-                }
-                if settings.barkAlgorithm != "none", !encryptionKey.isEmpty {
-                    try KeychainStore.set(encryptionKey, for: "notification:bark:encryption_key")
-                    encryptionKey = ""
-                    hasEncryptionKey = true
-                }
                 try engine.saveNotificationSettings(settings: settings)
-                if test {
-                    try await engine.sendTestBarkPush()
-                    feedback = SettingsMessage("测试推送已发送", .success)
-                } else if settings.systemEnabled, try await !NotificationBridge.authorize() {
+                if settings.systemEnabled, try await !NotificationBridge.authorize() {
                     feedback = SettingsMessage("设置已保存。请在系统设置中允许 SimpleMail 通知。", .warning)
                 } else { feedback = SettingsMessage("已保存", .success) }
             } catch { feedback = SettingsMessage(phoneError(error), .error) }

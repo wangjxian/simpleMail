@@ -26,7 +26,7 @@
 | 账户配置、授权、诊断、同步开关、移除与加密备份 | 已有添加、重授权和加密备份，其他缺失 | 编辑实际账号配置、端点、签名、颜色、归档和代理，显示 IMAP/SMTP 诊断。移除有本地数据说明和确认 | 模拟器账户页打开，Rust 账号恢复含回滚和跳过已有记录。Swift 备份文件通过加密往返及失败验证。 |
 | 常规、网络代理及发件人权限 | 只在 OAuth 表单设置客户端 ID | 设置可保存撤回延迟、附件缓存、远程图片政策及 OAuth ID，管理／测试代理和撤销发件人权限 | 模拟器保存并重开默认显示远程图片设置及附件缓存上限，重开合成 HTTP 代理并读回名称、协议、主机和端口。SQLite 同步读回设置。代理联通、其他字段和权限编辑待逐项点验。 |
 | 翻译设置 | 缺失 | 三种翻译引擎、语言、主题、服务配置、代理、测试和缓存清理 | 模拟器打开翻译设置；Rust 测试路由、缓存和 Mock 服务响应。 |
-| 系统通知、免打扰、账户选择和 Bark | 通知桥随核心传入，未启用 delegate、路由与设置 | 显式保存后请求系统通知权限。点击进入正确账户的邮件或发件箱；Bark 密钥仍使用钥匙串 | 模拟器确认系统与 Bark 开关默认关闭。预置合成密钥后，iPhone 设置页发送一次测试推送，本机 Bark Mock 收到一次请求。实体机通知点击待验。 |
+| 系统通知、免打扰和账户选择 | 通知桥随核心传入，未启用 delegate、路由与设置 | 显式保存后请求系统通知权限。点击进入正确账户的邮件或发件箱。另可配置 [APNs](../push/README.md) | 模拟器确认系统通知默认关闭。实体机通知点击待验。 |
 | 菜单栏同步、独立写信、键盘及拖放 | 手机上有写信 sheet 和下拉刷新 | 原生导航、写信 sheet、触控菜单、文件选择器与外接键盘的常用快捷键。iPhone 无 Mac 菜单栏、Finder 及并列独立应用窗口 | 模拟器横屏、返回、写信 sheet 和菜单操作通过。实体键盘及系统文件目的地待验。 |
 | Mac 进程长期同步与通知点击 | 前台核心、切后台释放内存 | Core 继续由原生命周期管理。iOS Background App Refresh 由系统调度，提供后台短时同步。锁屏钥匙串和网络条件会影响执行 | 验证 BGAppRefresh 标识与配置进入 iPhone 构建。系统调度和锁屏途径需实体机验收。 |
 
@@ -52,7 +52,7 @@
 - [Mac 基线收件箱](images/ios-mac-parity/mac-inbox-7309a6f.png) · [Mac 当前收件箱](images/ios-mac-parity/mac-inbox.png) · [iPhone 邮箱](images/ios-mac-parity/iphone-mailboxes-light.png) · [iPhone 收件箱](images/ios-mac-parity/iphone-inbox-light.png)
 - [iPhone 安全阅读](images/ios-mac-parity/iphone-reading.png) · [收件人和抄送](images/ios-mac-parity/iphone-recipient-header.png) · [附件操作](images/ios-mac-parity/iphone-attachment-actions.png) · [全部回复](images/ios-mac-parity/iphone-reply-all.png) · [本机 Mock 译文](images/ios-mac-parity/iphone-translation.png)
 - [发件箱撤回倒计时](images/ios-mac-parity/iphone-outbox-countdown.png) · [Gmail Mock 发送失败](images/ios-mac-parity/iphone-outbox-failure.png) · [GreenMail 恢复发送](images/ios-mac-parity/iphone-greenmail-sent.png) · [提前唤醒前的列表](images/ios-mac-parity/iphone-snoozed.png)
-- [深色设置](images/ios-mac-parity/iphone-general-dark.png) · [深色横屏邮箱](images/ios-mac-parity/iphone-mailboxes-landscape-dark.png) · [最大字号的邮箱](images/ios-mac-parity/iphone-accessibility-mailboxes.png) · [最大字号的收件箱](images/ios-mac-parity/iphone-accessibility-inbox.png) · [Bark 本机测试](images/ios-mac-parity/iphone-bark-test.png)
+- [深色设置](images/ios-mac-parity/iphone-general-dark.png) · [深色横屏邮箱](images/ios-mac-parity/iphone-mailboxes-landscape-dark.png) · [最大字号的邮箱](images/ios-mac-parity/iphone-accessibility-mailboxes.png) · [最大字号的收件箱](images/ios-mac-parity/iphone-accessibility-inbox.png)
 - [批量操作后的未选邮件](images/ios-mac-parity/iphone-bulk-unselected.png) · [同账号移动目标](images/ios-mac-parity/iphone-bulk-target.png) · [重启后的收藏顺序](images/ios-mac-parity/iphone-favorites-reopened.png)
 - [废纸篓清空确认](images/ios-mac-parity/iphone-trash-clear-confirmation.png) · [垃圾邮件清空确认](images/ios-mac-parity/iphone-junk-clear-confirmation.png) · [转发保留原有粗体](images/ios-mac-parity/iphone-forward-quoted-html.png) · [重开后的常规设置](images/ios-mac-parity/iphone-general-reopened.png) · [重开后的代理](images/ios-mac-parity/iphone-proxy-reopened.png)
 

@@ -104,17 +104,11 @@ impl SimpleMailEngine {
             if record.credential.trim().is_empty() {
                 return Err(failure("Account backup is missing a credential"));
             }
-            if !emails.insert(email.clone()) {
-                skipped += 1;
-                continue;
-            }
-            sort_order = sort_order.saturating_add(1);
             let id = Uuid::new_v4().to_string();
             let mut account = Account {
                 id,
                 email,
                 color_hex,
-                sort_order,
                 display_name: record.display_name,
                 sender_name: record.sender_name,
                 signature_html: record.signature_html,
@@ -128,7 +122,9 @@ impl SimpleMailEngine {
                 } => {
                     account.transport = "imap_smtp".into();
                     account.provider_id = profile_id;
-                    endpoints(&mut account, imap, smtp);
+                    endpoints(&mut account, imap, smtp).map_err(|_| {
+                        failure("Account backup contains an invalid server or OAuth configuration")
+                    })?;
                     "password"
                 }
                 Connection::GmailApi { client_id } => {
@@ -138,6 +134,12 @@ impl SimpleMailEngine {
                     "oauth_refresh"
                 }
             };
+            if !emails.insert(account.email.clone()) {
+                skipped += 1;
+                continue;
+            }
+            sort_order = sort_order.saturating_add(1);
+            account.sort_order = sort_order;
             account.keychain_ref = format!("account:{}:{secret_kind}", account.id);
             self.make_provider(&account, None).map_err(|_| {
                 failure("Account backup contains an invalid server or OAuth configuration")
@@ -148,6 +150,17 @@ impl SimpleMailEngine {
         if accounts.is_empty() {
             return Ok((accounts, skipped));
         }
+        self.save_restored_accounts(&accounts, credentials, None)?;
+        Ok((accounts, skipped))
+    }
+
+    pub(super) fn save_restored_accounts(
+        &self,
+        accounts: &[Account],
+        credentials: Vec<String>,
+        session: Option<&ConfigSyncSession>,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
         // Persist only references before touching Keychain. SQLite commits the rows and drops the journal together.
         let refs: Vec<_> = accounts
             .iter()
@@ -155,6 +168,9 @@ impl SimpleMailEngine {
             .collect();
         state.store.stage_account_restore(&refs).map_err(failure)?;
         let saved = (|| {
+            if let Some(session) = session {
+                drop(session.permit().map_err(failure)?);
+            }
             for (key, credential) in refs.into_iter().zip(credentials) {
                 state
                     .secrets
@@ -163,14 +179,16 @@ impl SimpleMailEngine {
             }
             state
                 .store
-                .commit_account_restore(&accounts)
+                .commit_account_restore(accounts, || {
+                    session.map(ConfigSyncSession::permit).transpose()
+                })
                 .map_err(|_| failure("Could not save restored accounts in the local database"))
         })();
         if let Err(error) = saved {
             self.recover_pending_account_restore()?;
             return Err(error);
         }
-        Ok((accounts, skipped))
+        Ok(())
     }
 }
 
@@ -332,6 +350,42 @@ mod tests {
         target.shutdown().await;
     }
 
+    #[test]
+    fn cancellation_at_commit_rolls_back_labels_and_keeps_restore_journal() {
+        let store = MailStore::open_in_memory().unwrap();
+        let session = ConfigSyncSession::new();
+        let row = Account {
+            id: "local".into(),
+            email: "local@example.test".into(),
+            provider_id: "qq".into(),
+            transport: "imap_smtp".into(),
+            keychain_ref: "existing".into(),
+            ..Default::default()
+        };
+        store.insert_account(&row).unwrap();
+        let result = store.update_account_labels(&row.id, "changed", "changed", "#ABCDE0", || {
+            session.invalidate();
+            session.permit()
+        });
+        assert!(result.is_err());
+        assert_eq!(store.account(&row.id).unwrap().unwrap(), row);
+        let refs = vec!["pending".to_owned()];
+        store.stage_account_restore(&refs).unwrap();
+        let new_row = Account {
+            id: "new".into(),
+            email: "new@example.test".into(),
+            keychain_ref: refs[0].clone(),
+            ..row.clone()
+        };
+        assert!(
+            store
+                .commit_account_restore(&[new_row], || session.permit())
+                .is_err()
+        );
+        assert_eq!(store.pending_account_restore().unwrap(), refs);
+        assert_eq!(store.accounts().unwrap(), vec![row]);
+    }
+
     #[tokio::test]
     async fn keychain_partial_write_is_cleaned_before_a_retry() {
         let fixture = Fixture::new();
@@ -404,6 +458,10 @@ impl SimpleMailEngine {
         }
         let mut records = Vec::with_capacity(accounts.len());
         for account in accounts {
+            let (imap, smtp) = stored_endpoints(&account);
+            if account.transport == "imap_smtp" {
+                validate_servers(&account.provider_id, imap.as_ref(), smtp.as_ref())?;
+            }
             let credential = state
                 .secret(&account.keychain_ref)
                 .map_err(|_| failure("An account credential is unavailable in Keychain"))?;
@@ -411,8 +469,8 @@ impl SimpleMailEngine {
             let connection = match account.transport.as_str() {
                 "imap_smtp" => Connection::ImapSmtp {
                     profile_id: account.provider_id,
-                    imap: endpoint(account.imap_host, account.imap_port, account.imap_tls),
-                    smtp: endpoint(account.smtp_host, account.smtp_port, account.smtp_tls),
+                    imap,
+                    smtp,
                 },
                 "gmail_api" => Connection::GmailApi {
                     client_id: account

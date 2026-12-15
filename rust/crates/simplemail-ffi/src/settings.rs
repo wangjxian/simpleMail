@@ -1,6 +1,6 @@
 use crate::{runtime::State, *};
 use serde::{Deserialize, Serialize};
-use simplemail_notify::{BarkAlgorithm, BarkSecrets, NotificationSettings, send_test_push};
+use simplemail_notify::NotificationSettings;
 use simplemail_translate::{
     DeepLConfig, LlmConfig, TranslateError, TranslationEngine, TranslationRequest,
     TranslationResult, TranslationRouter,
@@ -9,10 +9,9 @@ use simplemail_translate::{
 const GENERAL: &str = "general";
 const TRANSLATION: &str = "translation";
 const NOTIFICATIONS: &str = "notifications";
+const PUSH: &str = "notification:push:v1";
 const DEEPL_KEY: &str = "translation:deepl:api_key";
 const LLM_KEY: &str = "translation:llm:api_key";
-const BARK_DEVICE: &str = "notification:bark:device_key";
-const BARK_ENCRYPTION: &str = "notification:bark:encryption_key";
 
 #[derive(Clone, uniffi::Record, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,11 +69,6 @@ pub struct FfiNotificationSettings {
     pub dnd_enabled: bool,
     pub dnd_start_minute: u16,
     pub dnd_end_minute: u16,
-    pub bark_enabled: bool,
-    pub bark_server_url: String,
-    pub bark_algorithm: String,
-    pub bark_include_snippet: bool,
-    pub bark_proxy_id: Option<String>,
 }
 
 impl Default for FfiNotificationSettings {
@@ -85,11 +79,6 @@ impl Default for FfiNotificationSettings {
             dnd_enabled: false,
             dnd_start_minute: 1320,
             dnd_end_minute: 480,
-            bark_enabled: false,
-            bark_server_url: String::new(),
-            bark_algorithm: "aes256_cbc".into(),
-            bark_include_snippet: false,
-            bark_proxy_id: None,
         }
     }
 }
@@ -194,52 +183,33 @@ impl State {
         }
     }
 
-    pub fn bark_secrets(&self, algorithm: BarkAlgorithm) -> Result<BarkSecrets, MailError> {
-        Ok(BarkSecrets {
-            device_key: self.secret(BARK_DEVICE)?,
-            encryption_key: if algorithm == BarkAlgorithm::None {
-                String::new()
-            } else {
-                self.secret(BARK_ENCRYPTION)?
-            },
-        })
-    }
-
     pub fn notification_config(
         &self,
         engine: &SimpleMailEngine,
     ) -> Result<NotificationSettings, MailError> {
         let s = engine.get_notification_settings()?;
-        let route = if s.bark_enabled {
-            self.proxy_options(s.bark_proxy_id.as_deref())
-                .and_then(|options| engine.proxy(options, s.bark_server_url.clone()))
-        } else {
-            Ok(Proxy::Direct)
-        };
+        let channel: Option<(String, bool, bool)> = self.store.setting(PUSH).map_err(failure)?;
         Ok(NotificationSettings {
+            push: channel.map(|(account_id, receiving, forwarding)| {
+                simplemail_notify::PushChannel {
+                    account_id,
+                    receiving,
+                    relay: if forwarding && !receiving {
+                        self.secret(PUSH)
+                            .ok()
+                            .and_then(|config| serde_json::from_str(&config).ok())
+                    } else {
+                        None
+                    },
+                }
+            }),
             system_enabled: s.system_enabled,
             enabled_accounts: s.enabled_accounts,
             dnd_enabled: s.dnd_enabled,
             dnd_start_minute: s.dnd_start_minute,
             dnd_end_minute: s.dnd_end_minute,
-            bark_enabled: s.bark_enabled && route.is_ok(),
-            bark_server_url: s.bark_server_url.clone(),
-            bark_include_snippet: s.bark_include_snippet,
-            bark_algorithm: algorithm(&s.bark_algorithm)?,
-            bark_proxy: route.unwrap_or_default(),
             ..Default::default()
         })
-    }
-}
-
-fn algorithm(value: &str) -> Result<BarkAlgorithm, MailError> {
-    match value {
-        "aes256_cbc" => Ok(BarkAlgorithm::Aes256Cbc),
-        "aes128_cbc" => Ok(BarkAlgorithm::Aes128Cbc),
-        "aes256_gcm" => Ok(BarkAlgorithm::Aes256Gcm),
-        "aes128_gcm" => Ok(BarkAlgorithm::Aes128Gcm),
-        "none" => Ok(BarkAlgorithm::None),
-        _ => Err(failure("Select a Bark encryption algorithm")),
     }
 }
 
@@ -355,6 +325,71 @@ impl SimpleMailEngine {
             .unwrap_or_default())
     }
 
+    pub fn set_push_channel(
+        &self,
+        account_id: Option<String>,
+        receiving: bool,
+        forwarding: bool,
+    ) -> Result<(), MailError> {
+        let store = &self.state()?.store;
+        if let Some(id) = account_id {
+            if receiving && forwarding
+                || store
+                    .account(&id)
+                    .map_err(failure)?
+                    .is_none_or(|a| a.sync_paused)
+            {
+                return Err(failure("推送邮箱不可用"));
+            }
+            store
+                .set_setting(PUSH, &(id, receiving, forwarding))
+                .map_err(failure)
+        } else {
+            store.delete_setting(PUSH).map_err(failure)
+        }
+    }
+
+    pub fn push_account_key(
+        &self,
+        account_id: String,
+        namespace: String,
+    ) -> Result<Option<String>, MailError> {
+        Ok(self
+            .state()?
+            .store
+            .account(&account_id)
+            .map_err(failure)?
+            .and_then(|a| a.push_key(&namespace)))
+    }
+
+    pub fn push_unread(&self, account_id: String) -> Result<i64, MailError> {
+        self.state()?
+            .store
+            .push_unread(&account_id)
+            .map_err(failure)
+    }
+
+    pub fn resolve_push(
+        &self,
+        account_id: String,
+        namespace: String,
+        owner: String,
+        message: String,
+        candidate: Option<i64>,
+    ) -> Result<Option<i64>, MailError> {
+        let store = &self.state()?.store;
+        let Some(account) = store.account(&account_id).map_err(failure)? else {
+            return Ok(None);
+        };
+        if account.push_key(&namespace).as_ref() != Some(&owner) {
+            return Ok(None);
+        }
+        Ok(store
+            .push_message(&account, &namespace, candidate, Some(&message))
+            .map_err(failure)?
+            .map(|(id, _)| id))
+    }
+
     pub fn save_notification_settings(
         &self,
         settings: FfiNotificationSettings,
@@ -362,32 +397,9 @@ impl SimpleMailEngine {
         if settings.dnd_start_minute >= 1440 || settings.dnd_end_minute >= 1440 {
             return Err(failure("Invalid Do Not Disturb time"));
         }
-        let mode = algorithm(&settings.bark_algorithm)?;
-        let server = settings.bark_server_url.trim();
-        if mode == BarkAlgorithm::None
-            && !server.is_empty()
-            && !server
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-        {
-            return Err(failure("Bark 标准推送需要 HTTPS 服务器地址"));
-        }
         self.state()?
             .store
             .set_setting(NOTIFICATIONS, &settings)
-            .map_err(failure)
-    }
-
-    pub async fn send_test_bark_push(&self) -> Result<(), MailError> {
-        let state = self.state()?;
-        let settings = self.get_notification_settings()?;
-        let mut config = state.notification_config(self)?;
-        config.bark_proxy = self.proxy(
-            state.proxy_options(settings.bark_proxy_id.as_deref())?,
-            settings.bark_server_url,
-        )?;
-        send_test_push(&config, &state.bark_secrets(config.bark_algorithm)?)
-            .await
             .map_err(failure)
     }
 }

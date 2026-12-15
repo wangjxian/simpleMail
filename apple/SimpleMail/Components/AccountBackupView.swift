@@ -152,6 +152,8 @@ struct AccountBackupView: View {
             case "Could not save backup credentials in Keychain": return "无法写入钥匙串，恢复未保存。请解锁后重试。"
             case "Could not save restored accounts in the local database": return "无法写入本机账号数据库，恢复未保存。"
             case "Account backup contains an invalid server or OAuth configuration": return "备份中的服务器设置或 Google OAuth 客户端 ID 无效。"
+            case "Invalid mail server host or port", "Invalid preset mail server configuration":
+                return "无法导出，请先在邮箱设置中修正服务商、IMAP 和 SMTP 服务器地址及端口。"
             case "Account backup is too large": return "备份文件超过 4 MiB 限制。"
             default: return "无法处理账号备份，请检查文件与本机账号设置。"
             }

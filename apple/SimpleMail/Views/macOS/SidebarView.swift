@@ -199,7 +199,7 @@ struct SidebarView: View {
         let color = store.accountColors[account.id] ?? MailTheme.Colors.accent
         let totalUnread = folders.filter { $0.role != "junk" && $0.role != "trash" }.reduce(0) { $0 + $1.unread }
         let status = store.statuses[account.id]
-        let isSyncing = status == .syncing
+        let isSyncing = !account.syncPaused && status == .syncing
         let hasError = store.accountErrors[account.id] != nil || status == .backingOff || status == .authRequired
 
         return HStack(spacing: 8) {
@@ -247,6 +247,14 @@ struct SidebarView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .help("同步已暂停")
+            }
+
+            if let pending = store.pendingSync[account.id], !account.syncPaused {
+                let hint = "\(pending.count) 项待同步" + (pending.reason.map { "，\($0)" } ?? "")
+                Image(systemName: pending.reason == nil ? "clock" : "exclamationmark.triangle")
+                    .foregroundStyle(pending.reason == nil ? Color.secondary : MailTheme.Colors.warning)
+                    .help(hint)
+                    .accessibilityLabel(hint)
             }
 
             if totalUnread > 0 && !isExpanded(account.id) {
@@ -357,7 +365,7 @@ struct SidebarView: View {
                 store.run { try store.engine?.setFolderFavorite(folderId: folder.id, isFavorite: !folder.favorite, order: nil) }
             }
             Button("全部标为已读", systemImage: "envelope.open") {
-                store.run { try store.engine?.markFolderAllRead(folderId: folder.id) }
+                store.markFolderAllRead(folder.id)
             }
             Button("立即同步", systemImage: "arrow.clockwise") {
                 store.perform { try await store.engine?.syncFolder(accountId: folder.accountId, folderId: folder.id) }
@@ -378,13 +386,17 @@ struct SidebarView: View {
 
     private func emptyFolderButton(_ title: String, target: Mailbox) -> some View {
         Button(title, systemImage: "trash", role: .destructive) { store.requestEmptyFolder(target) }
-            .disabled(store.engine == nil || store.isEmptyingFolders)
+            .disabled(!store.canEmptyFolders)
     }
 
     @ViewBuilder
     private func accountMenu(_ account: FfiAccount) -> some View {
         Button("立即同步该账户", systemImage: "arrow.clockwise") {
             store.perform { try await store.engine?.syncAccount(accountId: account.id) }
+        }
+        .disabled(account.syncPaused || store.statuses[account.id] == .syncing)
+        if store.pendingSync[account.id]?.reason != nil && !account.syncPaused {
+            Button("重试待同步操作", systemImage: "arrow.clockwise") { store.retryPending(account) }
         }
         Button("新建文件夹", systemImage: "folder.badge.plus") {
             folderName = ""

@@ -39,6 +39,7 @@ pub mod compose;
 pub mod drafts;
 pub mod outbox;
 pub mod provider;
+pub mod push;
 pub mod queue;
 mod search;
 pub mod snooze;

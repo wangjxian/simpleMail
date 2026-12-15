@@ -5,8 +5,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use tokio::task::AbortHandle;
+use uuid::Uuid;
 
 pub use crate::compose::{ComposeAttachment, ComposePayload, Importance};
 use crate::{
@@ -16,6 +17,31 @@ use crate::{
 };
 
 impl MailStore {
+    pub fn has_imported_share(&self, request_id: Uuid) -> StoreResult<bool> {
+        let db = self.read_db()?;
+        share_exists(&db, request_id)
+    }
+
+    pub fn save_shared_draft(
+        &self,
+        request_id: Uuid,
+        account_id: &str,
+        payload: &ComposePayload,
+    ) -> StoreResult<Option<Draft>> {
+        self.write(|tx| {
+            if share_exists(tx, request_id)? {
+                return Ok(None);
+            }
+            let draft = write_draft(tx, None, account_id, payload)?;
+            // Keep the request consumed even after sending or discarding the draft.
+            tx.execute(
+                "INSERT INTO share_imports(request_id,draft_id) VALUES (?1,?2)",
+                params![request_id.to_string(), draft.id],
+            )?;
+            Ok(Some(draft))
+        })
+    }
+
     pub fn compose_attachment_paths(&self) -> StoreResult<Vec<PathBuf>> {
         let db = self.read_db()?;
         // Outbox-linked drafts stay in this table until delivery succeeds.
@@ -35,6 +61,14 @@ impl MailStore {
     }
 }
 
+fn share_exists(db: &Connection, request_id: Uuid) -> StoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM share_imports WHERE request_id=?1)",
+        [request_id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
 const MAX_UPLOAD_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 fn draft_retry_after(error: &(dyn std::error::Error + 'static)) -> Option<Duration> {
@@ -52,6 +86,15 @@ pub fn save_local_draft(
     payload: &ComposePayload,
 ) -> StoreResult<Draft> {
     let db = store.write_db()?;
+    write_draft(&db, draft_id, account_id, payload)
+}
+
+fn write_draft(
+    db: &Connection,
+    draft_id: Option<i64>,
+    account_id: &str,
+    payload: &ComposePayload,
+) -> StoreResult<Draft> {
     let to = serde_json::to_string(&payload.to)?;
     let cc = serde_json::to_string(&payload.cc)?;
     let bcc = serde_json::to_string(&payload.bcc)?;
@@ -67,7 +110,7 @@ pub fn save_local_draft(
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1) RETURNING *"
     };
     one(
-        &db,
+        db,
         sql,
         params![
             draft_id,

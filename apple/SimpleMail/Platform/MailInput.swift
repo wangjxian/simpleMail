@@ -2,6 +2,28 @@ import Foundation
 import SimpleMailCore
 import UniformTypeIdentifiers
 
+let presetVerificationNotice = "此预置邮箱保留了旧服务器设置，暂不能共享。请核对服务商，在邮箱设置中输入新授权码并保存或重新授权。IMAP 和 SMTP 登录均验证成功后，可在此手动共享。"
+
+@MainActor
+func withAccountVerification<T: Sendable>(expected: FfiAccount, _ action: @MainActor (ConfigSyncSession) async throws -> T) async throws -> T {
+    let session = ConfigSyncSession.editing(expected: expected)
+    return try await withTaskCancellationHandler {
+        try Task.checkCancellation()
+        return try await action(session)
+    } onCancel: { session.invalidate() }
+}
+
+extension FfiAccount {
+    func testPassword(_ engine: SimpleMailEngine) async throws -> String {
+        if profileId == "custom" {
+            let suffix = localPasswordRevision.map { ":" + $0 } ?? ""
+            return try KeychainStore.get("account:\(id):password" + suffix) ?? ""
+        }
+        if requiresPresetVerification { throw AppError(presetVerificationNotice) }
+        return try await engine.shareablePassword(accountId: id) ?? ""
+    }
+}
+
 func validEmail(_ value: String) -> Bool {
     value.range(of: #"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$"#, options: .regularExpression) != nil
 }

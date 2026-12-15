@@ -63,6 +63,26 @@ fn validate_host(host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+pub fn valid_mail_server(host: &str, port: u16) -> bool {
+    if validate_host(host, port).is_err() {
+        return false;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 pub async fn connect_stream(host: &str, port: u16, proxy: &Proxy) -> Result<TcpStream> {
     validate_host(host, port)?;
     tokio::time::timeout(TIMEOUT, async {

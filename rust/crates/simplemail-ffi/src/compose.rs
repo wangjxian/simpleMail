@@ -212,6 +212,34 @@ impl SimpleMailEngine {
         Ok(FfiDraft::from_payload(row, payload))
     }
 
+    pub fn has_imported_share(&self, request_id: String) -> Result<bool, MailError> {
+        self.state()?
+            .store
+            .has_imported_share(uuid::Uuid::parse_str(&request_id).map_err(failure)?)
+            .map_err(failure)
+    }
+
+    pub fn save_shared_draft(
+        &self,
+        request_id: String,
+        input: FfiComposeInput,
+    ) -> Result<Option<FfiDraft>, MailError> {
+        let request_id = uuid::Uuid::parse_str(&request_id).map_err(failure)?;
+        let state = self.state()?;
+        let a = state.account(&input.account_id)?;
+        let tasks = state.tasks(&a.id)?;
+        let payload = input.payload(a.email.clone(), a.sender_name.clone());
+        let Some(row) = state
+            .store
+            .save_shared_draft(request_id, &a.id, &payload)
+            .map_err(failure)?
+        else {
+            return Ok(None);
+        };
+        state.note_edited(&a, &tasks, row.id);
+        Ok(Some(FfiDraft::from_payload(row, payload)))
+    }
+
     pub async fn flush_draft(&self, draft_id: i64) -> Result<(), MailError> {
         let state = self.state()?;
         if let Some(row) = state.store.draft(draft_id).map_err(failure)? {

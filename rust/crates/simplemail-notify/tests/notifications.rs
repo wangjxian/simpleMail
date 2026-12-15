@@ -5,20 +5,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{Value, json};
 use simplemail_core::{
     provider::{FolderRole, GmailMessage, MailEvent, MessageMetadata, RemoteFolder},
     snooze::SnoozeScheduler,
     store::{Account, Contact, MailStore, StoreResult},
 };
 use simplemail_notify::*;
-use simplemail_proto::transport::Proxy;
 use tokio::sync::mpsc;
-
-#[path = "../../../test_support/http.rs"]
-mod http;
-use http::MockHttp;
-
 fn fixture(store: &MailStore, name: &str, from: &str, read: bool) -> StoreResult<i64> {
     store.upsert_gmail_message(
         "test",
@@ -157,7 +150,7 @@ async fn overdue_snooze_wakes_at_startup_and_notification_is_claimed_once_across
         assert_eq!(scheduler.process_due_once()?, 0);
         assert_eq!(store.unnotified_snooze_wakeups()?.len(), expected);
         let report = dispatcher
-            .handle_new_messages(&store, "test", &[message_id], &config, None, 600)
+            .handle_new_messages(&store, "test", &[message_id], &config, 600)
             .await?;
         assert_eq!(report.system_delivered, expected);
     }
@@ -234,7 +227,7 @@ async fn listener_rescans_after_lag_and_survives_a_failed_batch() -> StoreResult
     };
     let task = tokio::spawn(async move {
         dispatcher
-            .run_notification_listener(store, rx, config, None, || 600)
+            .run_notification_listener(store, rx, config, || 600)
             .await
     });
     for id in [lost, failing, next] {
@@ -295,7 +288,7 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
     assert!(!config.in_do_not_disturb(7 * 60));
     assert_eq!(
         dispatcher
-            .handle_new_messages(&store, "test", &[initial], &config, None, 600)
+            .handle_new_messages(&store, "test", &[initial], &config, 600)
             .await?
             .claimed,
         0
@@ -303,7 +296,7 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
     store.set_initial_sync_done_at("test", Some(100))?;
     assert_eq!(
         dispatcher
-            .handle_new_messages(&store, "test", &[recent], &config, None, 90)
+            .handle_new_messages(&store, "test", &[recent], &config, 90)
             .await?
             .claimed,
         0
@@ -311,7 +304,7 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
     config.enabled_accounts = Some(vec!["other".into()]);
     assert_eq!(
         dispatcher
-            .handle_new_messages(&store, "test", &[recent], &config, None, 600)
+            .handle_new_messages(&store, "test", &[recent], &config, 600)
             .await?
             .claimed,
         0
@@ -323,8 +316,8 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
     assert!(!config.in_do_not_disturb(14 * 60));
     let messages = [blocked, read, recent, recent];
     let (report, other) = tokio::try_join!(
-        dispatcher.handle_new_messages(&store, "test", &messages, &config, None, 600),
-        dispatcher.handle_new_messages(&store, "test", &messages, &config, None, 600),
+        dispatcher.handle_new_messages(&store, "test", &messages, &config, 600),
+        dispatcher.handle_new_messages(&store, "test", &messages, &config, 600),
     )?;
     assert_eq!(report.system_delivered + other.system_delivered, 1);
     assert_eq!(report.claimed + other.claimed, 1);
@@ -353,7 +346,7 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
     let restarted = NotificationDispatcher::new(system.clone());
     assert_eq!(
         restarted
-            .handle_new_messages(&reopened, "test", &[recent], &config, None, 600)
+            .handle_new_messages(&reopened, "test", &[recent], &config, 600)
             .await?
             .claimed,
         0
@@ -365,17 +358,13 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
         ..Default::default()
     }));
     let message = fixture(&reopened, "will-fail", "private@example.test", false)?;
-    config.bark_enabled = true;
     let report = fail
-        .handle_new_messages(&reopened, "test", &[message], &config, None, 600)
+        .handle_new_messages(&reopened, "test", &[message], &config, 600)
         .await?;
-    assert_eq!(
-        (report.claimed, report.system_failed, report.bark_failed),
-        (1, 1, 1)
-    );
+    assert_eq!((report.claimed, report.system_failed), (1, 1));
     assert_eq!(
         restarted
-            .handle_new_messages(&reopened, "test", &[message], &config, None, 600)
+            .handle_new_messages(&reopened, "test", &[message], &config, 600)
             .await?
             .claimed,
         0
@@ -385,119 +374,5 @@ async fn filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates()
         system.delivered.lock().unwrap().last().unwrap().body,
         "Check Sent before retrying"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn bark_transmits_encrypted_json_in_all_modes_and_redacts_failures() -> StoreResult<()> {
-    let (out, mut bodies) = mpsc::unbounded_channel();
-    let server = MockHttp::start(move |request| {
-        assert!(request.line.starts_with("POST /push-prefix/device-token "));
-        assert_eq!(request.headers["content-type"], "application/json");
-        out.send(request.body).unwrap();
-        (200, json!({"code":200}))
-    })
-    .await?;
-    let mut config = NotificationSettings {
-        bark_server_url: format!("{}/push-prefix", server.origin),
-        ..Default::default()
-    };
-    let mut secrets = BarkSecrets {
-        device_key: "device-token".into(),
-        encryption_key: "a".repeat(32),
-    };
-    let payload = BarkPayload {
-        title: "Alice Fixture".into(),
-        body: "Secret subject".into(),
-        group: "Account Fixture".into(),
-    };
-    for (algorithm, key_len, iv_len) in [
-        (BarkAlgorithm::Aes256Cbc, 32, 16),
-        (BarkAlgorithm::Aes256Gcm, 32, 12),
-        (BarkAlgorithm::Aes128Cbc, 16, 16),
-        (BarkAlgorithm::Aes128Gcm, 16, 12),
-    ] {
-        config.bark_algorithm = algorithm;
-        secrets.encryption_key = "a".repeat(key_len);
-        let client = BarkClient::new(&config)?;
-        client.push(&secrets, &payload).await?;
-        let raw = bodies.recv().await.unwrap();
-        assert!(
-            !raw.contains(&payload.title)
-                && !raw.contains(&payload.body)
-                && !raw.contains(&payload.group)
-        );
-        let encrypted: Value = serde_json::from_str(&raw)?;
-        let iv = encrypted["iv"].as_str().unwrap();
-        assert_eq!(iv.len(), iv_len);
-        assert!(iv.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-        assert_eq!(
-            decrypt_payload(
-                algorithm,
-                secrets.encryption_key.as_bytes(),
-                iv,
-                encrypted["ciphertext"].as_str().unwrap()
-            )?,
-            payload
-        );
-        client.push(&secrets, &payload).await?;
-        assert_ne!(raw, bodies.recv().await.unwrap());
-    }
-    config.bark_algorithm = BarkAlgorithm::None;
-    BarkClient::new(&config)?.push(&secrets, &payload).await?;
-    assert_eq!(
-        serde_json::from_str::<BarkPayload>(&bodies.recv().await.unwrap())?,
-        payload
-    );
-    send_test_push(&config, &secrets).await?;
-    assert_eq!(
-        serde_json::from_str::<BarkPayload>(&bodies.recv().await.unwrap())?.body,
-        "Test notification"
-    );
-
-    config.bark_algorithm = BarkAlgorithm::Aes256Cbc;
-    let err = BarkClient::new(&config)?
-        .push(&secrets, &payload)
-        .await
-        .unwrap_err();
-    assert_eq!(err, BarkError::InvalidKey);
-    assert!(bodies.try_recv().is_err());
-    let rejected = MockHttp::start(|_| (404, json!({"message":"device-token"}))).await?;
-    config.bark_server_url = rejected.origin.clone();
-    secrets.encryption_key = "a".repeat(32);
-    let err = BarkClient::new(&config)?
-        .push(&secrets, &payload)
-        .await
-        .unwrap_err();
-    assert!(!err.to_string().contains(&secrets.device_key));
-    assert!(!err.to_string().contains(&secrets.encryption_key));
-    Ok(())
-}
-
-#[test]
-fn serialized_notification_settings_exclude_runtime_proxy_credentials() -> StoreResult<()> {
-    let store = MailStore::open_in_memory()?;
-    let config = NotificationSettings {
-        bark_proxy: Proxy::Socks5 {
-            host: "proxy.example.test".into(),
-            port: 1080,
-            credentials: Some(("proxy-user".into(), "proxy-secret".into())),
-        },
-        ..Default::default()
-    };
-    store.set_setting("notifications", &config)?;
-    let serialized: Value = store.setting("notifications")?.unwrap();
-    assert!(!serialized.to_string().contains("proxy-secret"));
-    assert!(!serialized.to_string().contains("proxy-user"));
-    let settings: NotificationSettings = serde_json::from_value(serialized)?;
-    assert!(matches!(
-        settings.bark_proxy,
-        Proxy::Socks5 {
-            credentials: None,
-            ..
-        }
-    ));
-    assert_eq!(settings.bark_algorithm, BarkAlgorithm::Aes256Cbc);
-    assert!(!settings.bark_include_snippet);
     Ok(())
 }

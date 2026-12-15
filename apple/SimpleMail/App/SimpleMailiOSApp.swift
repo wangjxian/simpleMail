@@ -9,6 +9,7 @@ import UserNotifications
 
 @main
 struct SimpleMailiOSApp: App {
+    @UIApplicationDelegateAdaptor(PushDelegate.self) private var pushDelegate
     private static let refreshID = "dev.wangjx.SimpleMail.ios.refresh"
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
@@ -19,6 +20,7 @@ struct SimpleMailiOSApp: App {
     var body: some Scene {
         WindowGroup {
             PhoneMailboxView(mailbox: mailbox)
+                .onOpenURL { mailbox.incoming.receive($0) }
                 .tint(MailTheme.Colors.accent)
                 .preferredColorScheme(appearance.colorScheme)
                 .onChange(of: scenePhase, initial: true) { _, phase in
@@ -51,6 +53,7 @@ struct PhoneNotificationRoute: Equatable {
     let accountID: String
     let messageID: Int64
     let outbox: Bool
+    var push: PushEnvelope?
 }
 
 struct PhoneArchivePrompt {
@@ -105,8 +108,11 @@ private struct PhoneMailboxPage: Sendable {
 
 @MainActor @Observable
 final class PhoneMailbox {
+    let incoming = IncomingCompose()
+    let widget = WidgetCounts()
     let translation = AppleTranslationBridge()
     private(set) var engine: SimpleMailEngine?
+    let accountSync = AccountSync()
     private var monitor: NetworkMonitor?
     private var opening = false
     @ObservationIgnored private var suspended = false
@@ -136,6 +142,10 @@ final class PhoneMailbox {
     var scope: Mailbox = .unified("inbox") {
         didSet {
             guard scope != oldValue else { return }
+            if oldValue.accountID != scope.accountID {
+                widget.clear()
+                widget.refresh(engine, account: scope.accountID)
+            }
             sender = nil
             filter = .all
             inboxFocus = .focused
@@ -151,7 +161,9 @@ final class PhoneMailbox {
     var readError: String?
     var notice: String?
     var archivePrompt: PhoneArchivePrompt?
+    var presentingMessagePanel = false
     var notificationRoute: PhoneNotificationRoute?
+    @ObservationIgnored private var resolvingPush: Task<Void, Never>?
     private(set) var resolvingArchive = false
 
     private let logger = Logger(subsystem: "dev.wangjx.SimpleMail.ios", category: "Core")
@@ -175,10 +187,13 @@ final class PhoneMailbox {
     /// iOS freezes the core's poll and retry timers while the app is suspended, and connections
     /// opened before often died meanwhile, so sync right away instead of waiting out the timers.
     func resume() async {
+        incoming.refresh()
         let wake = suspended && engine != nil
         suspended = false
         await start()
+        RemotePush.shared.resume()
         if wake, let engine {
+            accountSync.request()
             Task.detached(priority: .utility) { try? engine.onNetworkOnline() }
         }
     }
@@ -190,6 +205,7 @@ final class PhoneMailbox {
         }
 
         guard !opening else { return }
+        widget.clear()
         opening = true
         defer { opening = false }
         readError = nil
@@ -208,17 +224,39 @@ final class PhoneMailbox {
                 appleTranslator: translation, notificationBridge: NotificationBridge.shared,
                 eventListener: callbacks
             )
-            apply(try await PhoneMailboxInfo.read(core))
+            await ComposeCopies.prune(support: ComposeCopies.support, engine: core)
+            let info = try await PhoneMailboxInfo.read(core)
             engine = core
-            monitor = NetworkMonitor(engine: core)
+            apply(info)
+            RemotePush.shared.connect(core)
+            accountSync.connect(engine: core, support: support)
+            monitor = NetworkMonitor(engine: core, sync: accountSync)
             search.connect(core)
             reloadMessages()
             NotificationBridge.shared.routeClicks { [weak self] account, message, outbox in
+                self?.resolvingPush?.cancel()
                 self?.notificationRoute = .init(accountID: account, messageID: message, outbox: outbox)
             }
+            NotificationBridge.shared.routePushes { [weak self] in self?.openPush($0) }
             logger.notice("Rust listAccounts succeeded (count=\(self.accounts.count, privacy: .public))")
         } catch {
             readError = phoneError(error)
+        }
+    }
+
+    private func openPush(_ push: PushEnvelope) {
+        resolvingPush?.cancel()
+        notificationRoute = nil
+        guard let config = RemotePush.shared.active(push), let engine else { return }
+        resolvingPush = Task {
+            var message = await Task.detached { config.resolve(push, engine: engine) }.value
+            if message == nil, !Task.isCancelled, RemotePush.shared.active(push) == config {
+                try? await engine.syncAccount(accountId: config.localID)
+                message = await Task.detached { config.resolve(push, engine: engine) }.value
+            }
+            guard !Task.isCancelled, RemotePush.shared.active(push) == config else { return }
+            guard let message else { notice = "邮件尚未同步或已移出收件箱。"; return }
+            notificationRoute = .init(accountID: config.localID, messageID: message, outbox: false, push: push)
         }
     }
 
@@ -260,11 +298,16 @@ final class PhoneMailbox {
     }
 
     private func apply(_ info: PhoneMailboxInfo) {
-        if accounts != info.accounts { accounts = info.accounts }
+        if accounts != info.accounts {
+            accounts = info.accounts
+            RemotePush.shared.accountsChanged()
+        }
         if favorites != info.favorites { favorites = info.favorites }
         if counts != info.counts { counts = info.counts }
         if general != info.general { general = info.general }
         if folders != info.folders { folders = info.folders }
+        widget.refresh(engine, account: scope.accountID)
+        RemotePush.shared.refreshBadge()
     }
 
     func reload() {
@@ -377,6 +420,7 @@ final class PhoneMailbox {
         catch {
             if !Task.isCancelled { logger.debug("Background refresh did not complete: \(phoneError(error))") }
         }
+        widget.refresh(engine, account: scope.accountID)
         engine.releaseMemory()
     }
 
@@ -530,7 +574,11 @@ final class PhoneMailbox {
                 deferredMailUpdate = true
                 return
             }
-        case .accountsUpdated, .outboxUpdated, .draftsUpdated:
+        case .accountsUpdated:
+            widget.clear()
+            RemotePush.shared.accountsChanged()
+            accountSync.accountsChanged()
+        case .outboxUpdated, .draftsUpdated:
             break
         case .outboxSent:
             notice = "邮件已发送"

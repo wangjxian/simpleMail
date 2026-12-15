@@ -7,6 +7,20 @@ final class NotificationBridge: NSObject, SystemNotificationBridge, UNUserNotifi
     typealias Route = @MainActor @Sendable (String, Int64, Bool) -> Void
     @MainActor private var open: Route?
     @MainActor private var pending: [(String, Int64, Bool)] = []
+    #if os(iOS)
+    @MainActor private var pendingPush: PushEnvelope?
+    @MainActor private var openPush: (@MainActor @Sendable (PushEnvelope) -> Void)?
+
+    @MainActor func routePushes(to open: @escaping @MainActor @Sendable (PushEnvelope) -> Void) {
+        openPush = open
+        if let pendingPush { open(pendingPush) }
+        pendingPush = nil
+    }
+
+    @MainActor private func routePush(_ push: PushEnvelope) {
+        if let openPush { openPush(push) } else { pendingPush = push }
+    }
+    #endif
 
     @MainActor
     func routeClicks(to open: @escaping Route) {
@@ -44,11 +58,26 @@ final class NotificationBridge: NSObject, SystemNotificationBridge, UNUserNotifi
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
+        if response.notification.request.trigger is UNPushNotificationTrigger {
+            #if os(iOS)
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier, let push = PushEnvelope(info) {
+                await routePush(push)
+            }
+            #endif
+            return
+        }
         guard let account = info["accountId"] as? String, let message = info["messageId"] as? Int64 else { return }
         await route(account, message, info["outbox"] as? Bool ?? false)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        #if os(iOS)
+        if notification.request.trigger is UNPushNotificationTrigger {
+            guard let push = PushEnvelope(notification.request.content.userInfo),
+                  await RemotePush.shared.active(push) != nil else { return [] }
+            return [.banner, .list, .sound, .badge]
+        }
+        #endif
+        return [.banner, .list, .sound]
     }
 }

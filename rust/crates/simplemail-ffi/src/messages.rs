@@ -12,6 +12,26 @@ use crate::{
 };
 use simplemail_mime::csp_header;
 
+#[derive(uniffi::Record)]
+pub struct FfiPendingSync {
+    pub account_id: String,
+    pub count: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(uniffi::Object)]
+pub struct EmptyFolderPlan {
+    folder: CachedFolder,
+    snapshot: core::provider::FolderSnapshot,
+}
+
+#[uniffi::export]
+impl EmptyFolderPlan {
+    pub fn count(&self) -> u64 {
+        self.snapshot.count()
+    }
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct FfiFolder {
     pub id: i64,
@@ -347,28 +367,61 @@ fn addresses(json: &str) -> Vec<FfiAddress> {
 }
 
 impl SimpleMailEngine {
+    fn empty_target(&self, folder_id: i64) -> Result<CachedFolder, MailError> {
+        let folder = self
+            .state()?
+            .store
+            .folder(folder_id)
+            .map_err(failure)?
+            .ok_or_else(|| failure("Folder no longer exists"))?;
+        if !matches!(folder.role.as_deref(), Some("trash" | "junk")) {
+            return Err(failure("Only Trash and Junk folders can be emptied"));
+        }
+        Ok(folder)
+    }
+
+    async fn empty_target_folder(
+        &self,
+        folder_id: i64,
+        plan: Option<&EmptyFolderPlan>,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        let folder = self.empty_target(folder_id)?;
+        state
+            .tasks(&folder.account_id)?
+            .queue
+            .empty_folder_checked(folder_id, plan.map(|p| (&p.folder, &p.snapshot)))
+            .await
+            .map_err(failure)?;
+        state
+            .cache
+            .prune_orphans(&state.store)
+            .await
+            .map_err(failure)
+    }
+
     fn apply_ops(
         &self,
         ids: Vec<i64>,
         mut op: impl FnMut(&CachedMessage) -> Result<Operation, MailError>,
     ) -> Result<(), MailError> {
         let state = self.state()?;
-        let planned = ids
-            .into_iter()
-            .map(|id| {
-                let message = state
-                    .store
-                    .message(id)
-                    .map_err(failure)?
-                    .ok_or_else(|| failure("Message no longer exists"))?;
-                Ok((state.tasks(&message.account_id)?, id, op(&message)?))
-            })
-            .collect::<Result<Vec<_>, MailError>>()?;
-        for (tasks, id, operation) in planned {
-            tasks
-                .queue
-                .enqueue_op(id, operation)
-                .map_err(archive_error)?;
+        let mut planned = HashMap::new();
+        for id in ids {
+            let message = state
+                .store
+                .message(id)
+                .map_err(failure)?
+                .ok_or_else(|| failure("Message no longer exists"))?;
+            let tasks = state.tasks(&message.account_id)?;
+            let operation = op(&message)?;
+            let (_, batch) = planned
+                .entry(message.account_id)
+                .or_insert((tasks, Vec::new()));
+            batch.push((id, operation));
+        }
+        for (tasks, batch) in planned.into_values() {
+            tasks.queue.enqueue_ops(&batch).map_err(archive_error)?;
         }
         Ok(())
     }
@@ -570,27 +623,82 @@ impl SimpleMailEngine {
         self.mark_messages_read(ids, true)
     }
 
-    pub async fn empty_folder(&self, folder_id: i64) -> Result<(), MailError> {
-        let state = self.state()?;
-        let folder = state
+    pub fn pending_sync(&self) -> Result<Vec<FfiPendingSync>, MailError> {
+        Ok(self
+            .state()?
             .store
-            .folder(folder_id)
+            .pending_sync()
             .map_err(failure)?
-            .ok_or_else(|| failure("Folder no longer exists"))?;
-        if !matches!(folder.role.as_deref(), Some("trash" | "junk")) {
-            return Err(failure("Only Trash and Junk folders can be emptied"));
+            .into_iter()
+            .map(|pending| {
+                // Never expose raw transport errors or account identifiers in the status text.
+                let reason = pending.error.map(|error| match error.as_str() {
+                    "moved message is not visible yet" => "服务器尚未定位到移动后的邮件".into(),
+                    e if e.starts_with("Gmail request rate limit exceeded") => {
+                        "Gmail 限流，将按服务器要求自动重试".into()
+                    }
+                    e if e.starts_with("Gmail HTTP ") => {
+                        let code = e
+                            .split_whitespace()
+                            .nth(2)
+                            .and_then(|v| v.parse::<u16>().ok());
+                        code.map_or_else(
+                            || "Gmail 请求失败".into(),
+                            |code| format!("Gmail 请求失败（HTTP {code}）"),
+                        )
+                    }
+                    e if e.contains("timeout") || e.contains("timed out") => {
+                        "连接服务器超时".into()
+                    }
+                    _ => "未能写回服务器，请检查网络和账户状态".into(),
+                });
+                FfiPendingSync {
+                    account_id: pending.account_id,
+                    count: pending.count,
+                    reason,
+                }
+            })
+            .collect())
+    }
+
+    pub fn retry_pending(&self, account_id: String) -> Result<(), MailError> {
+        let tasks = self.state()?.tasks(&account_id)?;
+        if !tasks.active {
+            return Err(failure("请先恢复同步或重新授权此账户"));
         }
-        state
+        tasks.queue.retry_pending().map_err(failure)
+    }
+
+    pub async fn preview_empty_folder(
+        &self,
+        target: FfiFolder,
+    ) -> Result<Arc<EmptyFolderPlan>, MailError> {
+        let folder = self.empty_target(target.id)?;
+        if target.account_id != folder.account_id
+            || target.role != folder.role
+            || target.name != folder.display_name
+        {
+            return Err(failure("文件夹已变更，请重新确认"));
+        }
+        let snapshot = self
+            .state()?
             .tasks(&folder.account_id)?
             .queue
-            .empty_folder(folder_id)
+            .folder_snapshot(&folder)
             .await
             .map_err(failure)?;
-        state
-            .cache
-            .prune_orphans(&state.store)
-            .await
-            .map_err(failure)
+        Ok(Arc::new(EmptyFolderPlan { folder, snapshot }))
+    }
+
+    pub async fn empty_confirmed_folder(
+        &self,
+        plan: Arc<EmptyFolderPlan>,
+    ) -> Result<(), MailError> {
+        self.empty_target_folder(plan.folder.id, Some(&plan)).await
+    }
+
+    pub async fn empty_folder(&self, folder_id: i64) -> Result<(), MailError> {
+        self.empty_target_folder(folder_id, None).await
     }
 
     pub fn list_messages(

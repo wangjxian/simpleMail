@@ -1,7 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use futures_util::TryStreamExt;
-use serde_json::{Value, json};
 use simplemail_core::{
     cache::LocalCache,
     drafts::{ComposePayload, DraftSyncer, save_local_draft},
@@ -14,8 +13,7 @@ use simplemail_core::{
     sync::{IdleConfig, SyncCoordinator},
 };
 use simplemail_notify::{
-    BarkAlgorithm, BarkPayload, BarkSecrets, NotificationDispatcher, NotificationSettings,
-    SystemNotification, SystemNotificationSink, decrypt_payload,
+    NotificationDispatcher, NotificationSettings, SystemNotification, SystemNotificationSink,
 };
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -23,7 +21,7 @@ use tokio::{
 };
 
 use super::greenmail_account;
-use crate::{Result, imap::ImapProvider, mock_http::MockHttp};
+use crate::{Result, imap::ImapProvider};
 
 fn account(id: &str) -> Account {
     Account {
@@ -433,7 +431,7 @@ async fn greenmail_m23_draft_updates_expunge_only_previous_version() -> Result<(
 
 #[tokio::test]
 #[ignore = "run rust/test-greenmail.sh"]
-async fn greenmail_m23_idle_notifies_after_initial_sync_without_plaintext_bark() -> Result<()> {
+async fn greenmail_m23_idle_notifies_after_initial_sync() -> Result<()> {
     struct System(mpsc::UnboundedSender<SystemNotification>);
     impl SystemNotificationSink for System {
         fn notify(&self, notification: SystemNotification) -> std::result::Result<(), String> {
@@ -443,14 +441,6 @@ async fn greenmail_m23_idle_notifies_after_initial_sync_without_plaintext_bark()
         }
     }
 
-    let (push, mut pushes) = mpsc::unbounded_channel();
-    let http = MockHttp::start(move |request| {
-        assert!(request.line.starts_with("POST /bark-test-device "));
-        assert_eq!(request.headers["content-type"], "application/json");
-        push.send(request.body).unwrap();
-        (200, json!({"code":200}))
-    })
-    .await?;
     let config = account("m23notify");
     let direct = Arc::new(greenmail_account(&config.email)?);
     let mut remote = direct.imap().await?;
@@ -462,19 +452,13 @@ async fn greenmail_m23_idle_notifies_after_initial_sync_without_plaintext_bark()
     let dispatcher = NotificationDispatcher::new(Arc::new(System(tx)));
     let settings = NotificationSettings {
         system_enabled: true,
-        bark_enabled: true,
-        bark_server_url: http.origin.clone(),
         ..Default::default()
     };
-    let secrets = BarkSecrets {
-        device_key: "bark-test-device".into(),
-        encryption_key: "01234567890123456789012345678901".into(),
-    };
     let listener = tokio::spawn({
-        let (store, rx, secrets) = ((*store).clone(), events.subscribe(), secrets.clone());
+        let (store, rx) = ((*store).clone(), events.subscribe());
         async move {
             dispatcher
-                .run_notification_listener(store, rx, settings, Some(secrets), || 600)
+                .run_notification_listener(store, rx, settings, || 600)
                 .await
         }
     });
@@ -513,40 +497,17 @@ async fn greenmail_m23_idle_notifies_after_initial_sync_without_plaintext_bark()
             .total_count,
         3
     );
-    assert!(system.try_recv().is_err() && pushes.try_recv().is_err());
+    assert!(system.try_recv().is_err());
     sleep(Duration::from_millis(200)).await;
     let arrived = Instant::now();
     remote.append("INBOX", None, None,
         "Subject: New mail fixture\r\nFrom: Fixture <fixture@example.test>\r\nMessage-ID: <m23-idle@example.test>\r\n\r\nPrivate body\r\n").await?;
-    let (notification, push) = timeout(Duration::from_secs(9), async {
-        tokio::join!(system.recv(), pushes.recv())
-    })
-    .await?;
+    let notification = timeout(Duration::from_secs(9), system.recv()).await?;
     assert!(arrived.elapsed() < Duration::from_secs(10));
     let notification = notification.unwrap();
     assert_eq!(notification.body, "New mail fixture");
     assert_eq!(notification.title, "Fixture");
-    let push = push.unwrap();
-    assert!(
-        !push.contains("New mail fixture")
-            && !push.contains("Private body")
-            && !push.contains("Fixture")
-    );
-    let value: Value = serde_json::from_str(&push)?;
-    let decoded = decrypt_payload(
-        BarkAlgorithm::Aes256Cbc,
-        secrets.encryption_key.as_bytes(),
-        value["iv"].as_str().unwrap(),
-        value["ciphertext"].as_str().unwrap(),
-    )?;
-    assert_eq!(
-        decoded,
-        BarkPayload {
-            title: "Fixture".into(),
-            body: "New mail fixture".into(),
-            group: "GreenMail".into(),
-        }
-    );
+    assert_eq!(notification.group, "GreenMail");
     assert!(
         store
             .message(notification.message_id)?

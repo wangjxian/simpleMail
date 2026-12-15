@@ -233,7 +233,7 @@ impl SyncCoordinator {
             }
             Err(error) => {
                 if account.transport == "gmail_api" {
-                    eprintln!("Gmail sync failed: {error}");
+                    eprintln!("Gmail sync failed");
                 }
                 self.report_error(id, error);
             }
@@ -507,8 +507,8 @@ impl SyncCoordinator {
             .await
         {
             Ok(delta) => delta,
-            Err(ProviderError::MailboxUnavailable(error) | ProviderError::Permanent(error)) => {
-                eprintln!("Skipping IMAP sync for folder {}: {error}", folder.id);
+            Err(ProviderError::MailboxUnavailable(_) | ProviderError::Permanent(_)) => {
+                eprintln!("Skipping unavailable IMAP folder");
                 return Ok(SyncReport::default());
             }
             Err(error) => return Err(error),
@@ -530,16 +530,17 @@ impl SyncCoordinator {
         for (id, rfc) in unresolved {
             match provider.relocate_message(&folder.remote_name, &rfc).await {
                 Ok(Some(uid)) => {
-                    if let Err(error) = self
+                    if self
                         .store
                         .write(|db| update_relocated(db, &folder, id, uid))
+                        .is_err()
                     {
-                        eprintln!("Could not reconcile IMAP message {id}: {error}");
+                        eprintln!("Could not reconcile IMAP message");
                     }
                 }
                 Ok(None) => {}
                 Err(error @ ProviderError::AuthExpired(_)) => return Err(error),
-                Err(error) => eprintln!("Skipping relocation for IMAP message {id}: {error}"),
+                Err(_) => eprintln!("Skipping IMAP message relocation"),
             }
         }
         self.emit_report(account, &report);

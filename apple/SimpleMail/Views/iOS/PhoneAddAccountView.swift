@@ -5,6 +5,7 @@ import UIKit
 struct PhoneAddAccountView: View {
     let engine: SimpleMailEngine
     var existingAccount: FfiAccount?
+    var suggested: SyncedAccount?
     let added: (FfiAccount) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -22,6 +23,7 @@ struct PhoneAddAccountView: View {
     @State private var imap = Server(port: "993")
     @State private var smtp = Server(port: "465")
     @State private var busy = false
+    @State private var connectionTask: Task<Void, Never>?
     @State private var error: String?
     @State private var report: ConnectionTestReport?
 
@@ -33,8 +35,7 @@ struct PhoneAddAccountView: View {
         var startTLS = false
 
         var endpoint: Endpoint? {
-            let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !host.isEmpty, let port = UInt16(port), port > 0 else { return nil }
+            guard let port = UInt16(port), validMailServer(host: host, port: port) else { return nil }
             return Endpoint(host: host, port: port, starttls: startTLS)
         }
     }
@@ -44,6 +45,10 @@ struct PhoneAddAccountView: View {
             Form {
                 if let existingAccount {
                     Text(existingAccount.email)
+                    if existingAccount.requiresPresetVerification {
+                        Text(SyncedAccount(existingAccount).connectionDescription(profiles))
+                        Text(presetVerificationNotice).foregroundStyle(.orange)
+                    }
                 } else {
                     Picker("登录方式", selection: $gmail) {
                         Text("IMAP/SMTP").tag(false)
@@ -120,13 +125,30 @@ struct PhoneAddAccountView: View {
             }
         }
         .interactiveDismissDisabled(busy)
+        .onDisappear {
+            if existingAccount != nil && !isGmail { connectionTask?.cancel() }
+        }
         .onChange(of: gmail) { _, _ in error = nil }
         .task {
             guard profiles.isEmpty else { return }
             clientID = (try? engine.getGeneralSettings().googleClientId) ?? ""
             if clientID.isEmpty { clientID = existingAccount?.clientId ?? "" }
             do { proxies = try engine.listProxies() } catch { self.error = phoneError(error) }
-            if existingAccount == nil { profiles = await providerProfiles() }
+            if let suggested {
+                gmail = suggested.oauth
+                email = suggested.email
+                profile = suggested.profile
+                displayName = suggested.name
+                senderName = suggested.sender
+                colorHex = suggested.color
+                if let incoming = suggested.imap {
+                    imap = Server(host: incoming.host, port: String(incoming.port), startTLS: incoming.startTLS)
+                }
+                if let outgoing = suggested.smtp {
+                    smtp = Server(host: outgoing.host, port: String(outgoing.port), startTLS: outgoing.startTLS)
+                }
+            }
+            if existingAccount == nil || existingAccount?.requiresPresetVerification == true { profiles = await providerProfiles() }
         }
     }
 
@@ -147,23 +169,28 @@ struct PhoneAddAccountView: View {
         guard !busy else { return }
         busy = true
         error = nil
-        Task {
-            defer { busy = false }
+        connectionTask = Task {
+            defer { busy = false; connectionTask = nil }
             do {
                 let account: FfiAccount
                 if isGmail {
                     account = try await connectGoogle()
                 } else if let existingAccount {
                     guard !password.isEmpty else { throw AppError("请填写邮箱授权码或应用专用密码。") }
-                    try await engine.reauthorizeDirectAccount(accountId: existingAccount.id, password: password)
-                    account = existingAccount
+                    try await withAccountVerification(expected: existingAccount) { session in
+                        try await engine.reauthorizeDirectAccount(accountId: existingAccount.id, password: password, session: session)
+                    }
+                    try Task.checkCancellation()
+                    account = try engine.listAccounts().first { $0.id == existingAccount.id } ?? existingAccount
                 } else {
                     account = try await connectDirect()
                 }
                 password = ""
                 added(account)
                 dismiss()
-            } catch { self.error = phoneError(error) }
+            } catch {
+                if !Task.isCancelled { self.error = phoneError(error) }
+            }
         }
     }
 
@@ -211,12 +238,16 @@ struct PhoneAddAccountView: View {
             .first { $0.activationState == .foregroundActive }
         guard let window = scene?.keyWindow else { throw AppError("无法打开 Google 登录窗口，请返回应用后重试。") }
         let route = try engine.resolveProxy(id: existingAccount?.proxyId ?? proxyID)
-        let authorization = try await OAuthSession(window: window).authorize(clientID: client, redirectURI: redirect)
+        let session = OAuthSession(window: window)
+        let authorization = try await session.authorize(clientID: client, redirectURI: redirect)
         let tokens = try await engine.exchangeGoogleCode(proxy: route, clientId: client,
                                                         code: authorization.code, verifier: authorization.verifier)
         guard let refresh = tokens.refreshToken else { throw AppError("Google 未返回刷新令牌，请重新授权。") }
         let account = try engine.gmail(proxy: route, accessToken: tokens.accessToken)
         let address = try await account.email()
+        if let suggested, suggested.email.caseInsensitiveCompare(address) != .orderedSame {
+            throw AppError("请选择同步配置中的 Google 邮箱。")
+        }
         if let existingAccount {
             guard existingAccount.email.caseInsensitiveCompare(address) == .orderedSame else {
                 throw AppError("请选择要重新授权的 Google 邮箱。")

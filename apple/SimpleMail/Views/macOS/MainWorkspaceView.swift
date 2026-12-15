@@ -65,6 +65,15 @@ struct MainWorkspaceView: View {
                 .background(MailTheme.Colors.surfaceCanvas)
             }
         }
+        .safeAreaInset(edge: .top) {
+            IncomingBar(incoming: store.incoming, accounts: store.accounts, engine: store.engine,
+                        canCompose: store.inlineCompose == nil,
+                        openDraft: { store.openDraft($0, preservingInline: true) }, compose: { ticket in
+                            guard store.inlineCompose == nil else { return }
+                            store.newMail()
+                            if store.inlineCompose != nil { store.incoming.composePresented(ticket) }
+                        })
+        }
         .overlay(alignment: .top) {
             ToastOverlay()
         }
@@ -91,13 +100,13 @@ struct MainWorkspaceView: View {
         } message: { prompt in
             Text("「\(prompt.accountLabel)」没有存档文件夹。请选择如何处理此账户的存档操作。")
         }
-        .alert("永久清空文件夹？", isPresented: Binding(get: { store.pendingEmptyFolderPrompt != nil }, set: {
+        .alert(store.pendingEmptyFolderPrompt?.count == 0 ? "更新本地文件夹？" : "永久清空文件夹？", isPresented: Binding(get: { store.pendingEmptyFolderPrompt != nil }, set: {
             if !$0 { store.pendingEmptyFolderPrompt = nil }
         }), presenting: store.pendingEmptyFolderPrompt) { prompt in
-            Button("清空文件夹", role: .destructive) { store.emptyFolders(prompt) }
+            Button(prompt.action, role: .destructive) { store.emptyFolders(prompt) }
             Button("取消", role: .cancel) {}
         } message: { prompt in
-            Text("将永久删除\(prompt.scope)中的所有邮件。此操作无法撤销。")
+            Text(prompt.confirmation)
         }
         .onAppear { Task { @MainActor in store.restoreFromTrayBackgroundMode() } }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
@@ -118,7 +127,7 @@ private struct SyncToolbarButton: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        let isSyncing = store.statuses.values.contains(.syncing)
+        let isSyncing = !store.syncingAccounts.isEmpty
         Button {
             store.perform { try await store.engine?.syncAll() }
         } label: {
@@ -130,7 +139,8 @@ private struct SyncToolbarButton: View {
                 Label("立即同步", systemImage: "arrow.clockwise")
             }
         }
-        .help(isSyncing ? "正在同步邮箱…" : "立即同步所有账户 (⌘R)")
+        .help(store.syncHelp)
+        .accessibilityLabel(store.syncHelp)
         .disabled(store.engine == nil || isSyncing)
     }
 }

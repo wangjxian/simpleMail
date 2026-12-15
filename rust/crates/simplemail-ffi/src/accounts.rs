@@ -10,6 +10,45 @@ use simplemail_proto::{imap::ImapProvider, transport::connect_stream};
 use std::{sync::Arc, time::Instant};
 use uuid::Uuid;
 
+#[derive(Default, uniffi::Object)]
+pub struct ConfigSyncSession {
+    cancelled: Mutex<bool>,
+    expected: Option<FfiAccount>,
+}
+
+#[uniffi::export]
+impl ConfigSyncSession {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[uniffi::constructor]
+    pub fn editing(expected: FfiAccount) -> Self {
+        Self {
+            expected: Some(expected),
+            ..Self::default()
+        }
+    }
+
+    pub fn invalidate(&self) {
+        *self.cancelled.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
+
+impl ConfigSyncSession {
+    fn permit(&self) -> core::store::StoreResult<std::sync::MutexGuard<'_, bool>> {
+        let guard = self
+            .cancelled
+            .lock()
+            .map_err(|_| "Sync session unavailable")?;
+        if *guard {
+            return Err("Sync session ended".into());
+        }
+        Ok(guard)
+    }
+}
+
 mod backup;
 pub use backup::FfiAccountRestoreResult;
 
@@ -50,8 +89,10 @@ pub struct UpdateAccountInput {
     pub color_hex: Option<String>,
 }
 
-#[derive(uniffi::Record)]
+#[derive(PartialEq, uniffi::Record)]
 pub struct FfiAccount {
+    pub requires_preset_verification: bool,
+    pub local_password_revision: Option<String>,
     pub id: String,
     pub email: String,
     pub display_name: String,
@@ -94,7 +135,34 @@ fn endpoint(host: Option<String>, port: Option<u16>, tls: Option<String>) -> Opt
     })
 }
 
-fn endpoints(account: &mut Account, imap: Option<Endpoint>, smtp: Option<Endpoint>) {
+fn has_preset_overrides(a: &Account) -> bool {
+    a.transport == "imap_smtp"
+        && profiles::find(&a.provider_id).is_some()
+        && (a.imap_host.is_some()
+            || a.imap_port.is_some()
+            || a.imap_tls.is_some()
+            || a.smtp_host.is_some()
+            || a.smtp_port.is_some()
+            || a.smtp_tls.is_some())
+}
+
+// Presets use built-in servers even when older rows have stale endpoint columns.
+fn stored_endpoints(a: &Account) -> (Option<Endpoint>, Option<Endpoint>) {
+    if a.provider_id != "custom" || a.transport != "imap_smtp" {
+        return (None, None);
+    }
+    (
+        endpoint(a.imap_host.clone(), a.imap_port, a.imap_tls.clone()),
+        endpoint(a.smtp_host.clone(), a.smtp_port, a.smtp_tls.clone()),
+    )
+}
+
+fn endpoints(
+    account: &mut Account,
+    imap: Option<Endpoint>,
+    smtp: Option<Endpoint>,
+) -> Result<(), MailError> {
+    validate_servers(&account.provider_id, imap.as_ref(), smtp.as_ref())?;
     let tls = |starttls| {
         if starttls {
             "starttls".into()
@@ -112,6 +180,7 @@ fn endpoints(account: &mut Account, imap: Option<Endpoint>, smtp: Option<Endpoin
         account.smtp_port = Some(smtp.port);
         account.smtp_tls = Some(tls(smtp.starttls));
     }
+    Ok(())
 }
 
 const ACCOUNT_PALETTE: [&str; 8] = [
@@ -164,7 +233,15 @@ fn normalize_color_hex(
 impl From<Account> for FfiAccount {
     fn from(a: Account) -> Self {
         let color_hex = account_color(&a).into();
+        let (imap, smtp) = stored_endpoints(&a);
         Self {
+            requires_preset_verification: has_preset_overrides(&a),
+            // Only the generated revision crosses the bridge, never the stored value.
+            local_password_revision: a
+                .keychain_ref
+                .strip_prefix(&format!("account:{}:password:", a.id))
+                .and_then(|suffix| Uuid::parse_str(suffix).ok())
+                .map(|id| id.to_string()),
             id: a.id,
             email: a.email,
             display_name: a.display_name,
@@ -172,8 +249,8 @@ impl From<Account> for FfiAccount {
             profile_id: a.provider_id,
             transport: a.transport,
             proxy_id: a.proxy_id,
-            imap: endpoint(a.imap_host, a.imap_port, a.imap_tls),
-            smtp: endpoint(a.smtp_host, a.smtp_port, a.smtp_tls),
+            imap,
+            smtp,
             client_id: a.oauth_client_id,
             signature_html: a.signature_html,
             archive_mode: a.archive_mode,
@@ -209,6 +286,32 @@ fn validate_email(email: &str) -> Result<String, MailError> {
 }
 
 impl State {
+    async fn begin_edit(
+        &self,
+        id: &str,
+        session: Option<&ConfigSyncSession>,
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, Account), MailError> {
+        let expected = self.account(id)?;
+        if let Some(snapshot) = session.and_then(|s| s.expected.as_ref()) {
+            let mut current = FfiAccount::from(expected.clone());
+            // The queue owns archive_mode, the only copy_runtime_from field exposed here.
+            current.archive_mode.clone_from(&snapshot.archive_mode);
+            if *snapshot != current {
+                return Err(failure("账号已更新，请重新打开后再修改。"));
+            }
+        }
+        let changes = self.changes.lock().await;
+        drop(
+            session
+                .map(ConfigSyncSession::permit)
+                .transpose()
+                .map_err(failure)?,
+        );
+        let current = self.account(id)?;
+        expected.check_edit_base(&current).map_err(failure)?;
+        Ok((changes, current))
+    }
+
     pub fn secret(&self, key: &str) -> Result<String, MailError> {
         self.secrets
             .get_secret(key.into())?
@@ -255,6 +358,7 @@ impl State {
     }
 
     fn changed_account(&self, id: &str) {
+        let _ = self.events.send(MailEvent::AccountsUpdated);
         self.events
             .send(MailEvent::FoldersUpdated {
                 account_id: id.into(),
@@ -350,34 +454,71 @@ impl SimpleMailEngine {
         secret: String,
         kind: &str,
         oauth: Option<(String, String)>,
-    ) -> Result<(), MailError> {
+        edit: Option<&Account>,
+        session: Option<&ConfigSyncSession>,
+    ) -> Result<FfiAccount, MailError> {
         let state = self.state()?;
         let account_id = &old.id;
+        let repair = has_preset_overrides(&old);
+        let permit = || session.map(ConfigSyncSession::permit).transpose();
+        drop(permit().map_err(failure)?);
+        if repair {
+            let target = edit.unwrap_or(&old);
+            let report = self
+                .test_direct_connection(
+                    direct_settings(target, secret.clone()),
+                    state.proxy_options(target.proxy_id.as_deref())?,
+                )
+                .await;
+            if !matches!(
+                report,
+                Ok(ConnectionTestReport {
+                    imap_ms: Some(_),
+                    smtp_ms: Some(_),
+                    imap_error: None,
+                    smtp_error: None
+                })
+            ) {
+                return Err(failure(
+                    "未能验证预置服务商的 IMAP 和 SMTP 登录，原连接和授权码未变，仍不可共享。",
+                ));
+            }
+        }
+        drop(permit().map_err(failure)?);
+        old.check_edit_base(&state.account(account_id)?)
+            .map_err(failure)?;
         let key = format!("account:{account_id}:{kind}:{}", Uuid::new_v4());
-        state.secrets.set_secret(key.clone(), secret)?;
+        if let Err(error) = state.secrets.set_secret(key.clone(), secret) {
+            let _ = state.secrets.delete_secret(key);
+            return Err(error);
+        }
         state.stop_account(account_id).await;
         let (client, access) = oauth.unzip();
-        let updated = state.account(account_id).and_then(|mut account| {
-            if let Some(client_id) = client {
-                account.oauth_client_id = Some(client_id);
+        let mut account = edit.unwrap_or(&old).clone();
+        if let Some(client_id) = client {
+            account.oauth_client_id = Some(client_id);
+        }
+        account.keychain_ref = key.clone();
+        if repair {
+            account.imap_host = None;
+            account.imap_port = None;
+            account.imap_tls = None;
+            account.smtp_host = None;
+            account.smtp_port = None;
+            account.smtp_tls = None;
+        }
+        if let Err(error) = state.store.commit_account_edit(&old, &mut account, permit) {
+            let _ = state.secrets.delete_secret(key);
+            if let Ok(current) = state.account(account_id) {
+                let _ = self.start_account(&current, None);
             }
-            account.keychain_ref = key.clone();
-            state.store.update_account(&account).map_err(failure)?;
-            Ok(account)
-        });
-        let account = match updated {
-            Ok(account) => account,
-            Err(error) => {
-                let _ = state.secrets.delete_secret(key);
-                let _ = self.start_account(&old, None);
-                return Err(error);
-            }
-        };
+            return Err(failure(error));
+        }
         state.sync.remove_account_control(account_id);
         let _ = state.secrets.delete_secret(old.keychain_ref);
         self.start_account(&account, access)?;
         state.changed_account(account_id);
-        Ok(())
+        Ok(account.into())
     }
 
     async fn restart_proxy_accounts(&self, id: &str) -> Result<(), MailError> {
@@ -397,13 +538,14 @@ impl SimpleMailEngine {
 }
 
 fn direct_settings(a: &Account, password: String) -> DirectSettings {
+    let (imap, smtp) = stored_endpoints(a);
     DirectSettings {
         email: a.email.clone(),
         profile_id: a.provider_id.clone(),
         sender_name: a.sender_name.clone(),
         password,
-        imap: endpoint(a.imap_host.clone(), a.imap_port, a.imap_tls.clone()),
-        smtp: endpoint(a.smtp_host.clone(), a.smtp_port, a.smtp_tls.clone()),
+        imap,
+        smtp,
     }
 }
 
@@ -425,6 +567,81 @@ impl SimpleMailEngine {
         input: DirectAccountInput,
         password: String,
     ) -> Result<FfiAccount, MailError> {
+        self.insert_direct(input, password, None).await
+    }
+
+    pub async fn import_synced_account(
+        &self,
+        input: DirectAccountInput,
+        password: String,
+        session: Arc<ConfigSyncSession>,
+    ) -> Result<FfiAccount, MailError> {
+        if profiles::find(&input.profile_id).is_none()
+            || input.imap.is_some()
+            || input.smtp.is_some()
+            || input.proxy_id.is_some()
+        {
+            return Err(failure("Only preset accounts can use shared credentials"));
+        }
+        self.insert_direct(input, password, Some(session)).await
+    }
+
+    pub async fn shareable_password(
+        &self,
+        account_id: String,
+    ) -> Result<Option<String>, MailError> {
+        let state = self.state()?;
+        let _changes = state.changes.lock().await;
+        let a = state.account(&account_id)?;
+        if a.transport != "imap_smtp"
+            || profiles::find(&a.provider_id).is_none()
+            || has_preset_overrides(&a)
+        {
+            return Ok(None);
+        }
+        state.secrets.get_secret(a.keychain_ref)
+    }
+
+    // Never redirect a local credential to a remote host or restart the mailbox.
+    pub async fn apply_synced_labels(
+        &self,
+        expected: FfiAccount,
+        session: Arc<ConfigSyncSession>,
+        display_name: String,
+        sender_name: String,
+        color_hex: String,
+    ) -> Result<(), MailError> {
+        let state = self.state()?;
+        let _changes = state.changes.lock().await;
+        let a = state.account(&expected.id)?;
+        if a.display_name != expected.display_name
+            || a.sender_name != expected.sender_name
+            || account_color(&a) != expected.color_hex
+        {
+            return Err(failure("Local account changed during sync"));
+        }
+        state
+            .store
+            .update_account_labels(
+                &a.id,
+                &display_name,
+                &sender_name,
+                &validate_color_hex(&color_hex)?,
+                || session.permit(),
+            )
+            .map_err(failure)?;
+        let _ = state.events.send(MailEvent::AccountsUpdated);
+        Ok(())
+    }
+}
+
+impl SimpleMailEngine {
+    async fn insert_direct(
+        &self,
+        input: DirectAccountInput,
+        password: String,
+        session: Option<Arc<ConfigSyncSession>>,
+    ) -> Result<FfiAccount, MailError> {
         let state = self.state()?;
         let _changes = state.changes.lock().await;
         let id = Uuid::new_v4().to_string();
@@ -440,16 +657,33 @@ impl SimpleMailEngine {
             provider_id: input.profile_id,
             proxy_id: input.proxy_id,
             transport: "imap_smtp".into(),
+            sync_paused: session.is_some(),
             ..Default::default()
         };
-        endpoints(&mut a, input.imap, input.smtp);
+        endpoints(&mut a, input.imap, input.smtp)?;
         self.direct_account(
             direct_settings(&a, password.clone()),
             state.proxy_options(a.proxy_id.as_deref())?,
         )?;
+        if let Some(session) = session {
+            if password.trim().is_empty() {
+                return Err(failure("An account credential is required"));
+            }
+            self.recover_pending_account_restore()?;
+            if state.secrets.get_secret(a.keychain_ref.clone())?.is_some() {
+                return Err(failure("Account credential already exists"));
+            }
+            self.save_restored_accounts(std::slice::from_ref(&a), vec![password], Some(&session))?;
+            self.start_account(&a, None)?;
+            state.changed_account(&a.id);
+            return Ok(a.into());
+        }
         self.insert_account(a, password, None)
     }
+}
 
+#[uniffi::export(async_runtime = "tokio")]
+impl SimpleMailEngine {
     pub async fn add_gmail_account(
         &self,
         input: GmailAccountInput,
@@ -482,14 +716,15 @@ impl SimpleMailEngine {
         self.insert_account(a, refresh_token, Some(access_token))
     }
 
+    #[uniffi::method(default(session = None))]
     pub async fn update_account(
         &self,
         input: UpdateAccountInput,
         new_secret: Option<String>,
+        session: Option<Arc<ConfigSyncSession>>,
     ) -> Result<FfiAccount, MailError> {
         let state = self.state()?;
-        let _changes = state.changes.lock().await;
-        let old = state.account(&input.id)?;
+        let (_changes, old) = state.begin_edit(&input.id, session.as_deref()).await?;
         let mut a = old.clone();
         a.display_name = input.display_name;
         a.sender_name = input.sender_name;
@@ -498,36 +733,50 @@ impl SimpleMailEngine {
         if let Some(color_hex) = input.color_hex.as_deref() {
             a.color_hex = validate_color_hex(color_hex)?;
         }
-        endpoints(&mut a, input.imap, input.smtp);
-        let options = state.proxy_options(a.proxy_id.as_deref())?;
-        if a.transport == "imap_smtp" {
-            self.direct_account(
-                direct_settings(
-                    &a,
-                    new_secret
-                        .clone()
-                        .map_or_else(|| state.secret(&a.keychain_ref), Ok)?,
-                ),
-                options,
-            )?;
+        endpoints(&mut a, input.imap, input.smtp)?;
+        if !has_preset_overrides(&old) || new_secret.is_none() {
+            let options = state.proxy_options(a.proxy_id.as_deref())?;
+            if a.transport == "imap_smtp" {
+                self.direct_account(
+                    direct_settings(
+                        &a,
+                        new_secret
+                            .clone()
+                            .map_or_else(|| state.secret(&a.keychain_ref), Ok)?,
+                    ),
+                    options,
+                )?;
+            }
+        }
+        if let Some(secret) = new_secret {
+            if a.transport != "imap_smtp" || secret.trim().is_empty() {
+                return Err(failure("An IMAP account and new credential are required"));
+            }
+            return self
+                .replace_account_credential(
+                    old,
+                    secret,
+                    "password",
+                    None,
+                    Some(&a),
+                    session.as_deref(),
+                )
+                .await;
         }
         state.stop_account(&a.id).await;
-        let current = state.account(&a.id)?;
-        a.sent_autosave = current.sent_autosave;
-        a.archive_mode = current.archive_mode;
-        a.gmail_history_id = current.gmail_history_id;
-        a.initial_sync_done_at = current.initial_sync_done_at;
-        let result = (|| {
-            if let Some(secret) = new_secret {
-                if secret.trim().is_empty() {
-                    return Err(failure("An account credential is required"));
-                }
-                state.secrets.set_secret(a.keychain_ref.clone(), secret)?;
+        let result = state.store.commit_account_edit(&old, &mut a, || {
+            session
+                .as_deref()
+                .map(ConfigSyncSession::permit)
+                .transpose()
+        });
+        if let Err(error) = result {
+            if let Ok(current) = state.account(&a.id) {
+                let _ = self.start_account(&current, None);
             }
-            state.store.update_account(&a).map_err(failure)
-        })();
-        self.start_account(if result.is_ok() { &a } else { &old }, None)?;
-        result?;
+            return Err(failure(error));
+        }
+        self.start_account(&a, None)?;
         state.changed_account(&a.id);
         Ok(a.into())
     }
@@ -551,24 +800,31 @@ impl SimpleMailEngine {
             refresh_token,
             "oauth_refresh",
             Some((client_id, access_token)),
+            None,
+            None,
         )
         .await
+        .map(drop)
     }
 
+    #[uniffi::method(default(session = None))]
     pub async fn reauthorize_direct_account(
         &self,
         account_id: String,
         password: String,
+        session: Option<Arc<ConfigSyncSession>>,
     ) -> Result<(), MailError> {
         let state = self.state()?;
-        let _changes = state.changes.lock().await;
-        let old = state.account(&account_id)?;
+        let (_changes, old) = state.begin_edit(&account_id, session.as_deref()).await?;
         if old.transport != "imap_smtp" || password.trim().is_empty() {
             return Err(failure("An IMAP account and new credential are required"));
         }
-        self.make_provider(&old, None)?;
-        self.replace_account_credential(old, password, "password", None)
+        if !has_preset_overrides(&old) {
+            self.make_provider(&old, None)?;
+        }
+        self.replace_account_credential(old, password, "password", None, None, session.as_deref())
             .await
+            .map(drop)
     }
 
     pub async fn set_account_sync_paused(

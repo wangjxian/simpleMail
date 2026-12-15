@@ -57,8 +57,18 @@ struct SimpleMailApp: App {
                 .tint(MailTheme.Colors.accent)
                 .frame(minWidth: 980, minHeight: 580)
                 .background(WindowActions(store: store))
-                .onAppear { delegate.closeEngine = { await store.shutdown() } }
+                .onOpenURL { store.incoming.receive($0) }
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
+                .onAppear {
+                    delegate.closeEngine = { await store.shutdown() }
+                    store.incoming.refresh()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    store.incoming.refresh()
+                    store.accountSync.request()
+                }
         }
+        .handlesExternalEvents(matching: ["*"])
         .defaultSize(width: 1320, height: 840)
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
@@ -82,7 +92,7 @@ struct SimpleMailApp: App {
                     .disabled(store.engine == nil)
                 Button("立即同步") { store.perform { try await store.engine?.syncAll() } }
                     .keyboardShortcut("r", modifiers: .command)
-                    .disabled(store.engine == nil)
+                    .disabled(store.engine == nil || !store.syncingAccounts.isEmpty)
             }
         }
 
@@ -172,7 +182,7 @@ private struct MailMenu: View {
     var body: some View {
         Button("打开 SimpleMail", action: showMain)
         Button("新建邮件") { showMain(); store.newMail() }
-        Button("立即同步") { store.perform { try await store.engine?.syncAll() } }.disabled(store.engine == nil)
+        Button("立即同步") { store.perform { try await store.engine?.syncAll() } }.disabled(store.engine == nil || !store.syncingAccounts.isEmpty)
         SettingsLink { Text("设置…") }
         let now = Int64(Date.now.timeIntervalSince1970)
         ForEach(store.allOutbox.filter { $0.state == "waiting" && $0.sendAfter > now }, id: \.id) { item in
@@ -193,6 +203,7 @@ private struct ComposeWindow: View {
     let target: ComposeWindowTarget
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var openError: String?
 
     var body: some View {
         Group {
@@ -205,17 +216,23 @@ private struct ComposeWindow: View {
                             store.composeWindows[target.token] = nil
                         }
                     }
+            } else if let openError {
+                MailEmptyState(icon: "exclamationmark.triangle", title: "无法打开草稿", subtitle: openError) {
+                    Button("重新打开") { Task { await restore() } }
+                }
+                .frame(minWidth: 420, minHeight: 240)
             } else {
                 ProgressView("正在打开草稿…")
             }
         }
-        .task(id: store.engine != nil) {
-            await store.start()
-            if store.composeWindows[target.token] == nil,
-               let draft = try? store.engine?.getDraft(draftId: target.draftID) {
-                store.composeWindows[target.token] = ComposeDraftState(store: store, draft: draft)
-            }
-        }
+        .task(id: store.engine != nil) { await restore() }
+    }
+
+    private func restore() async {
+        openError = nil
+        await store.start()
+        do { try store.restoreComposeWindow(target) }
+        catch { openError = message(for: error) }
     }
 }
 

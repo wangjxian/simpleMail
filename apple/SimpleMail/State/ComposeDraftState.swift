@@ -24,15 +24,59 @@ final class ComposeDraftState {
     private(set) var addingAttachments = false
     var busy: Bool { sending || addingAttachments }
     var active = true
+    @ObservationIgnored private var attachmentLease: FileHandle?
     private var needsSave = false
     private var saveTask: Task<Void, Never>?
 
-    init(store: AppStore, draft: FfiDraft) {
+    init(store: AppStore, draftID: Int64) throws {
+        func load() throws -> FfiDraft {
+            guard let draft = try store.engine?.getDraft(draftId: draftID) else {
+                throw AppError("草稿暂不可用，请刷新草稿箱后重试。")
+            }
+            return draft
+        }
+        var draft = try load()
+        if draft.input.attachments.contains(where: Self.isManualCopy) {
+            do { attachmentLease = try ComposeCopies.acquire(ComposeCopies.support) }
+            catch { throw AppError("暂时无法锁定本机附件，请稍后重新打开草稿。") }
+            draft = try load()
+        }
         self.store = store
         input = draft.input
-        draftID = draft.id
+        self.draftID = draft.id
         draftAccountID = draft.input.accountId
+        try validateManualCopies()
         status = "已保存草稿"
+    }
+
+    private nonisolated static func isManualCopy(_ file: FfiComposeAttachment) -> Bool {
+        file.path.contains("/compose-files/manual-")
+    }
+
+    private func validateManualCopies() throws {
+        let manual = input.attachments.filter(Self.isManualCopy)
+        guard !manual.isEmpty else { return }
+        let unavailable = AppError("本机附件缺失或不可读，请恢复附件后重试。原草稿未更改。")
+        guard attachmentLease != nil else { throw unavailable }
+        let support = ComposeCopies.support.resolvingSymlinksInPath()
+        let root = Darwin.open(support.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard root >= 0 else { throw unavailable }
+        defer { Darwin.close(root) }
+        for file in manual {
+            let url = URL(fileURLWithPath: file.path)
+            let folder = url.deletingLastPathComponent()
+            let copies = folder.deletingLastPathComponent()
+            let name = folder.lastPathComponent
+            guard !file.path.contains("\0"), copies.lastPathComponent == "compose-files",
+                  copies.deletingLastPathComponent().resolvingSymlinksInPath().path == support.path,
+                  name.hasPrefix("manual-"), UUID(uuidString: String(name.dropFirst(7))) != nil,
+                  url.lastPathComponent == file.filename else { throw unavailable }
+            let fd = openat(root, "compose-files/\(name)/\(file.filename)", O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+            guard fd >= 0 else { throw unavailable }
+            defer { Darwin.close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw unavailable }
+        }
     }
 
     init(store: AppStore, account: FfiAccount, replyingTo detail: FfiMessageDetail? = nil, mode: ReplyMode = .reply) {
@@ -86,6 +130,7 @@ final class ComposeDraftState {
         guard active, let engine = store.engine else { return false }
         guard force || needsSave else { return true }
         do {
+            try validateManualCopies()
             let previous = draftID
             let draft = try engine.saveDraft(draftId: draftAccountID == input.accountId ? draftID : nil, input: snapshot())
             draftID = draft.id
@@ -141,12 +186,14 @@ final class ComposeDraftState {
             let html = await editor.currentHTML() ?? input.bodyHtml
             let attachments = input.attachments
             do {
-                let added = try await Task.detached(priority: .userInitiated) {
+                let (added, lease) = try await Task.detached(priority: .userInitiated) {
                     let budget = try Self.remainingAttachmentBytes(attachments, html: html, engine: engine)
-                    let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                        .appendingPathComponent("dev.wangjx.SimpleMail", isDirectory: true)
-                    return try Self.copyAttachments(urls, into: Self.attachmentDirectory(support), budget: budget)
+                    let lease = try ComposeCopies.acquire(ComposeCopies.support)
+                    let root = ComposeCopies.support.appendingPathComponent("compose-files", isDirectory: true)
+                    let added = try Self.copyAttachments(urls, into: root, budget: budget)
+                    return (added, lease)
                 }.value
+                attachmentLease = lease
                 var checkedHTML = html
                 while checkedHTML != input.bodyHtml {
                     let latestHTML = input.bodyHtml
@@ -202,7 +249,7 @@ final class ComposeDraftState {
                 var available = remaining
                 try useAttachmentBytes(at: url, budget: &available)
                 let mimeType = try url.resourceValues(forKeys: [.contentTypeKey]).contentType?.preferredMIMEType
-                let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let folder = root.appendingPathComponent("manual-" + UUID().uuidString, isDirectory: true)
                 try files.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 created.append(folder)
                 let local = folder.appendingPathComponent(url.lastPathComponent)
@@ -216,43 +263,8 @@ final class ComposeDraftState {
         }
     }
 
-    private nonisolated static func attachmentDirectory(_ support: URL) -> URL {
-        support.appendingPathComponent("compose-files", isDirectory: true)
-    }
-
-    // The directory snapshot must precede any in-memory drafts using these files.
     static func pruneAttachmentCopies(support: URL, engine: SimpleMailEngine) async {
-        let root = attachmentDirectory(support)
-        let obsolete = await Task.detached(priority: .utility) {
-            (try? Self.orphanAttachmentDirectories(in: root, referencedPaths: engine.listComposeAttachmentPaths)) ?? []
-        }.value
-        _ = Task.detached(priority: .utility) {
-            for folder in obsolete { try? FileManager.default.removeItem(at: folder) }
-        }
-    }
-
-    nonisolated static func orphanAttachmentDirectories(
-        in root: URL, referencedPaths: () throws -> [String]
-    ) throws -> [URL] {
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        let rootInfo = try root.resourceValues(forKeys: keys)
-        guard rootInfo.isDirectory == true, rootInfo.isSymbolicLink != true else { return [] }
-        let folders = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
-            .filter { folder in
-                guard UUID(uuidString: folder.lastPathComponent) != nil,
-                      let info = try? folder.resourceValues(forKeys: keys) else { return false }
-                return info.isDirectory == true && info.isSymbolicLink != true
-            }
-        guard !folders.isEmpty else { return [] }
-        let prefix = root.resolvingSymlinksInPath().path + "/"
-        let retained = try Set(referencedPaths().compactMap { path -> UUID? in
-            let parent = URL(fileURLWithPath: path).deletingLastPathComponent().resolvingSymlinksInPath().path
-            guard parent.hasPrefix(prefix), let folder = parent.dropFirst(prefix.count).split(separator: "/").first else { return nil }
-            return UUID(uuidString: String(folder))
-        })
-        return folders.filter { folder in
-            UUID(uuidString: folder.lastPathComponent).map { !retained.contains($0) } ?? false
-        }
+        await ComposeCopies.prune(support: support, engine: engine)
     }
 
     func send(finish: @escaping @MainActor () -> Void) {

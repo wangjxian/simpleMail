@@ -180,6 +180,63 @@ fn imap_draft_list_hides_only_the_matching_folder_epoch_and_uid() -> StoreResult
     Ok(())
 }
 
+#[test]
+fn share_import_is_atomic_across_v5_upgrade_restart_and_draft_deletion() -> StoreResult<()> {
+    let temp = TestDir::new()?;
+    let path = temp.0.join("shares.db");
+    let request = Uuid::new_v4();
+    let old = {
+        let store = MailStore::open(&path)?;
+        store.insert_account(&account("a", "imap"))?;
+        store.insert_account(&account("b", "imap"))?;
+        store
+            .write_db()?
+            .execute_batch("DROP TABLE share_imports")?;
+        save_local_draft(&store, None, "a", &payload())?
+    };
+    let id = {
+        let store = MailStore::open(&path)?;
+        assert!(!store.has_imported_share(request)?);
+        store.write_db()?.execute_batch(
+            "CREATE TRIGGER fail_receipt BEFORE INSERT ON share_imports
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )?;
+        assert!(store.save_shared_draft(request, "a", &payload()).is_err());
+        assert_eq!(store.editable_drafts(None)?.len(), 1);
+        assert!(!store.has_imported_share(request)?);
+        store
+            .write_db()?
+            .execute_batch("DROP TRIGGER fail_receipt")?;
+        store
+            .save_shared_draft(request, "a", &payload())?
+            .unwrap()
+            .id
+    };
+    let store = MailStore::open(&path)?;
+    assert!(store.has_imported_share(request)?);
+    assert!(store.save_shared_draft(request, "b", &payload())?.is_none());
+    assert_eq!(store.editable_drafts(None)?.len(), 2);
+    assert_eq!(load_local_draft(&store, old.id, "a")?, Some(payload()));
+    assert_eq!(load_local_draft(&store, id, "a")?, Some(payload()));
+    store
+        .write_db()?
+        .execute("DELETE FROM drafts WHERE id=?1", [id])?;
+    assert!(store.save_shared_draft(request, "a", &payload())?.is_none());
+    assert!(
+        store
+            .save_shared_draft(Uuid::new_v4(), "b", &payload())?
+            .is_some()
+    );
+    let linked: Option<i64> = store.read_db()?.query_row(
+        "SELECT draft_id FROM share_imports WHERE request_id=?1",
+        [request.to_string()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(linked, None);
+    assert_eq!(store.active_outbox_count()?, 0);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn draft_restart_honors_last_attempt_and_retries_with_backoff() -> StoreResult<()> {
     let temp = TestDir::new()?;

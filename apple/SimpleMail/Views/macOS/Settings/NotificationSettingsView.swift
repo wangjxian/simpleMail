@@ -4,10 +4,7 @@ import SwiftUI
 struct NotificationSettingsView: View {
     @Environment(AppStore.self) private var store
     @State private var settings: FfiNotificationSettings?
-    @State private var deviceKey = ""
-    @State private var encryptionKey = ""
-    @State private var hasDeviceKey = false
-    @State private var hasEncryptionKey = false
+    @State private var pushDraft = PushSettings.Draft()
     @State private var feedback: SettingsMessage?
     @State private var busy = false
 
@@ -16,6 +13,9 @@ struct NotificationSettingsView: View {
             if let settings = Binding($settings) {
                 VStack(spacing: 0) {
                     Form {
+                        if let engine = store.engine {
+                            PushSettings(engine: engine, accounts: store.accounts, draft: $pushDraft)
+                        }
                         Section {
                             Toggle("启用 macOS 系统通知", isOn: settings.systemEnabled)
                             if !store.accounts.isEmpty {
@@ -42,42 +42,17 @@ struct NotificationSettingsView: View {
                         } header: {
                             Text("系统通知")
                         }
-
-                        Section {
-                            Toggle("启用 Bark 推送到 iPhone", isOn: settings.barkEnabled)
-                            TextField("服务器地址", text: settings.barkServerUrl, prompt: Text("https://bark.example.org"))
-                            SecureField("设备密钥（Device Key）", text: $deviceKey, prompt: hasDeviceKey ? Text("留空则保持不变") : nil)
-                            Picker("推送模式", selection: settings.barkAlgorithm) {
-                                Text("标准推送（HTTPS）").tag("none")
-                                Text("AES-256-CBC").tag("aes256_cbc")
-                                Text("AES-128-CBC").tag("aes128_cbc")
-                                Text("AES-256-GCM").tag("aes256_gcm")
-                                Text("AES-128-GCM").tag("aes128_gcm")
-                            }
-                            if settings.wrappedValue.barkAlgorithm == "none" {
-                                Text("HTTPS 保护传输，Bark 服务可读取通知内容。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                SecureField("加密密钥", text: $encryptionKey, prompt: hasEncryptionKey ? Text("留空则保持不变") : nil)
-                            }
-                            Toggle("推送中包含正文摘要", isOn: settings.barkIncludeSnippet)
-                            ProxyPicker(proxies: store.proxies, selection: settings.barkProxyId)
-                        } header: {
-                            Text("自建 Bark 推送")
-                        }
                     }
                     .formStyle(.grouped)
+                    .disabled(busy)
 
                     Divider()
                         .overlay(MailTheme.Colors.hairline)
 
                     HStack(spacing: 10) {
-                        Button("发送测试推送") { save(test: true) }
-                            .buttonStyle(.bordered)
                         SettingsFeedback(feedback: feedback, busy: busy)
                         Spacer()
-                        Button("保存设置") { save() }
+                        Button("保存系统通知设置") { save() }
                             .buttonStyle(.borderedProminent)
                     }
                     .disabled(busy)
@@ -89,10 +64,12 @@ struct NotificationSettingsView: View {
                 MailEmptyState(icon: "bell", title: "邮件资料库尚未打开")
             }
         }
+        .onChange(of: pushDraft) { feedback = nil }
+        .onChange(of: RemotePush.shared.status) { feedback = nil }
+        .onChange(of: settings) { feedback = nil }
         .task {
+            guard settings == nil else { return }
             settings = try? store.engine?.getNotificationSettings()
-            hasDeviceKey = (try? KeychainStore.contains("notification:bark:device_key")) == true
-            hasEncryptionKey = (try? KeychainStore.contains("notification:bark:encryption_key")) == true
         }
     }
 
@@ -115,30 +92,17 @@ struct NotificationSettingsView: View {
         })
     }
 
-    private func save(test: Bool = false) {
+    private func save() {
         guard !busy, let engine = store.engine, let settings else { return }
         busy = true
         feedback = nil
         Task {
             defer { busy = false }
             do {
-                if !deviceKey.isEmpty {
-                    try KeychainStore.set(deviceKey, for: "notification:bark:device_key")
-                    deviceKey = ""
-                    hasDeviceKey = true
-                }
-                if settings.barkAlgorithm != "none", !encryptionKey.isEmpty {
-                    try KeychainStore.set(encryptionKey, for: "notification:bark:encryption_key")
-                    encryptionKey = ""
-                    hasEncryptionKey = true
-                }
                 try engine.saveNotificationSettings(settings: settings)
-                if test {
-                    try await engine.sendTestBarkPush()
-                    feedback = SettingsMessage("测试推送已发送", .success)
-                } else if settings.systemEnabled, try await !NotificationBridge.authorize() {
-                    feedback = SettingsMessage("设置已保存。请在系统设置中允许 SimpleMail 通知。", .warning)
-                } else { feedback = SettingsMessage("已保存", .success) }
+                if settings.systemEnabled, try await !NotificationBridge.authorize() {
+                    feedback = SettingsMessage("系统通知设置已保存。请在系统设置中允许 SimpleMail 通知。", .warning)
+                } else { feedback = SettingsMessage("系统通知设置已保存", .success) }
             } catch { feedback = SettingsMessage(message(for: error), .error) }
         }
     }

@@ -178,7 +178,7 @@ CREATE VIRTUAL TABLE messages_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
--- 其他本机设置（翻译引擎、通知、Bark、Recall 时长、Google Client ID 默认值等；密钥类只存钥匙串引用）
+-- 其他本机设置（翻译引擎、通知、Recall 时长、Google Client ID 默认值等；密钥类只存钥匙串引用）
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL

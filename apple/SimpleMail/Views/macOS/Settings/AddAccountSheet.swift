@@ -5,7 +5,12 @@ import SwiftUI
 struct AddAccountSheet: View {
     @State private var account: FfiAccount?
 
-    init(account: FfiAccount?) { _account = State(initialValue: account) }
+    let suggested: SyncedAccount?
+
+    init(account: FfiAccount?, suggested: SyncedAccount? = nil) {
+        _account = State(initialValue: account)
+        self.suggested = suggested
+    }
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var profiles: [ProviderProfile] = []
@@ -84,6 +89,16 @@ struct AddAccountSheet: View {
         .onDisappear { cancelOperation() }
         .task {
             load(account)
+            if let suggested {
+                oauth = suggested.oauth
+                email = suggested.email
+                profileID = suggested.profile
+                name = suggested.name
+                sender = suggested.sender
+                colorHex = suggested.color
+                if let incoming = suggested.imap { imap = incoming.endpoint }
+                if let outgoing = suggested.smtp { smtp = outgoing.endpoint }
+            }
             profiles = await providerProfiles()
         }
     }
@@ -219,6 +234,10 @@ struct AddAccountSheet: View {
                 }
             }
 
+            if let account, account.requiresPresetVerification {
+                Text(SyncedAccount(account).connectionDescription(profiles))
+                Text(presetVerificationNotice).foregroundStyle(.orange)
+            }
             if let hint = profiles.first(where: { $0.id == profileID })?.credentialHint {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle.fill")
@@ -586,13 +605,21 @@ struct AddAccountSheet: View {
         feedback = nil
     }
 
+    private func validateServers() throws {
+        if !oauth && profileID == "custom" {
+            guard validMailServer(host: imap.host, port: imap.port), validMailServer(host: smtp.host, port: smtp.port)
+            else { throw AppError("请填写有效的 IMAP 和 SMTP 服务器地址与端口。") }
+        }
+    }
+
     private func test() {
         guard !busy, validEmail(address) else { return }
         report = nil
         run { engine in
+            try validateServers()
             let secret: String
             if password.isEmpty, let account {
-                secret = try KeychainStore.get("account:\(account.id):password") ?? ""
+                secret = try await account.testPassword(engine)
             } else { secret = password }
             let result = try await engine.testDirectConnection(
                 settings: DirectSettings(profileId: profileID, email: address, senderName: sender, password: secret,
@@ -607,10 +634,14 @@ struct AddAccountSheet: View {
         guard oauth || validEmail(address) else { return }
         report = nil
         run { engine in
+            try validateServers()
             if let account {
-                _ = try await engine.updateAccount(input: UpdateAccountInput(id: account.id, displayName: name, senderName: sender,
+                let input = UpdateAccountInput(id: account.id, displayName: name, senderName: sender,
                     proxyId: proxyID, signatureHtml: signature, imap: profileID == "custom" ? imap : nil,
-                    smtp: profileID == "custom" ? smtp : nil, colorHex: colorHex), newSecret: password.isEmpty ? nil : password)
+                    smtp: profileID == "custom" ? smtp : nil, colorHex: colorHex)
+                _ = try await withAccountVerification(expected: account) { session in
+                    try await engine.updateAccount(input: input, newSecret: password.isEmpty ? nil : password, session: session)
+                }
             } else {
                 if let existing = store.accounts.first(where: { $0.email.caseInsensitiveCompare(address) == .orderedSame }) {
                     load(existing)
@@ -649,6 +680,9 @@ struct AddAccountSheet: View {
             guard let refresh = tokens.refreshToken else { throw AppError("Google 未返回刷新令牌，请重新授权。") }
             let gmail = try engine.gmail(proxy: route, accessToken: tokens.accessToken)
             let address = try await gmail.email()
+            if let suggested, suggested.email.caseInsensitiveCompare(address) != .orderedSame {
+                throw AppError("请选择同步配置中的 Google 邮箱。")
+            }
             try Task.checkCancellation()
             if let account {
                 guard address.caseInsensitiveCompare(account.email) == .orderedSame else { throw AppError("授权的 Google 邮箱与当前账户不同") }

@@ -5,7 +5,7 @@ import Synchronization
 final class NetworkMonitor {
     private let monitor = NWPathMonitor()
 
-    init(engine: SimpleMailEngine) {
+    init(engine: SimpleMailEngine, sync: AccountSync) {
         let lastRoute = Mutex<[String]?>(nil)
         monitor.pathUpdateHandler = { path in
             // Wi-Fi/cellular handoffs and VPN reconnects keep the path satisfied but strand open
@@ -15,7 +15,10 @@ final class NetworkMonitor {
                 defer { previous = route }
                 return route != nil && route != previous
             }
-            if changed { try? engine.onNetworkOnline() }
+            if changed {
+                try? engine.onNetworkOnline()
+                Task { @MainActor in sync.request() }
+            }
         }
         monitor.start(queue: DispatchQueue(label: "dev.wangjx.SimpleMail.network"))
     }

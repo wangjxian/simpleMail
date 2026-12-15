@@ -96,7 +96,7 @@ pub trait SystemProxyResolver: Send + Sync {
     fn resolve(&self, url: String) -> Result<ProxyOptions, MailError>;
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, uniffi::Record)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub host: String,
@@ -118,11 +118,28 @@ impl From<Endpoint> for core::Endpoint {
     }
 }
 
+#[uniffi::export]
+pub fn valid_mail_server(host: String, port: u16) -> bool {
+    simplemail_proto::transport::valid_mail_server(&host, port)
+}
+
+impl From<core::Endpoint> for Endpoint {
+    fn from(value: core::Endpoint) -> Self {
+        Self {
+            host: value.host,
+            port: value.port,
+            starttls: matches!(value.tls, core::TlsMode::StartTls),
+        }
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct ProviderProfile {
     pub id: String,
     pub name: String,
     pub credential_hint: String,
+    pub imap: Endpoint,
+    pub smtp: Endpoint,
 }
 
 #[uniffi::export]
@@ -133,6 +150,8 @@ pub async fn provider_profiles() -> Vec<ProviderProfile> {
             id: p.id.into(),
             name: p.name.into(),
             credential_hint: p.credential_hint.into(),
+            imap: p.imap().into(),
+            smtp: p.smtp().into(),
         })
         .collect()
 }
@@ -145,6 +164,23 @@ pub struct DirectSettings {
     pub password: String,
     pub imap: Option<Endpoint>,
     pub smtp: Option<Endpoint>,
+}
+
+fn validate_servers(
+    profile: &str,
+    imap: Option<&Endpoint>,
+    smtp: Option<&Endpoint>,
+) -> Result<(), MailError> {
+    if profile == "custom" {
+        if [imap, smtp].into_iter().any(|server| {
+            !server.is_some_and(|s| simplemail_proto::transport::valid_mail_server(&s.host, s.port))
+        }) {
+            return Err(failure("Invalid mail server host or port"));
+        }
+    } else if imap.is_some() || smtp.is_some() || profiles::find(profile).is_none() {
+        return Err(failure("Invalid preset mail server configuration"));
+    }
+    Ok(())
 }
 
 #[derive(uniffi::Record)]
@@ -257,6 +293,11 @@ impl SimpleMailEngine {
     ) -> Result<(DirectConfig, Arc<AccountBudget>), MailError> {
         let mut config;
         let limit;
+        validate_servers(
+            &settings.profile_id,
+            settings.imap.as_ref(),
+            settings.smtp.as_ref(),
+        )?;
         if settings.profile_id == "custom" {
             config = DirectConfig {
                 imap_login: settings.email.clone(),

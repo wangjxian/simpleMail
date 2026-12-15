@@ -3,8 +3,14 @@ name = "simplemail-core"
 version = "0.1.0"
 edition.workspace = true
 
-[dependencies]
+# Bundled SQLite uses statfs for locking, outside Apple's approved disk-space reasons.
+[target.'cfg(target_os = "ios")'.dependencies]
 rusqlite.workspace = true
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled"] }
+
+[dependencies]
 jieba-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

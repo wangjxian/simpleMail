@@ -6,6 +6,8 @@ struct AccountsSettingsView: View {
     @State private var adding = false
     @State private var editing: FfiAccount?
     @State private var removing: FfiAccount?
+    @State private var syncing = false
+    @State private var pending: SyncedAccount?
     @State private var backingUp = false
 
     var body: some View {
@@ -19,6 +21,7 @@ struct AccountsSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("iCloud 同步") { syncing = true }.disabled(store.engine == nil)
                 Button("账号备份") { backingUp = true }.disabled(store.engine == nil)
                 Button {
                     editing = nil
@@ -61,6 +64,15 @@ struct AccountsSettingsView: View {
         }
         .background(MailTheme.Colors.surfaceCanvas)
         .sheet(isPresented: $adding) { AddAccountSheet(account: editing) }
+        .sheet(isPresented: $syncing) {
+            VStack {
+                AccountSyncView(sync: store.accountSync) { pending = $0 }
+                Button("完成") { syncing = false }.padding()
+            }
+            .frame(width: 530, height: 520)
+            .onChange(of: store.accountSync.verified) { _, verified in if !verified { pending = nil } }
+            .sheet(item: $pending) { AddAccountSheet(account: nil, suggested: $0) }
+        }
         .sheet(isPresented: $backingUp) {
             if let engine = store.engine {
                 AccountBackupView(engine: engine, canExport: !store.accounts.isEmpty) { store.refresh() }
@@ -80,7 +92,7 @@ struct AccountsSettingsView: View {
                 }
             }
         } message: {
-            Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。")
+            Text("此邮箱的本机缓存、草稿及等待发送的邮件会被删除。启用配置同步后，云端配置也会移除，其他设备的本机邮件将保留。")
         }
     }
 
@@ -162,7 +174,7 @@ struct AccountsSettingsView: View {
                     HoverIconButton(label: "立即同步", systemImage: "arrow.clockwise") {
                         store.perform { try await store.engine?.syncAccount(accountId: account.id) }
                     }
-                    .disabled(account.syncPaused)
+                    .disabled(account.syncPaused || store.statuses[account.id] == .syncing)
 
                     HoverIconButton(label: "编辑账户", systemImage: "pencil") {
                         editing = account
@@ -173,6 +185,18 @@ struct AccountsSettingsView: View {
                         removing = account
                     }
                 }
+            }
+
+            if let pending = store.pendingSync[account.id] {
+                HStack {
+                    Text("\(pending.count) 项待同步" + (pending.reason.map { " · \($0)" } ?? ""))
+                        .foregroundStyle(pending.reason == nil ? Color.secondary : MailTheme.Colors.warning)
+                    Spacer()
+                    if pending.reason != nil && !account.syncPaused {
+                        Button("立即重试") { store.retryPending(account) }
+                    }
+                }
+                .font(.caption)
             }
 
             if let error = store.accountErrors[account.id] {
@@ -211,7 +235,11 @@ struct AccountsSettingsView: View {
         case .syncing: return ("同步中", MailTheme.Colors.accent)
         case .backingOff: return ("正在重试", MailTheme.Colors.warning)
         case .authRequired: return ("需要授权", MailTheme.Colors.warning)
-        default: return ("待命", MailTheme.Colors.success)
+        default:
+            if let pending = store.pendingSync[account.id] {
+                return pending.reason == nil ? ("待同步", .secondary) : ("写回失败", MailTheme.Colors.warning)
+            }
+            return ("待命", MailTheme.Colors.success)
         }
     }
 }

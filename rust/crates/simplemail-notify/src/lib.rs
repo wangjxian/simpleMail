@@ -5,28 +5,22 @@ use simplemail_core::{
     provider::MailEvent,
     store::{MailStore, StoreResult},
 };
-use simplemail_proto::transport::Proxy;
 use tokio::{sync::broadcast, task::JoinSet};
 
-mod bark;
-pub use bark::{
-    BarkAlgorithm, BarkClient, BarkError, BarkPayload, BarkSecrets, decrypt_payload, send_test_push,
-};
+mod relay;
+pub use relay::{PushChannel, Relay};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct NotificationSettings {
+    #[serde(skip)]
+    pub push: Option<PushChannel>,
     pub system_enabled: bool,
-    pub bark_enabled: bool,
     pub enabled_accounts: Option<Vec<String>>,
     pub only_focused: bool,
     pub dnd_enabled: bool,
     pub dnd_start_minute: u16,
     pub dnd_end_minute: u16,
-    pub bark_server_url: String,
-    pub bark_algorithm: BarkAlgorithm,
-    pub bark_include_snippet: bool,
-    pub bark_proxy: Proxy,
 }
 
 impl NotificationSettings {
@@ -67,11 +61,11 @@ pub trait SystemNotificationSink: Send + Sync {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DeliveryReport {
+    pub relay_accepted: usize,
+    pub relay_unconfirmed: usize,
     pub claimed: usize,
     pub system_delivered: usize,
     pub system_failed: usize,
-    pub bark_delivered: usize,
-    pub bark_failed: usize,
 }
 
 #[derive(Clone)]
@@ -90,13 +84,17 @@ impl NotificationDispatcher {
         account_id: &str,
         message_ids: &[i64],
         settings: &NotificationSettings,
-        secrets: Option<&BarkSecrets>,
         now_local_minute: u16,
     ) -> StoreResult<DeliveryReport> {
         let mut report = DeliveryReport::default();
-        if !(settings.system_enabled || settings.bark_enabled)
-            || !settings.allows(account_id, now_local_minute)
-        {
+        let channel = settings
+            .push
+            .as_ref()
+            .filter(|p| p.account_id == account_id);
+        // Only the receiving phone suppresses local alerts for the paired mailbox.
+        let system = settings.system_enabled && !channel.is_some_and(|p| p.receiving);
+        let relay = channel.and_then(|p| p.relay.as_ref());
+        if !(system || relay.is_some()) || !settings.allows(account_id, now_local_minute) {
             return Ok(report);
         }
         let Some(account) = store.account(account_id)? else {
@@ -107,14 +105,6 @@ impl NotificationDispatcher {
         } else {
             &account.display_name
         };
-        let bark = if settings.bark_enabled {
-            secrets.and_then(|secrets| {
-                Some((BarkClient::new(settings).ok()?, Arc::new(secrets.clone())))
-            })
-        } else {
-            None
-        };
-        let mut pushes = JoinSet::new();
         for &id in message_ids {
             let Some(message) = store.message(id)? else {
                 continue;
@@ -129,13 +119,13 @@ impl NotificationDispatcher {
             } else {
                 message.from_name
             };
-            if settings.system_enabled {
+            if system {
                 let notification = SystemNotification {
                     account_id: account_id.into(),
                     message_id: id,
                     is_outbox_failure: false,
-                    title: sender.clone(),
-                    body: message.subject.clone(),
+                    title: sender,
+                    body: message.subject,
                     group: group.clone(),
                 };
                 if self.system.notify(notification).is_ok() {
@@ -144,28 +134,12 @@ impl NotificationDispatcher {
                     report.system_failed += 1;
                 }
             }
-            if let Some((client, secrets)) = &bark {
-                let body = if settings.bark_include_snippet && !message.snippet.is_empty() {
-                    message.snippet
+            if let Some(relay) = relay {
+                if relay.forward(store, &account, id).await {
+                    report.relay_accepted += 1;
                 } else {
-                    message.subject
-                };
-                let payload = BarkPayload {
-                    title: sender,
-                    body,
-                    group: group.clone(),
-                };
-                let (client, secrets) = (client.clone(), secrets.clone());
-                pushes.spawn(async move { client.push(&secrets, &payload).await });
-            } else if settings.bark_enabled {
-                report.bark_failed += 1;
-            }
-        }
-        while let Some(result) = pushes.join_next().await {
-            if matches!(result, Ok(Ok(()))) {
-                report.bark_delivered += 1;
-            } else {
-                report.bark_failed += 1;
+                    report.relay_unconfirmed += 1;
+                }
             }
         }
         Ok(report)
@@ -199,36 +173,22 @@ impl NotificationDispatcher {
         store: MailStore,
         mut events: broadcast::Receiver<MailEvent>,
         settings: NotificationSettings,
-        bark_secrets: Option<BarkSecrets>,
         local_minute: impl Fn() -> u16,
     ) -> StoreResult<()> {
         let mut batches = JoinSet::new();
         let settings = Arc::new(settings);
-        let secrets = bark_secrets.map(Arc::new);
         let deliver = |account_id: String, message_ids: Vec<i64>| {
-            let (dispatcher, store, settings, secrets) = (
-                self.clone(),
-                store.clone(),
-                settings.clone(),
-                secrets.clone(),
-            );
+            let (dispatcher, store, settings) = (self.clone(), store.clone(), settings.clone());
             let minute = local_minute();
             async move {
                 dispatcher
-                    .handle_new_messages(
-                        &store,
-                        &account_id,
-                        &message_ids,
-                        &settings,
-                        secrets.as_deref(),
-                        minute,
-                    )
+                    .handle_new_messages(&store, &account_id, &message_ids, &settings, minute)
                     .await
             }
         };
         let log_failure = |batch: Result<StoreResult<DeliveryReport>, tokio::task::JoinError>| {
-            if let Err(error) = batch.map_err(Into::into).and_then(|result| result) {
-                eprintln!("Notification batch failed: {error}");
+            if batch.map_err(Into::into).and_then(|result| result).is_err() {
+                eprintln!("Notification batch failed");
             }
         };
         loop {
@@ -254,7 +214,7 @@ impl NotificationDispatcher {
                                     batches.spawn(deliver(account, ids));
                                 }
                             }
-                            Err(error) => eprintln!("Could not rescan unread notifications: {error}"),
+                            Err(_) => eprintln!("Could not rescan unread notifications"),
                         }
                     }
                     Ok(_) => {}

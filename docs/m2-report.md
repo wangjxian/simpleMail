@@ -79,14 +79,14 @@
 - **需人工真机 / 真实账号手测项**：
   - 在 macOS App 写信区连续打字编辑草稿 2–3 分钟，在网页版 Gmail / QQ / 163 草稿箱观察远端更新频率不超过每分钟 1 次，且关闭写信页后最终内容落盘。
 
-### 验收 #6：IMAP 新邮件到达后 10 秒内触发系统通知和 Bark 推送，Gmail 在轮询间隔 + 10 秒内；重启 App 不重复推送；首次添加账户不推送历史邮件
+### 验收 #6：IMAP 新邮件到达后 10 秒内触发系统通知，Gmail 在轮询间隔 + 10 秒内；重启 App 不重复推送；首次添加账户不推送历史邮件
 - **本地自动验证结果（PASS）**：
-  - **GreenMail 实容器回归**：`greenmail_m23_idle_notifies_after_initial_sync_without_plaintext_bark` 验证首次同步导入历史邮件触发 **0 条**通知；完成后由另一连接追加新邮件，IMAP `IDLE` + `NotificationDispatcher` 在 **< 10 秒**内同时触发 `SystemNotificationSink` 与本地 Bark Mock 服务端，且抓包断言 HTTP 报文中不含明文主题/发件人（使用 AES-256-CBC 加密并独立验明与 OpenSSL/Bark 官方向量一致）。
-  - `simplemail-proto`（Gmail Mock）：`gmail_poll_notifies_new_unread_mail_after_silent_200_message_import` 验证 200 封历史导入 **0 通知**，随后 `history.list` 轮询到达新邮件后在轮询间隔 + < 1 秒内触发系统通知与加密 Bark。
+  - **GreenMail 实容器回归**：`greenmail_m23_idle_notifies_after_initial_sync` 验证首次同步导入历史邮件触发 **0 条**通知；完成后由另一连接追加新邮件，IMAP `IDLE` + `NotificationDispatcher` 在 **< 10 秒**内触发 `SystemNotificationSink`。
+  - `simplemail-proto`（Gmail Mock）：`gmail_poll_notifies_new_unread_mail_after_silent_200_message_import` 验证 200 封历史导入 **0 通知**，随后 `history.list` 轮询到达新邮件后在轮询间隔 + < 1 秒内触发系统通知。
   - `simplemail-notify`：`filters_and_atomic_claim_prevent_initial_flood_and_restart_duplicates` 验证 `messages.notified_at` 原子抢占在重启数据库并重放事件后 **0 重复推送**，并覆盖跨午夜免打扰时段、屏蔽发件人、按账户开关与仅重点过滤；`listener_rescans_after_lag_and_survives_a_failed_batch` 覆盖监听容错与滞后补扫。
 - **需人工真机 / 真实账号手测项**：
-  - 使用 Personal Team 签名运行 `SimpleMail.app`，授权 macOS 系统通知权限，配置真实自建 Bark Server URL / Device Key / 加密密钥并测试「发送测试推送」。
-  - 首次添加真实 IMAP（QQ/163/iCloud）和 Gmail 账户，确认历史邮件不刷屏通知；再向其发测试信，确认 IMAP 10 秒内、Gmail 轮询间隔 + 10 秒内收到 macOS 通知和 iPhone Bark 加密推送；点击 macOS 通知确认拉起并定位邮件；重启 App 确认不重复推送。
+  - 使用 Personal Team 签名运行 `SimpleMail.app`，授权 macOS 系统通知权限。
+  - 首次添加真实 IMAP（QQ/163/iCloud）和 Gmail 账户，确认历史邮件不刷屏通知；再向其发测试信，确认 IMAP 10 秒内、Gmail 轮询间隔 + 10 秒内收到 macOS 通知；点击 macOS 通知确认拉起并定位邮件；重启 App 确认不重复推送。
 
 ---
 
@@ -94,7 +94,7 @@
 
 本机签名、钥匙串跨重编、沙箱附件隔离、`SIGKILL` Recall 恢复与 `WKWebView` CSP/CID/译文切换已完成真机实测（见 [m2-macos-real-device-verification.md](m2-macos-real-device-verification.md)）；下列依赖解锁前台 GUI、系统语言包下载或真实外部账号/手机的项留待人工走查：
 
-1. **真实服务商收发冒烟（§2.5）**：QQ、163（含 RFC 2971 `ID`）、iCloud（SMTP 587 STARTTLS）、Gmail（OAuth2 `ASWebAuthenticationSession` + SOCKS5 代理 + 第 7 天 refresh token 续签验证）的文件夹同步、移动、删除、草稿与发信，以及真实自建 Bark 推到 iPhone 实机接收。
+1. **真实服务商收发冒烟（§2.5）**：QQ、163（含 RFC 2971 `ID`）、iCloud（SMTP 587 STARTTLS）、Gmail（OAuth2 `ASWebAuthenticationSession` + SOCKS5 代理 + 第 7 天 refresh token 续签验证）的文件夹同步、移动、删除、草稿与发信。
 2. **Apple 端侧翻译语言包下载（`.installed` 分支）**：在「设置 → 翻译」选择 Apple 本地引擎点击「测试翻译」，确认系统 `.translationTask` 弹出语言包下载面板，安装后阅读区端侧离线翻译与断网切原文正常。
 3. **解锁前台的 macOS 桌面交互细节**（本次自动化实测期间本机锁屏 `CGSSessionScreenIsLocked=1`）：
    - 关闭主窗口退入菜单栏图标常驻、最小化后点击菜单栏还原不重复开窗；

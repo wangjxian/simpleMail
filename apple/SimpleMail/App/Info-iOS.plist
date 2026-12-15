@@ -2,6 +2,28 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER).compose</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>mailto</string>
+                <string>simplemail</string>
+            </array>
+        </dict>
+    </array>
+    <key>SMPushEnvironment</key>
+    <string>$(SM_PUSH_ENVIRONMENT)</string>
+    <key>SMCloudSigning</key>
+    <string>$(CODE_SIGNING_ALLOWED)</string>
+    <key>SMCloudContainer</key>
+    <string>$(SM_CLOUD_CONTAINER)</string>
+    <key>SMCloudKeychainGroup</key>
+    <string>$(SM_CLOUD_GROUP)</string>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>dev.wangjx.SimpleMail.ios.refresh</string>

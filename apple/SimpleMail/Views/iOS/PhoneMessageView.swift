@@ -172,10 +172,10 @@ private struct PhoneMessageView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingHeaders, onDismiss: { copiedAddress = nil }) {
+        .sheet(isPresented: $showingHeaders, onDismiss: { copiedAddress = nil; mailbox.presentingMessagePanel = false }) {
             if let detail { headers(detail) }
         }
-        .sheet(isPresented: $showingAttachments) {
+        .sheet(isPresented: $showingAttachments, onDismiss: { mailbox.presentingMessagePanel = false }) {
             if let detail {
                 PhoneAttachmentSheet(engine: engine, accountID: message.accountId, attachments: detail.attachments)
             }
@@ -251,7 +251,7 @@ private struct PhoneMessageView: View {
         let sender = summary.fromName.isEmpty ? summary.fromAddr : summary.fromName
         let large = dynamicType.isAccessibilitySize
         let shape = RoundedRectangle(cornerRadius: MailTheme.Radius.lg, style: .continuous)
-        return Button { showingHeaders = true } label: {
+        return Button { mailbox.presentingMessagePanel = true; showingHeaders = true } label: {
             HStack(alignment: .top, spacing: MailTheme.Spacing.md) {
                 if !large {
                     SenderAvatar(name: sender, email: summary.fromAddr, size: 40)
@@ -316,7 +316,7 @@ private struct PhoneMessageView: View {
     private func readingLinks(_ detail: FfiMessageDetail) -> some View {
         translationButton
         if !detail.attachments.isEmpty {
-            Button("附件 \(detail.attachments.count)", systemImage: "paperclip") { showingAttachments = true }
+            Button("附件 \(detail.attachments.count)", systemImage: "paperclip") { mailbox.presentingMessagePanel = true; showingAttachments = true }
                 .frame(minHeight: 44)
         }
         if detail.hasRemoteImages && (!showRemoteImages || remoteFailed) {

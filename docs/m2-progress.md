@@ -11,7 +11,7 @@
 | :--- | :--- | :--- | :--- |
 | **M2.1** | 存储与同步底座（Schema v1、离线队列 #1、IMAP IDLE/增量同步、Gmail 200 初始化 + `historyId`） | 已完成 | `65be835` |
 | **M2.2** | `simplemail-mime` 安全净化（编码修复、`ammonia`、追踪检测、`lol_html` 分块）+ 按需附件下载与缓存 | 已完成 | `82d410f` |
-| **M2.3** | 按需翻译（Apple/DeepL/LLM、离线缓存 #3、提示注入安全 #4）、草稿 60s 节流 #5、发件箱/Recall #2、系统通知 + Bark #6 | 已完成 | `134875a` |
+| **M2.3** | 按需翻译（Apple/DeepL/LLM、离线缓存 #3、提示注入安全 #4）、草稿 60s 节流 #5、发件箱/Recall #2、系统通知 #6 | 已完成 | `134875a` |
 | **M2.4** | `simplemail-ffi` 完整绑定 + `xtask build-apple` + macOS SwiftUI 三栏 UI / 写信 / 设置中心 / 菜单栏 / 快捷键 | 已完成 | `4e3d454` |
 
 ## 新增依赖记录
@@ -28,10 +28,6 @@
 | M2.2 | `sha2` | `0.10` / `0.10.9` | 译文 `content_hash`、CID 键与缓存路径哈希 |
 | M2.3 | `whatlang` | `0.16` / `0.16.4` | 翻译源语言自动检测 |
 | M2.3 | `uuid`（`v4`） | `1` / `1.29.3` | 唯一 RFC 5322 Message-ID 生成 |
-| M2.3 | `aes` | `0.8` / `0.8.4` | Bark 加密推送 AES 块密码 |
-| M2.3 | `cbc`（`alloc`） | `0.1` / `0.1.2` | Bark AES-128/256-CBC PKCS7 加密 |
-| M2.3 | `aes-gcm` | `0.10` / `0.10.3` | Bark AES-128/256-GCM 认证加密 |
-| M2.3 | `rand` | `0.8` / `0.8.8` | Bark 高熵随机 IV 生成 |
 | M2.4 | （无新增 crate） | `Cargo.lock` 仅新增 `simplemail-ffi` 对现有锁文件 crate（含 `async-trait`）的依赖边 | UniFFI 0.33 异步外部回调接口与全功能 FFI 接线 |
 
 ## 架构说明与偏差记录

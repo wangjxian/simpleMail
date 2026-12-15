@@ -63,7 +63,12 @@ enum KeychainStore {
 
 final class KeychainSecretStore: SecretStore {
     func getSecret(key: String) throws -> String? {
-        do { return try KeychainStore.get(key) }
+        do {
+            let value = try KeychainStore.get(key)
+            // The Rust relay reads only a subset of the stored configuration.
+            if key == PushConfiguration.storageKey, let value, PushConfiguration.decode(value) == nil { return nil }
+            return value
+        }
         catch { throw MailError.Failed(message: error.localizedDescription) }
     }
 

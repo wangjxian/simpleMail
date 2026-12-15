@@ -257,42 +257,42 @@ async fn lifecycle_persists_settings_and_sweeps_orphan_outbox() {
 }
 
 #[tokio::test]
-async fn bark_standard_mode_accepts_an_https_server_and_device_key_only() {
+async fn legacy_notification_preferences_survive_reopen_and_resave() {
     let bridge = Bridge::default();
     let fixture = Fixture::new();
     let engine = fixture.open(&bridge).await;
-    bridge
-        .set_secret(
-            "notification:bark:device_key".into(),
-            "fixture-device".into(),
-        )
-        .unwrap();
-    let mut settings = FfiNotificationSettings {
-        bark_enabled: true,
-        bark_algorithm: "none".into(),
-        bark_server_url: "https://bark.example.test/push".into(),
-        ..Default::default()
-    };
-    engine.save_notification_settings(settings.clone()).unwrap();
-
+    let current = serde_json::json!({
+        "system_enabled": false, "enabled_accounts": ["local"], "dnd_enabled": true,
+        "dnd_start_minute": 1380, "dnd_end_minute": 360
+    });
+    let mut legacy = current.clone();
+    legacy["bark_enabled"] = true.into();
+    legacy["bark_algorithm"] = "retired".into();
+    legacy["bark_proxy_id"] = "removed".into();
+    let store = &engine.state().unwrap().store;
+    store.set_setting("notifications", &legacy).unwrap();
+    engine.shutdown().await;
+    let engine = fixture.open(&bridge).await;
     let state = engine.state().unwrap();
     let config = state.notification_config(&engine).unwrap();
-    assert!(config.bark_enabled);
+    assert!(!config.system_enabled && config.push.is_none());
+    assert!(config.in_do_not_disturb(0));
     assert_eq!(
-        config.bark_algorithm,
-        simplemail_notify::BarkAlgorithm::None
-    );
-    let secrets = state.bark_secrets(config.bark_algorithm).unwrap();
-    assert_eq!(secrets.device_key, "fixture-device");
-    assert!(secrets.encryption_key.is_empty());
-    assert!(
         state
-            .bark_secrets(simplemail_notify::BarkAlgorithm::Aes256Cbc)
-            .is_err()
+            .store
+            .setting::<serde_json::Value>("notifications")
+            .unwrap(),
+        Some(legacy)
     );
-
-    settings.bark_server_url = "http://bark.example.test/push".into();
-    assert!(engine.save_notification_settings(settings).is_err());
+    let settings = engine.get_notification_settings().unwrap();
+    engine.save_notification_settings(settings).unwrap();
+    assert_eq!(
+        state
+            .store
+            .setting::<serde_json::Value>("notifications")
+            .unwrap(),
+        Some(current)
+    );
     engine.shutdown().await;
 }
 
@@ -496,6 +496,29 @@ async fn inbox_is_protected_and_subjects_preserve_literal_markup() {
         .unwrap();
     assert_eq!(rows[0].id, id);
     assert_eq!(rows[0].subject, subject);
+    let trash = store
+        .upsert_folder(
+            &account.id,
+            &RemoteFolder {
+                remote_name: "Trash".into(),
+                display_name: "Trash".into(),
+                role: Some(FolderRole::Trash),
+                delimiter: None,
+            },
+        )
+        .unwrap();
+    let mut stale = FfiFolder::from(store.folder(trash).unwrap().unwrap());
+    stale.account_id = "other".into();
+    assert!(
+        matches!(engine.preview_empty_folder(stale).await, Err(MailError::Failed { message }) if message.contains("文件夹已变更"))
+    );
+    engine.set_messages_starred(vec![id], true).unwrap();
+    let pending = engine.pending_sync().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].account_id, account.id);
+    assert_eq!(pending[0].count, 1);
+    assert!(pending[0].reason.is_none());
+    assert!(engine.retry_pending(account.id).is_err());
     engine.shutdown().await;
 }
 
@@ -580,19 +603,19 @@ async fn account_colors_are_validated_assigned_and_persisted() {
         sender_name: String::new(),
         proxy_id: None,
         signature_html: String::new(),
-        imap: None,
-        smtp: None,
+        imap: added[0].imap.clone(),
+        smtp: added[0].smtp.clone(),
         color_hex,
     };
     for invalid in invalid_colors {
         assert!(matches!(
-            engine.update_account(update(Some(invalid.into())), None).await,
+            engine.update_account(update(Some(invalid.into())), None, None).await,
             Err(MailError::Failed { message }) if message == "Account color must use #RRGGBB"
         ));
     }
     assert_eq!(
         engine
-            .update_account(update(None), None)
+            .update_account(update(None), None, None)
             .await
             .unwrap()
             .color_hex,
@@ -600,7 +623,7 @@ async fn account_colors_are_validated_assigned_and_persisted() {
     );
     assert_eq!(
         engine
-            .update_account(update(Some("#ab123f".into())), None)
+            .update_account(update(Some("#ab123f".into())), None, None)
             .await
             .unwrap()
             .color_hex,
@@ -660,6 +683,7 @@ async fn legacy_account_color_is_stable_without_rewriting_the_database() {
                     color_hex: None,
                 },
                 Some("fixture-key".into()),
+                None,
             )
             .await
             .unwrap();
@@ -987,4 +1011,370 @@ async fn thread_member_ids_are_scoped_by_account_and_mailbox() {
         assert!(!summary.is_read && summary.is_starred);
     }
     engine.shutdown().await;
+}
+
+fn edit_fixture() -> core::store::Account {
+    core::store::Account {
+        id: "edit".into(),
+        email: "edit@example.test".into(),
+        display_name: "current".into(),
+        provider_id: "qq".into(),
+        transport: "imap_smtp".into(),
+        keychain_ref: "fixture:current".into(),
+        sync_paused: true,
+        ..Default::default()
+    }
+}
+
+fn pending_edit() -> UpdateAccountInput {
+    UpdateAccountInput {
+        id: "edit".into(),
+        display_name: "queued".into(),
+        sender_name: String::new(),
+        signature_html: String::new(),
+        proxy_id: None,
+        imap: None,
+        smtp: None,
+        color_hex: None,
+    }
+}
+
+#[tokio::test]
+async fn queued_account_edits_recheck_cancellation_and_snapshot_after_waiting() {
+    for (stale, cancel) in [(true, true), (false, true), (true, false)] {
+        let fixture = Fixture::new();
+        let bridge = Bridge::default();
+        let winner = edit_fixture();
+        let mut initial = winner.clone();
+        if stale {
+            initial.imap_host = Some("legacy.invalid".into());
+            initial.display_name = "earlier".into();
+            initial.keychain_ref = "fixture:old".into();
+        }
+        bridge
+            .set_secret(initial.keychain_ref.clone(), "initial".into())
+            .unwrap();
+        core::store::MailStore::open(fixture.0.join("mail.db"))
+            .unwrap()
+            .insert_account(&initial)
+            .unwrap();
+        let engine = fixture.open(&bridge).await;
+        let original;
+        {
+            let state = engine.state().unwrap();
+            let held = state.changes.lock().await;
+            let token = || Arc::new(ConfigSyncSession::editing(initial.clone().into()));
+            let mac = token();
+            let phone = token();
+            let labels = token();
+            let mut save = std::pin::pin!(engine.update_account(
+                pending_edit(),
+                Some("mac".into()),
+                Some(mac.clone())
+            ));
+            let mut renew = std::pin::pin!(engine.reauthorize_direct_account(
+                initial.id.clone(),
+                "phone".into(),
+                Some(phone.clone())
+            ));
+            let mut rename =
+                std::pin::pin!(engine.update_account(pending_edit(), None, Some(labels.clone())));
+            // Poll each once to park it behind the writer without relying on a timer.
+            tokio::select! {
+                biased;
+                _ = &mut save => panic!("save skipped the queue"),
+                _ = &mut renew => panic!("renew skipped the queue"),
+                _ = &mut rename => panic!("rename skipped the queue"),
+                _ = std::future::ready(()) => {}
+            }
+            if stale {
+                bridge
+                    .set_secret(winner.keychain_ref.clone(), "committed".into())
+                    .unwrap();
+                state.store.update_account(&winner).unwrap();
+                bridge.delete_secret(initial.keychain_ref.clone()).unwrap();
+            }
+            original = bridge.0.lock().unwrap().clone();
+            if cancel {
+                mac.invalidate();
+                phone.invalidate();
+                labels.invalidate();
+            }
+            drop(held);
+            assert!(save.await.is_err());
+            assert!(renew.await.is_err());
+            assert!(rename.await.is_err());
+            if stale {
+                assert!(
+                    engine
+                        .update_account(pending_edit(), None, Some(token()))
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        engine.shutdown().await;
+        drop(engine);
+        let reopened = fixture.open(&bridge).await;
+        assert!(reopened.state().unwrap().account(&winner.id).unwrap() == winner);
+        assert!(*bridge.0.lock().unwrap() == original);
+        reopened.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn account_edit_invalidated_during_staging_rolls_back_only_its_own_write() {
+    struct Invalidate(Bridge, Arc<ConfigSyncSession>);
+    impl SecretStore for Invalidate {
+        fn get_secret(&self, key: String) -> Result<Option<String>, MailError> {
+            self.0.get_secret(key)
+        }
+        fn set_secret(&self, key: String, value: String) -> Result<(), MailError> {
+            self.0.set_secret(key, value)?;
+            self.1.invalidate();
+            Ok(())
+        }
+        fn delete_secret(&self, key: String) -> Result<(), MailError> {
+            self.0.delete_secret(key)
+        }
+    }
+    for phone in [false, true] {
+        let fixture = Fixture::new();
+        let bridge = Bridge::default();
+        let row = edit_fixture();
+        core::store::MailStore::open(fixture.0.join("mail.db"))
+            .unwrap()
+            .insert_account(&row)
+            .unwrap();
+        bridge
+            .set_secret(row.keychain_ref.clone(), "committed".into())
+            .unwrap();
+        let original = bridge.0.lock().unwrap().clone();
+        let session = Arc::new(ConfigSyncSession::editing(row.clone().into()));
+        let engine = fixture
+            .open_with_secrets(
+                &bridge,
+                Box::new(Invalidate(bridge.clone(), session.clone())),
+            )
+            .await;
+        let failed = if phone {
+            engine
+                .reauthorize_direct_account(row.id.clone(), "queued".into(), Some(session))
+                .await
+                .is_err()
+        } else {
+            engine
+                .update_account(pending_edit(), Some("queued".into()), Some(session))
+                .await
+                .is_err()
+        };
+        assert!(failed);
+        engine.shutdown().await;
+        drop(engine);
+        let reopened = fixture.open(&bridge).await;
+        assert!(reopened.state().unwrap().account(&row.id).unwrap() == row);
+        assert!(*bridge.0.lock().unwrap() == original);
+        reopened.shutdown().await;
+    }
+}
+
+#[test]
+fn account_edit_commit_rechecks_the_persisted_row_and_keeps_worker_progress() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("mail.db");
+    let store = core::store::MailStore::open(&path).unwrap();
+    let prior = edit_fixture();
+    store.insert_account(&prior).unwrap();
+    let mut edit = prior.clone();
+    edit.display_name = "accepted".into();
+    let mut current = prior.clone();
+    current.initial_sync_done_at = Some(42);
+    store.update_account(&current).unwrap();
+    store
+        .commit_account_edit(&prior, &mut edit, || Ok(()))
+        .unwrap();
+    assert!(edit.initial_sync_done_at == Some(42));
+    let mut stale = prior.clone();
+    assert!(
+        store
+            .commit_account_edit(&prior, &mut stale, || Ok(()))
+            .is_err()
+    );
+    assert!(
+        store
+            .commit_account_edit(&edit, &mut stale, || Err::<(), _>("cancelled".into()))
+            .is_err()
+    );
+    drop(store);
+    let reopened = core::store::MailStore::open(&path).unwrap();
+    assert!(reopened.account(&edit.id).unwrap().unwrap() == edit);
+}
+
+#[tokio::test]
+async fn push_is_opt_in_and_device_role_never_loads_sender_credentials() {
+    let fixture = Fixture::new();
+    let bridge = Bridge::default();
+    let engine = fixture.open(&bridge).await;
+    let state = engine.state().unwrap();
+    let account = core::store::Account {
+        id: "local".into(),
+        email: "box@example.test".into(),
+        provider_id: "qq".into(),
+        transport: "imap_smtp".into(),
+        keychain_ref: "unused".into(),
+        ..Default::default()
+    };
+    state.store.insert_account(&account).unwrap();
+    let configured = || state.notification_config(&engine).unwrap().push;
+    assert!(configured().is_none());
+    let id = Some(account.id.clone());
+    let namespace = "a".repeat(64);
+    let config = serde_json::json!({"server":"https://example.invalid", "credential":"b".repeat(64),
+        "namespace":namespace, "owner":account.push_key(&namespace), "localID":account.id, "forwarding":true});
+    let key = "notification:push:v1";
+    bridge.set_secret(key.into(), config.to_string()).unwrap();
+    assert!(engine.set_push_channel(id.clone(), true, true).is_err());
+    for (receiving, forwarding) in [(true, false), (false, false), (false, true)] {
+        engine
+            .set_push_channel(id.clone(), receiving, forwarding)
+            .unwrap();
+        let channel = configured().unwrap();
+        assert_eq!(channel.receiving, receiving);
+        assert_eq!(channel.relay.is_some_and(|r| r.valid()), forwarding);
+    }
+    let persisted: serde_json::Value = state.store.setting(key).unwrap().unwrap();
+    assert_eq!(persisted, serde_json::json!(["local", false, true]));
+    bridge.delete_secret(key.into()).unwrap();
+    assert!(configured().unwrap().relay.is_none());
+    engine.set_push_channel(None, false, false).unwrap();
+    assert!(configured().is_none());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn ordinary_edit_keeps_independent_archive_changes() {
+    let fixture = Fixture::new();
+    let bridge = Bridge::default();
+    let row = edit_fixture();
+    let path = fixture.0.join("mail.db");
+    core::store::MailStore::open(&path)
+        .unwrap()
+        .insert_account(&row)
+        .unwrap();
+    bridge
+        .set_secret(row.keychain_ref.clone(), "fixture".into())
+        .unwrap();
+    let engine = fixture.open(&bridge).await;
+    let opened = engine.list_accounts().unwrap().remove(0);
+    let session = Arc::new(ConfigSyncSession::editing(opened));
+    engine
+        .set_account_archive_mode(row.id.clone(), "disabled".into())
+        .await
+        .unwrap();
+    let saved = engine
+        .update_account(pending_edit(), None, Some(session.clone()))
+        .await
+        .unwrap();
+    session.invalidate(); // Leaving after commit must not undo it.
+    assert_eq!(saved.archive_mode, "disabled");
+    assert_eq!(saved.display_name, "queued");
+
+    // A subsequent save starts from the returned version, even if the queue advances again.
+    let mut next = pending_edit();
+    next.display_name = "second".into();
+    let token = Arc::new(ConfigSyncSession::editing(saved));
+    {
+        let state = engine.state().unwrap();
+        let held = state.changes.lock().await;
+        let mut save = std::pin::pin!(engine.update_account(next, None, Some(token)));
+        tokio::select! {
+            biased;
+            _ = &mut save => panic!("edit skipped the queue"),
+            _ = std::future::ready(()) => {}
+        }
+        engine
+            .set_account_archive_mode(row.id.clone(), "auto".into())
+            .await
+            .unwrap();
+        drop(held);
+        assert_eq!(save.await.unwrap().archive_mode, "auto");
+    }
+    engine.shutdown().await;
+    drop(engine);
+    let disk = core::store::MailStore::open(path)
+        .unwrap()
+        .account(&row.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(disk.display_name, "second");
+    assert_eq!(disk.archive_mode, "auto");
+}
+
+#[tokio::test]
+async fn ordinary_edit_rejects_old_form_and_cancelled_save_after_reopen() {
+    let fixture = Fixture::new();
+    let bridge = Bridge::default();
+    let row = edit_fixture();
+    let path = fixture.0.join("mail.db");
+    core::store::MailStore::open(&path)
+        .unwrap()
+        .insert_account(&row)
+        .unwrap();
+    bridge
+        .set_secret(row.keychain_ref.clone(), "fixture".into())
+        .unwrap();
+    let engine = fixture.open(&bridge).await;
+    let snapshot = || engine.list_accounts().unwrap().remove(0);
+    let stale = Arc::new(ConfigSyncSession::editing(snapshot()));
+    let mut first = pending_edit();
+    first.display_name = "winner".into();
+    let winner = Arc::new(ConfigSyncSession::editing(snapshot()));
+    engine
+        .update_account(first, None, Some(winner))
+        .await
+        .unwrap();
+    engine
+        .set_account_archive_mode(row.id.clone(), "disabled".into())
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .update_account(pending_edit(), None, Some(stale))
+            .await
+            .is_err()
+    );
+    let mut wrong_pause = snapshot();
+    wrong_pause.sync_paused = !wrong_pause.sync_paused;
+    let conflict = Arc::new(ConfigSyncSession::editing(wrong_pause));
+    assert!(
+        engine
+            .update_account(pending_edit(), None, Some(conflict))
+            .await
+            .is_err()
+    );
+    {
+        let state = engine.state().unwrap();
+        let held = state.changes.lock().await;
+        let cancel = Arc::new(ConfigSyncSession::editing(snapshot()));
+        let mut save =
+            std::pin::pin!(engine.update_account(pending_edit(), None, Some(cancel.clone())));
+        tokio::select! {
+            biased;
+            _ = &mut save => panic!("edit skipped the queue"),
+            _ = std::future::ready(()) => {}
+        }
+        cancel.invalidate();
+        drop(held);
+        assert!(save.await.is_err());
+    }
+    engine.shutdown().await;
+    drop(engine);
+    let disk = core::store::MailStore::open(path)
+        .unwrap()
+        .account(&row.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(disk.display_name, "winner");
+    assert_eq!(disk.archive_mode, "disabled");
+    assert_eq!(disk.sync_paused, row.sync_paused);
 }

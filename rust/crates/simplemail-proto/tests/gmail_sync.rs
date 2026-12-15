@@ -43,6 +43,7 @@ struct Data {
     expired_metadata_auth: bool,
     bad_metadata: bool,
     next_modify_error: Option<u16>,
+    deliver_during_delete: bool,
     modify_calls: usize,
     modify_requests: Vec<Value>,
     label_requests: Vec<Value>,
@@ -51,7 +52,6 @@ struct Data {
     download_calls: Vec<String>,
     draft_requests: Vec<(String, String, Option<String>)>,
     sent_raw: Option<String>,
-    bark_pushes: Vec<String>,
     search_queries: Vec<String>,
 }
 
@@ -130,7 +130,7 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
     let mut fields = first.split_whitespace();
     let method = fields.next().unwrap();
     let target = fields.next().unwrap();
-    let mut length = 0;
+    let mut length = None;
     let mut token = String::new();
     loop {
         let mut line = String::new();
@@ -139,7 +139,7 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
         }
         let (name, value) = line.split_once(':').unwrap();
         if name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse()?;
+            length = Some(value.trim().parse()?);
         }
         if name.eq_ignore_ascii_case("authorization") {
             token = value.trim().into();
@@ -148,15 +148,22 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
             assert_eq!(value.trim(), "message/rfc822");
         }
     }
-    let mut body = vec![0; length];
+    let mut body = vec![0; length.unwrap_or(0)];
     stream.read_exact(&mut body).await?;
-    let response = route(
-        &mut state.lock().unwrap(),
-        method,
-        target,
-        &token,
-        std::str::from_utf8(&body)?,
-    );
+    let response = if method == "POST"
+        && (target.ends_with("/trash") || target.ends_with("/untrash"))
+        && length != Some(0)
+    {
+        reply(411, json!({"error":"Length Required"}))
+    } else {
+        route(
+            &mut state.lock().unwrap(),
+            method,
+            target,
+            &token,
+            std::str::from_utf8(&body)?,
+        )
+    };
     stream.write_all(format!("HTTP/1.1 {} Fixture\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         response.status,response.content_type,response.body.len(),response.body).as_bytes()).await?;
     Ok(())
@@ -216,11 +223,6 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
     }
     let url = reqwest::Url::parse(&format!("http://local{target}")).unwrap();
     let query: HashMap<_, _> = url.query_pairs().collect();
-    if url.path() == "/bark/fixture-device" {
-        assert_eq!(method, "POST");
-        data.bark_pushes.push(body.into());
-        return reply(200, json!({"code":200}));
-    }
     if url.path() == "/token" {
         assert_eq!(method, "POST");
         assert!(body.contains("grant_type=refresh_token"));
@@ -526,6 +528,26 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             let (status, body) = metadata(data, path.trim_start_matches("messages/"));
             reply(status, body)
         }
+        ("POST", "messages/batchDelete") => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert!(request["ids"].as_array().unwrap().len() <= 1000);
+            if std::mem::take(&mut data.deliver_during_delete) {
+                data.messages
+                    .insert("just-arrived".into(), Labels::from(["TRASH".into()]));
+            }
+            for id in request["ids"].as_array().unwrap() {
+                let labels = data.messages.remove(id.as_str().unwrap()).unwrap();
+                assert!(labels.contains("TRASH"));
+            }
+            reply(200, json!({}))
+        }
+        ("POST", path) if path.ends_with("/trash") => {
+            let id = path.split('/').nth(1).unwrap();
+            let labels = data.messages.get_mut(id).unwrap();
+            labels.remove("INBOX");
+            labels.insert("TRASH".into());
+            reply(200, json!({"id":id,"labelIds":labels}))
+        }
         ("POST", path) if path.ends_with("/untrash") => {
             let id = path.split('/').nth(1).unwrap();
             let Some(labels) = data.messages.get_mut(id) else {
@@ -753,6 +775,77 @@ async fn gmail_loads_body_and_inline_cid_before_requesting_a_native_attachment()
 
 fn store() -> Result<Arc<MailStore>> {
     gmail_store(MailStore::open_in_memory()?)
+}
+
+#[tokio::test]
+async fn checked_empty_rejects_replacements_and_preserves_new_arrivals() -> Result<()> {
+    let mut data = seeded(1001);
+    for labels in data.messages.values_mut() {
+        *labels = Labels::from(["TRASH".into()]);
+    }
+    let mock = Mock::new(data).await?;
+    let gmail = mock.gmail("fixture")?;
+    let saved = gmail.folder_snapshot("TRASH").await?;
+    assert_eq!(saved.count(), 1001);
+    {
+        let mut data = mock.data.lock().unwrap();
+        let labels = data.messages.remove("m0").unwrap();
+        data.messages.insert("m1200".into(), labels);
+    }
+    assert!(
+        MailProvider::empty_folder(&gmail, "TRASH", Some(&saved))
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.data.lock().unwrap().messages.len(), 1001);
+    let updated = gmail.folder_snapshot("TRASH").await?;
+    mock.data.lock().unwrap().deliver_during_delete = true;
+    assert!(
+        MailProvider::empty_folder(&gmail, "TRASH", Some(&updated))
+            .await
+            .is_err()
+    );
+    let remaining = gmail.folder_snapshot("TRASH").await?;
+    assert_eq!(remaining.count(), 1);
+    assert!(
+        mock.data
+            .lock()
+            .unwrap()
+            .messages
+            .contains_key("just-arrived")
+    );
+    MailProvider::empty_folder(&gmail, "TRASH", Some(&remaining)).await?;
+    assert!(mock.data.lock().unwrap().messages.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_trash_reaches_server_before_emptying() -> Result<()> {
+    let mock = Mock::new(seeded(2)).await?;
+    let gmail = Arc::new(mock.gmail("fixture")?);
+    let store = store()?;
+    let events = Arc::new(broadcast::channel(32).0);
+    SyncCoordinator::new(store.clone(), events.clone())
+        .sync_account("gmail", &*gmail)
+        .await?;
+    let id = store.unified_messages(FolderRole::Inbox, 1, 0)?[0].id;
+    let trash = store.folder_by_role("gmail", FolderRole::Trash)?.unwrap();
+    let queue = QueueProcessor::new(store.clone(), gmail, events, "gmail".into())?;
+    queue.enqueue_op(id, Operation::Trash { to_folder_id: None })?;
+    queue.drain().await?;
+    assert!(store.pending_ops("gmail")?.is_empty());
+    assert!(
+        mock.data
+            .lock()
+            .unwrap()
+            .messages
+            .values()
+            .any(|labels| labels.contains("TRASH"))
+    );
+    queue.empty_folder(trash.id).await?;
+    assert!(store.message(id)?.is_none());
+    assert_eq!(mock.data.lock().unwrap().messages.len(), 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1620,8 +1713,7 @@ async fn gmail_updates_and_recovers_drafts_and_sends_with_bcc() -> Result<()> {
 #[tokio::test]
 async fn gmail_poll_notifies_new_unread_mail_after_silent_200_message_import() -> Result<()> {
     use simplemail_notify::{
-        BarkAlgorithm, BarkPayload, BarkSecrets, NotificationDispatcher, NotificationSettings,
-        SystemNotification, SystemNotificationSink, decrypt_payload,
+        NotificationDispatcher, NotificationSettings, SystemNotification, SystemNotificationSink,
     };
     use tokio::{
         sync::mpsc,
@@ -1646,19 +1738,13 @@ async fn gmail_poll_notifies_new_unread_mail_after_silent_200_message_import() -
     let dispatcher = NotificationDispatcher::new(Arc::new(System(system)));
     let config = NotificationSettings {
         system_enabled: true,
-        bark_enabled: true,
-        bark_server_url: format!("{}/bark", mock.origin),
         ..Default::default()
     };
-    let secrets = BarkSecrets {
-        device_key: "fixture-device".into(),
-        encryption_key: "01234567890123456789012345678901".into(),
-    };
     let listener = tokio::spawn({
-        let (store, rx, secrets) = ((*store).clone(), events.subscribe(), secrets.clone());
+        let (store, rx) = ((*store).clone(), events.subscribe());
         async move {
             dispatcher
-                .run_notification_listener(store, rx, config, Some(secrets), || 600)
+                .run_notification_listener(store, rx, config, || 600)
                 .await
         }
     });
@@ -1698,7 +1784,6 @@ async fn gmail_poll_notifies_new_unread_mail_after_silent_200_message_import() -
     let inbox = store.folder_by_role("gmail", FolderRole::Inbox)?.unwrap();
     assert_eq!(inbox.total_count, 200);
     assert!(delivered.try_recv().is_err());
-    assert!(mock.data.lock().unwrap().bark_pushes.is_empty());
     {
         let mut data = mock.data.lock().unwrap();
         data.phase = 1;
@@ -1711,32 +1796,9 @@ async fn gmail_poll_notifies_new_unread_mail_after_silent_200_message_import() -
         .await?
         .unwrap();
     assert_eq!(notification.body, "Subject new");
-    let raw = timeout(interval + Duration::from_secs(1), async {
-        loop {
-            if let Some(body) = mock.data.lock().unwrap().bark_pushes.first().cloned() {
-                break body;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await?;
     assert!(arrived.elapsed() < interval + Duration::from_secs(1));
-    assert!(!raw.contains("Subject new") && !raw.contains("Fixture"));
-    let encrypted: Value = serde_json::from_str(&raw)?;
-    let payload = decrypt_payload(
-        BarkAlgorithm::Aes256Cbc,
-        secrets.encryption_key.as_bytes(),
-        encrypted["iv"].as_str().unwrap(),
-        encrypted["ciphertext"].as_str().unwrap(),
-    )?;
-    assert_eq!(
-        payload,
-        BarkPayload {
-            title: "Fixture".into(),
-            body: "Subject new".into(),
-            group: "fixture@example.test".into(),
-        }
-    );
+    assert_eq!(notification.title, "Fixture");
+    assert_eq!(notification.group, "fixture@example.test");
     assert!(
         store
             .message(notification.message_id)?
@@ -1745,7 +1807,6 @@ async fn gmail_poll_notifies_new_unread_mail_after_silent_200_message_import() -
             .is_some()
     );
     assert!(delivered.try_recv().is_err());
-    assert_eq!(mock.data.lock().unwrap().bark_pushes.len(), 1);
     sync.cancel("gmail");
     poll.await??;
     listener.abort();

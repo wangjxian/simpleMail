@@ -185,7 +185,7 @@ def compile_probe(tree, scratch, bundle, baseline):
     app_source = target / "App/SimpleMailApp.swift"
     text = app_source.read_text()
     init_anchor = "    @FocusedValue(\\.sendCompose) private var sendCompose\n"
-    appear_anchor = ".onAppear { delegate.closeEngine = { await store.shutdown() } }"
+    appear_anchor = ".background(WindowActions(store: store))"
     if text.count(init_anchor) != 1 or text.count(appear_anchor) != 1:
         raise SystemExit(f"Cannot locate unique Swift probe anchors in {app_source}")
     probe_main = scratch / "SimpleMailApp.swift"
@@ -193,7 +193,8 @@ def compile_probe(tree, scratch, bundle, baseline):
                          .replace(appear_anchor, appear_anchor + "\n                .onAppear { M25Probe.start(store) }"))
     sources = sorted(
         path for path in target.rglob("*.swift")
-        if path != app_source and path.name != "SimpleMailiOSApp.swift" and "iOS" not in path.relative_to(target).parts
+        if path != app_source and path.name != "SimpleMailiOSApp.swift"
+        and not {"iOS", "Extensions"}.intersection(path.relative_to(target).parts)
     )
     resources = bundle / "Contents/Resources"
     resources.mkdir(exist_ok=True)

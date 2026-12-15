@@ -46,10 +46,10 @@ M3 开发在独立分支 `m3-polish`（基于 `main` `6b60806` / `v0.1.1`）上�
 
 ### 验收 #2：推迟到点后 1 分钟内邮件回到收件箱、标为未读并通知；App 没运行时，下次启动立即补处理
 - **本地自动验证结果（PASS）**：
-  - `SnoozeScheduler` 与 `QueueProcessor` 单元测试验证：到点 5 秒内自动移回收件箱、标为未读、经 `NotificationDispatcher` 触发系统通知与加密 Bark（遵守免打扰、按账户开关、仅重点与去重，不重推）；App 重启时立即补处理所有 `wake_at <= now` 的过期推迟；对已推迟邮件执行移动/归档/删除会在同一事务取消推迟，且已移入垃圾/已删除的邮件不会被误唤醒。
+  - `SnoozeScheduler` 与 `QueueProcessor` 单元测试验证：到点 5 秒内自动移回收件箱、标为未读、经 `NotificationDispatcher` 触发系统通知（遵守免打扰、按账户开关、仅重点与去重，不重推）；App 重启时立即补处理所有 `wake_at <= now` 的过期推迟；对已推迟邮件执行移动/归档/删除会在同一事务取消推迟，且已移入垃圾/已删除的邮件不会被误唤醒。
   - GreenMail 实容器回归（`greenmail_m31_creates_snoozed_and_archive_moves_and_wakes_unread`）与 Gmail Mock 回归验证远端 `SimpleMail/Snoozed` 文件夹/标签创建、移动、中间同步及到期唤醒全链路。
 - **需人工真机手测项**：
-  - 使用 Personal Team 签名启动 `SimpleMail.app`，对真实邮箱邮件按 `H` 选择自定义时间（2 分钟后），验证：① 保持 App 打开时到点 1 分钟内回到收件箱、标为未读并弹出系统通知/Bark；② 另一封设到点前退出 App，过期后重新打开 App，确认启动后立即补处理回流并通知。
+  - 使用 Personal Team 签名启动 `SimpleMail.app`，对真实邮箱邮件按 `H` 选择自定义时间（2 分钟后），验证：① 保持 App 打开时到点 1 分钟内回到收件箱、标为未读并弹出系统通知；② 另一封设到点前退出 App，过期后重新打开 App，确认启动后立即补处理回流并通知。
 
 ### 验收 #3：没有存档文件夹的账户第一次存档时按规则提示创建或禁用
 - **本地自动验证结果（PASS）**：

@@ -84,6 +84,7 @@ fn v1_through_v4_migrate_indexes_and_preserve_cached_mail() -> StoreResult<()> {
             5
         );
         for name in [
+            "idx_messages_thread",
             "idx_mf_folder_msg",
             "idx_messages_received_id",
             "idx_messages_unread_received_id",
@@ -324,6 +325,23 @@ fn seventy_thousand_message_keyset_plans_and_latency() -> StoreResult<()> {
         assert!(page.next_cursor.is_none());
     }
 
+    let grouped_focus = |label| {
+        measure_page(
+            &store,
+            label,
+            None,
+            Some(FolderRole::Inbox),
+            MessageListFilters {
+                focused: Some(true),
+                grouped_threads: true,
+                ..Default::default()
+            },
+            None,
+            1,
+        )
+    };
+    assert_eq!(grouped_focus("Grouped focused inbox")?.items[0].id, 69999);
+
     let archive = store.upsert_folder("imap", &remote("Archive", Some(FolderRole::Archive)))?;
     let nested_archive = store.upsert_folder(
         "imap",
@@ -375,6 +393,8 @@ fn seventy_thousand_message_keyset_plans_and_latency() -> StoreResult<()> {
         "UPDATE messages SET snooze_woke_at=20001-id WHERE id IN (1,2)",
         [],
     )?;
+    let grouped = grouped_focus("Grouped focused inbox with woken mail")?;
+    assert_eq!(grouped.items[0].id, 1);
     for (label, focused, woken_id) in [
         ("Focused inbox with woken mail", true, 1),
         ("Other inbox with woken mail", false, 2),
@@ -462,6 +482,9 @@ fn measure_page<'a>(
         "Gmail inbox" | "IMAP inbox" | "Unified inbox" => ("idx_messages_received_id", 4_000),
         "Inbox with woken mail" => ("idx_messages_received_id", 4_000),
         "Grouped unified inbox" => ("idx_messages_received_id", 18_000),
+        "Grouped focused inbox" | "Grouped focused inbox with woken mail" => {
+            ("idx_messages_focus_received_id", 18_000)
+        }
         "Focused inbox with woken mail" | "Other inbox with woken mail" => {
             ("idx_messages_focus_received_id", 4_000)
         }

@@ -13,11 +13,11 @@ struct PhoneMailboxView: View {
     @Environment(\.dynamicTypeSize) private var dynamicType
 
     private enum Destination: Hashable {
-        case mailbox(Mailbox), message(FfiMessageSummary)
+        case mailbox(Mailbox), message(FfiMessageSummary, push: PushEnvelope? = nil)
     }
 
     private enum Sheet: Identifiable {
-        case account, accountSettings, restoreAccounts, compose, reply(FfiComposeInput), draft(FfiDraft)
+        case account, accountSettings, restoreAccounts, compose, quickCompose(UUID), reply(FfiComposeInput), draft(FfiDraft)
         case move([Int64], [FfiFolder]), snooze([Int64])
 
         var id: String {
@@ -26,6 +26,7 @@ struct PhoneMailboxView: View {
             case .accountSettings: "account-settings"
             case .restoreAccounts: "restore-accounts"
             case .compose: "compose"
+            case .quickCompose: "quick-compose"
             case .reply: "reply"
             case .draft(let draft): "draft-\(draft.id)"
             case .move: "move"
@@ -68,10 +69,14 @@ struct PhoneMailboxView: View {
                 switch destination {
                 case .mailbox(let scope):
                     mailboxPage(scope)
-                case .message(let message):
+                case .message(let message, let push):
                     if let engine = mailbox.engine {
                         PhoneConversationView(mailbox: mailbox, engine: engine, anchor: message,
-                            isCurrent: { if case .message(let current) = path.last { current.id == message.id } else { false } },
+                            isCurrent: {
+                                guard path.last == destination else { return false }
+                                guard let push else { return true }
+                                return RemotePush.shared.verifies(push, account: message.accountId, message: message.id)
+                            },
                             move: showMove, snooze: showSnooze, filterSender: openSender) { sheet = .reply($0) }
                     }
                 }
@@ -105,37 +110,6 @@ struct PhoneMailboxView: View {
                 if count == 0 { closeSearch(); clearSelection() }
                 if count > 1 { searchFocused = false }
             }
-            .sheet(item: $sheet, onDismiss: sheetDismissed) { sheet in
-                if let engine = mailbox.engine {
-                    switch sheet {
-                    case .account:
-                        PhoneAddAccountView(engine: engine, added: mailbox.added)
-                    case .accountSettings:
-                        PhoneAccountSettingsView(mailbox: mailbox, engine: engine)
-                    case .restoreAccounts:
-                        AccountBackupView(engine: engine, canExport: false, restored: mailbox.reload)
-                    case .compose:
-                        PhoneComposeView(engine: engine, accounts: mailbox.accounts,
-                                         preferredAccountID: path.isEmpty ? nil : mailbox.accountID, queued: queued)
-                    case .reply(let input):
-                        PhoneComposeView(engine: engine, accounts: mailbox.accounts,
-                                         preferredAccountID: input.accountId, reply: input, queued: queued)
-                    case .draft(let draft):
-                        PhoneComposeView(engine: engine, accounts: mailbox.accounts,
-                                         preferredAccountID: draft.input.accountId, draft: draft, queued: queued)
-                    case .move(let ids, let folders):
-                        PhoneMoveSheet(folders: folders, messageCount: ids.count) { folderID in
-                            try mailbox.move(ids, to: folderID)
-                            clearSelection()
-                        }
-                    case .snooze(let ids):
-                        PhoneSnoozeSheet { date in
-                            try mailbox.snooze(ids, until: date)
-                            clearSelection()
-                        }
-                    }
-                }
-            }
             .alert("为此账号设置归档", isPresented: Binding(get: { mailbox.archivePrompt != nil }, set: {
                 if !$0 { mailbox.archivePrompt = nil }
             }), presenting: mailbox.archivePrompt) { prompt in
@@ -150,6 +124,51 @@ struct PhoneMailboxView: View {
                 }
             }
         }
+        .sheet(item: $sheet, onDismiss: sheetDismissed) { sheet in
+            if let engine = mailbox.engine {
+                switch sheet {
+                case .account:
+                    PhoneAddAccountView(engine: engine, added: mailbox.added)
+                case .accountSettings:
+                    PhoneAccountSettingsView(mailbox: mailbox, engine: engine)
+                case .restoreAccounts:
+                    AccountBackupView(engine: engine, canExport: false, restored: mailbox.reload)
+                case .compose, .quickCompose:
+                    PhoneComposeView(engine: engine, accounts: mailbox.accounts,
+                                     preferredAccountID: path.isEmpty ? nil : mailbox.accountID, queued: queued)
+                        .onAppear {
+                            if case .quickCompose(let ticket) = sheet { mailbox.incoming.composePresented(ticket) }
+                        }
+                case .reply(let input):
+                    PhoneComposeView(engine: engine, accounts: mailbox.accounts,
+                                     preferredAccountID: input.accountId, reply: input, queued: queued)
+                case .draft(let draft):
+                    PhoneComposeView(engine: engine, accounts: mailbox.accounts,
+                                     preferredAccountID: draft.input.accountId, draft: draft, queued: queued)
+                case .move(let ids, let folders):
+                    PhoneMoveSheet(folders: folders, messageCount: ids.count) { folderID in
+                        try mailbox.move(ids, to: folderID)
+                        clearSelection()
+                    }
+                case .snooze(let ids):
+                    PhoneSnoozeSheet { date in
+                        try mailbox.snooze(ids, until: date)
+                        clearSelection()
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .top) {
+            if canPresentIncoming {
+                IncomingBar(incoming: mailbox.incoming, accounts: mailbox.accounts, engine: mailbox.engine,
+                            canCompose: true, openDraft: { if canPresentIncoming { sheet = .draft($0) } },
+                            compose: { ticket in if canPresentIncoming { sheet = .quickCompose(ticket) } })
+            }
+        }
+    }
+
+    private var canPresentIncoming: Bool {
+        sheet == nil && !mailbox.presentingMessagePanel && mailbox.archivePrompt == nil
     }
 
     private var composeButton: some View {
@@ -281,6 +300,7 @@ struct PhoneMailboxView: View {
         guard sheet == nil, let engine = mailbox.engine else { return }
         mailbox.notificationRoute = nil
         guard mailbox.accounts.contains(where: { $0.id == route.accountID }) else { return }
+        if let push = route.push, !RemotePush.shared.verifies(push, account: route.accountID, message: route.messageID) { return }
         if route.outbox {
             openMailbox(.accountOutbox(route.accountID))
         } else {
@@ -290,7 +310,7 @@ struct PhoneMailboxView: View {
                 }
                 let inbox = mailbox.folders[route.accountID]?.first { $0.role == "inbox" }
                 openMailbox(inbox.map { .folder($0.id, $0.accountId, $0.role) } ?? .unified("inbox"))
-                path.append(.message(message))
+                path.append(.message(message, push: route.push))
             }
         }
     }

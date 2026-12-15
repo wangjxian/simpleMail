@@ -11,6 +11,7 @@ let package = Package(
             name: "SimpleMailCore",
             dependencies: ["SimpleMailCoreFFI"],
             linkerSettings: [
+                .linkedLibrary("sqlite3", .when(platforms: [.iOS])),
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("CoreFoundation"),

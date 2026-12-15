@@ -243,6 +243,21 @@ pub enum IdleEvent {
     Cancelled,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderSnapshot {
+    Gmail(Vec<String>),
+    Imap { validity: u32, uids: Vec<u32> },
+}
+
+impl FolderSnapshot {
+    pub fn count(&self) -> u64 {
+        match self {
+            Self::Gmail(ids) => ids.len() as u64,
+            Self::Imap { uids, .. } => uids.len() as u64,
+        }
+    }
+}
+
 fn unsupported<T>() -> ProviderFuture<'static, T> {
     Box::pin(async {
         Err(ProviderError::Other(
@@ -342,7 +357,14 @@ pub trait MailProvider: Send + Sync {
     ) -> ProviderFuture<'a, Option<u32>> {
         unsupported()
     }
-    fn empty_folder<'a>(&'a self, _folder: &'a str) -> ProviderFuture<'a, ()> {
+    fn folder_snapshot<'a>(&'a self, _folder: &'a str) -> ProviderFuture<'a, FolderSnapshot> {
+        unsupported()
+    }
+    fn empty_folder<'a>(
+        &'a self,
+        _folder: &'a str,
+        _expected: Option<&'a FolderSnapshot>,
+    ) -> ProviderFuture<'a, ()> {
         unsupported()
     }
     fn create_folder<'a>(&'a self, _remote_name: &'a str) -> ProviderFuture<'a, RemoteFolder> {

@@ -90,5 +90,5 @@ xcodebuild -project apple/SimpleMail/SimpleMail.xcodeproj -scheme SimpleMail \
 
 The unsandboxed and sandboxed app-support database paths were absent before testing. The app-container preferences were preserved. Final checks found no SimpleMail or probe process, tracker listener, GreenMail container, test directory, test SQLite database, or probe Keychain item. The requested signed app products and refreshed XCFramework remain in the existing build directories.
 
-`.env.local` was never accessed. The smoke example was never run. No real email account or external Bark server was contacted. Nothing was committed or pushed.
+`.env.local` was never accessed. The smoke example was never run. No real email account or external notification server was contacted. Nothing was committed or pushed.
 

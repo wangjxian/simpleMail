@@ -412,6 +412,9 @@ impl SimpleMailEngine {
                 tokio::select! {
                     _ = pending.join_next(), if !pending.is_empty() => {},
                     event = notification_events.recv() => {
+                        if matches!(event, Ok(ref event) if !matches!(event, MailEvent::NewMessages { .. } | MailEvent::OutboxFailed { .. })) {
+                            continue;
+                        }
                         let Some(engine) = weak.upgrade() else { break };
                         let Ok(state) = engine.state() else { break };
                         let Ok(settings) = state.notification_config(&engine) else { continue };
@@ -432,15 +435,10 @@ impl SimpleMailEngine {
                             Err(broadcast::error::RecvError::Closed) => break,
                             _ => continue,
                         };
-                        let secrets = if settings.bark_enabled {
-                            state.bark_secrets(settings.bark_algorithm).ok()
-                        } else {
-                            None
-                        };
                         for (account, ids) in batches {
-                            let (dispatcher, store, settings, secrets) = (dispatcher.clone(), state.store.clone(), settings.clone(), secrets.clone());
+                            let (dispatcher, store, settings) = (dispatcher.clone(), state.store.clone(), settings.clone());
                             pending.spawn(async move {
-                                let _ = dispatcher.handle_new_messages(&store, &account, &ids, &settings, secrets.as_ref(), minute).await;
+                                let _ = dispatcher.handle_new_messages(&store, &account, &ids, &settings, minute).await;
                             });
                         }
                     }

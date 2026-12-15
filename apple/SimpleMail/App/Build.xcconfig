@@ -1,10 +1,12 @@
+#include "Version.xcconfig"
+
 PRODUCT_BUNDLE_IDENTIFIER = dev.wangjx.SimpleMail
 MACOSX_DEPLOYMENT_TARGET = 26.0
 SWIFT_VERSION = 6.0
 SWIFT_STRICT_CONCURRENCY = complete
 CODE_SIGN_STYLE = Automatic
 CODE_SIGN_IDENTITY = Apple Development
-CODE_SIGN_ENTITLEMENTS = App/SimpleMail.entitlements
+SM_ENTITLEMENTS_NO = App/SimpleMail.entitlements
 CODE_SIGN_INJECT_BASE_ENTITLEMENTS[config=Release] = NO
 ONLY_ACTIVE_ARCH[config=Debug] = YES
 ENABLE_HARDENED_RUNTIME = YES
@@ -13,3 +15,6 @@ GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_FILE = App/Info.plist
 INFOPLIST_KEY_LSFileQuarantineEnabled = YES
 ALWAYS_SEARCH_USER_PATHS = NO
+
+SM_ENTITLEMENTS_YES = App/Cloud.entitlements
+#include "Cloud.xcconfig"
