@@ -3,8 +3,8 @@ mod mime;
 mod translation;
 
 pub use html::{
-    ComposedBody, ComposedImage, PrivacyReport, csp_header, sanitize_composed_body,
-    sanitized_prefers_light_paper,
+    ComposedBody, ComposedImage, PrivacyReport, csp_header, prepare_remote_images,
+    sanitize_composed_body, sanitized_prefers_light_paper,
 };
 
 pub fn plain_subject(subject: &str) -> String {

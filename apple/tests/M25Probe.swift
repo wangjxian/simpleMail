@@ -53,6 +53,7 @@ enum M25Probe {
             let subject = "Fixture message \(id)"
             let text = "This offline message contains a short benchmark reading sample."
             let html = "<article data-fixture=\"\(id)\"><h1>\(subject)</h1>"
+                + (id == 60 ? "<p>验证：https://example.test/verify?t=A_b-1&amp;x=2。<a href=\"/existing\">https://example.test</a></p>" : "")
                 + String(repeating: "<p>\(text)</p>", count: 48) + "</article>"
             let json: [String: Any] = [
                 "subject": subject, "from_name": "Fixture", "from_addr": "sender@example.test",
@@ -103,6 +104,15 @@ enum M25Probe {
             try await waitFor("render message \(id), detail error: \(store.detailError ?? "none")") {
                 await rendered(store, id: id)
             }
+            #if !M25_BASELINE
+            if id == 60 {
+                try await waitFor("clickable verification URL and unchanged existing link") {
+                    guard let web = store.mainWindow?.contentView.flatMap({ webView($0) }) else { return false }
+                    let links = try? await web.evaluateJavaScript("Array.from(document.links, a => a.getAttribute('href'))")
+                    return links as? [String] == ["https://example.test/verify?t=A_b-1&x=2", "/existing"]
+                }
+            }
+            #endif
             let history = store.mainWindow?.contentView.flatMap { webView($0)?.backForwardList.backList.count }
             try await checkpoint(step, detail: "back=\(history ?? -1)")
         }

@@ -3,17 +3,6 @@ import SimpleMailCore
 import SwiftUI
 import Translation
 
-private extension FfiAddress {
-    var recipientLabel: String {
-        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !email.isEmpty else { return label }
-        switch label.lowercased() {
-        case "", "hide my email", "隐藏邮件地址", "隱藏我的電子郵件": return email
-        default: return label
-        }
-    }
-}
-
 struct MessageDetailView: View {
     @Environment(AppStore.self) private var store
     @FocusState private var paneFocused: Bool

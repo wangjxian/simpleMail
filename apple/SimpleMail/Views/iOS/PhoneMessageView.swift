@@ -275,7 +275,10 @@ private struct PhoneMessageView: View {
                             .lineLimit(1).truncationMode(.middle)
                     }
                     HStack(spacing: MailTheme.Spacing.xs) {
-                        Text(recipientLine(detail)).lineLimit(large ? 3 : 1).truncationMode(.middle)
+                        Text(recipientLine(detail))
+                            .lineLimit(large ? 4 : 2)
+                            .minimumScaleFactor(large ? 1 : 0.9)
+                            .truncationMode(.middle)
                         Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).accessibilityHidden(true)
                     }
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -294,7 +297,7 @@ private struct PhoneMessageView: View {
     private func recipientLine(_ detail: FfiMessageDetail) -> String {
         guard let first = detail.to.first ?? detail.cc.first else { return "邮件详情" }
         let total = detail.to.count + detail.cc.count
-        let name = first.name.isEmpty ? first.email : first.name
+        let name = first.recipientLabel
         return total > 1 ? "发给 \(name) 等 \(total) 人" : "发给 \(name)"
     }
 
@@ -319,9 +322,21 @@ private struct PhoneMessageView: View {
             Button("附件 \(detail.attachments.count)", systemImage: "paperclip") { mailbox.presentingMessagePanel = true; showingAttachments = true }
                 .frame(minHeight: 44)
         }
-        if detail.hasRemoteImages && (!showRemoteImages || remoteFailed) {
-            Menu(remoteFailed ? "图片加载失败" : "图片已屏蔽", systemImage: "shield") { remoteActions(detail) }
-                .frame(minHeight: 44)
+        if detail.hasRemoteImages && !showRemoteImages {
+            Menu("图片已屏蔽", systemImage: "shield") {
+                Button("显示图片", systemImage: "photo") { remoteAllowed = true }
+                if !detail.senderTrusted {
+                    Button("始终信任此发件人", systemImage: "checkmark.shield") { trust(detail, true) }
+                }
+                if detail.trackerCount > 0 { Text("发现 \(detail.trackerCount) 个潜在追踪像素") }
+            }
+            .frame(minHeight: 44)
+        } else if detail.hasRemoteImages && remoteFailed {
+            Button("重试加载图片", systemImage: "arrow.clockwise") {
+                remoteFailed = false
+                reloadToken += 1
+            }
+            .frame(minHeight: 44)
         }
         if colorScheme == .dark {
             let light = lightPaper(detail)
@@ -330,19 +345,6 @@ private struct PhoneMessageView: View {
             }
             .frame(minHeight: 44)
         }
-    }
-
-    @ViewBuilder
-    private func remoteActions(_ detail: FfiMessageDetail) -> some View {
-        if remoteFailed {
-            Button("重试加载图片", systemImage: "arrow.clockwise") { remoteFailed = false; reloadToken += 1 }
-        } else {
-            Button("显示图片", systemImage: "photo") { remoteAllowed = true }
-        }
-        if !detail.senderTrusted {
-            Button("始终信任此发件人", systemImage: "checkmark.shield") { trust(detail, true) }
-        }
-        if detail.trackerCount > 0 { Text("发现 \(detail.trackerCount) 个潜在追踪像素") }
     }
 
     @ViewBuilder
@@ -357,6 +359,8 @@ private struct PhoneMessageView: View {
         }
         if detail.senderTrusted {
             Button("取消信任图片", systemImage: "shield.slash") { trust(detail, false) }
+        } else if detail.hasRemoteImages {
+            Button("始终信任此发件人", systemImage: "checkmark.shield") { trust(detail, true) }
         }
         Button(detail.senderBlocked ? "取消屏蔽" : "屏蔽发件人", systemImage: "hand.raised",
                role: detail.senderBlocked ? nil : .destructive) {

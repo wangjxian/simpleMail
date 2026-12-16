@@ -974,7 +974,15 @@ impl SimpleMailEngine {
         message_id: i64,
     ) -> Result<FfiMessageDetail, MailError> {
         let state = self.state()?;
-        let loaded = self.load_body(&account_id, message_id).await?;
+        let mut loaded = self.load_body(&account_id, message_id).await?;
+        // Older caches retained HTTP sources but omitted them from the privacy report.
+        if loaded.body.html.split("src=\"").skip(1).any(|src| {
+            src.get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        }) {
+            (loaded.body.html, loaded.body.privacy) =
+                simplemail_mime::prepare_remote_images(loaded.body.html);
+        }
         let message = state
             .store
             .message_summary(message_id)

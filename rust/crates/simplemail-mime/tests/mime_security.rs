@@ -313,6 +313,20 @@ fn preserves_large_transfer_encoded_attachments_byte_for_byte() {
 }
 
 #[test]
+fn upgrades_http_images_in_new_and_cached_mail_without_changing_links() {
+    let html = r#"<a href="http://example.test/">web</a><img src="HTTP://images.test/top.jpg?a=1&amp;b=2" width="760" height="275">"#;
+    let parsed = parse_and_sanitize(&html_message(html));
+    let (cached, privacy) = simplemail_mime::prepare_remote_images(html.into());
+    for (body, report) in [(parsed.html, parsed.privacy), (cached, privacy)] {
+        assert!(body.contains(r#"src="https://images.test/top.jpg?a=1&amp;b=2""#));
+        assert!(body.contains(r#"href="http://example.test/""#));
+        assert!(report.has_remote_images);
+        assert_eq!(report.remote_image_count, 1);
+        assert_eq!(report.tracker_count, 0);
+    }
+}
+
+#[test]
 fn strictly_sanitizes_and_reports_remote_resources() {
     let png = STANDARD.encode(b"\x89PNG\r\n\x1a\n");
     let parsed = parse_and_sanitize(&html_message(&format!(
@@ -382,8 +396,8 @@ fn strictly_sanitizes_and_reports_remote_resources() {
     assert!(parsed.html.contains("href=\"mailto:a@example.test\""));
     assert!(parsed.html.contains("href=\"https://safe.test\""));
     assert!(parsed.privacy.has_remote_images);
-    assert_eq!(parsed.privacy.remote_image_count, 5);
-    assert_eq!(parsed.privacy.tracker_count, 4, "{}", parsed.html);
+    assert_eq!(parsed.privacy.remote_image_count, 6);
+    assert_eq!(parsed.privacy.tracker_count, 5, "{}", parsed.html);
     assert_eq!(
         csp_header(false),
         "default-src 'none'; img-src sm-cid: data:; style-src 'unsafe-inline';"

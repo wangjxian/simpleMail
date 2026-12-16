@@ -159,6 +159,19 @@ extension View {
 
 #endif
 
+// MARK: - Recipient Display
+
+extension FfiAddress {
+    var recipientLabel: String {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !email.isEmpty else { return label }
+        switch label.lowercased() {
+        case "", "hide my email", "隐藏邮件地址", "隱藏我的電子郵件": return email
+        default: return label
+        }
+    }
+}
+
 // MARK: - Harmonious Sender Avatar
 
 struct SenderAvatar: View {

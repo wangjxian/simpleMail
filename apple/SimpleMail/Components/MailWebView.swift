@@ -218,6 +218,7 @@ struct MailWebView: MailWebViewRepresentable {
             initial = false
             ready = true
             applyPaperMode(in: webView)
+            linkifyOriginalBody(in: webView)
             applyTranslation(in: webView)
             #if os(iOS)
             webView.callAsyncJavaScript("window.__smFit?.();", arguments: [:], in: nil, in: .defaultClient, completionHandler: nil)
@@ -232,6 +233,34 @@ struct MailWebView: MailWebViewRepresentable {
                     report(failed)
                 }
             }
+        }
+
+        // Only the original message may introduce clickable destinations.
+        private func linkifyOriginalBody(in webView: WKWebView) {
+            webView.callAsyncJavaScript(#"""
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            const nodes = [];
+            while (walker.nextNode()) {
+                const node = walker.currentNode;
+                if (/https?:\/\//i.test(node.data) && !node.parentElement.closest('a, style, script, textarea')) {
+                    nodes.push(node);
+                }
+            }
+            for (const node of nodes) {
+                const matches = node.data.matchAll(/\bhttps?:\/\/[^\s<>"'“”‘’。，、！？；：（）【】]+/gi);
+                for (const match of Array.from(matches).reverse()) {
+                    let url = match[0].replace(/[.,!?;:]+$/, '');
+                    if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1);
+                    if (!URL.canParse(url)) continue;
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.textContent = url;
+                    const tail = node.splitText(match.index);
+                    tail.splitText(url.length);
+                    tail.replaceWith(link);
+                }
+            }
+            """#, arguments: [:], in: nil, in: .defaultClient, completionHandler: nil)
         }
 
         func applyPaperMode(in webView: WKWebView) {

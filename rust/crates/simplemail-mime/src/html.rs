@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{HashMap, HashSet},
 };
 
@@ -156,19 +156,32 @@ pub(crate) fn prepare(
     let html = sanitize_with_aliases(&prepared, cids, aliases, None);
     let light_paper =
         sanitized_paper_preference(&html).unwrap_or_else(|| raw_prefers_light_paper(&prepared));
-    let report = RefCell::new(PrivacyReport::default());
-    let mut rewriter = HtmlRewriter::new(
-        Settings {
-            element_content_handlers: vec![element!("img", |el| {
-                let style = el
-                    .get_attribute("style")
-                    .map(|v| unescape(&v))
-                    .unwrap_or_default();
-                let mut report = report.borrow_mut();
-                if el
-                    .get_attribute("src")
-                    .is_some_and(|s| has_scheme(&unescape(&s), &["https"]))
-                {
+    let (html, report) = prepare_remote_images(html);
+    (html, report, light_paper)
+}
+
+/// Accept only sanitized message HTML. Keep the reader's HTTPS-only CSP intact.
+pub fn prepare_remote_images(html: String) -> (String, PrivacyReport) {
+    let mut report = PrivacyReport::default();
+    if !html.contains("<img") {
+        return (html, report);
+    }
+    let rewritten = rewrite_str(
+        &html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!("img[src]", |el| {
+                let src = el.get_attribute("src").unwrap_or_default();
+                let upgrade = src
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+                if upgrade {
+                    el.set_attribute("src", &format!("https://{}", &src[7..]))?;
+                }
+                if upgrade || has_scheme(&unescape(&src), &["https"]) {
+                    let style = el
+                        .get_attribute("style")
+                        .map(|v| unescape(&v))
+                        .unwrap_or_default();
                     report.remote_image_count = report.remote_image_count.saturating_add(1);
                     let width = el.get_attribute("width").map(|v| unescape(&v));
                     let height = el.get_attribute("height").map(|v| unescape(&v));
@@ -183,16 +196,11 @@ pub(crate) fn prepare(
                 }
                 Ok(())
             })],
-            ..Settings::default()
+            ..RewriteStrSettings::default()
         },
-        |_: &[u8]| {},
     );
-    let _ = rewriter
-        .write(html.as_bytes())
-        .and_then(|()| rewriter.end());
-    let mut report = report.into_inner();
     report.has_remote_images = report.remote_image_count > 0;
-    (html, report, light_paper)
+    (rewritten.unwrap_or(html), report)
 }
 
 pub fn sanitized_prefers_light_paper(html: &str) -> bool {
