@@ -3,6 +3,17 @@ import SimpleMailCore
 import SwiftUI
 import Translation
 
+private extension FfiAddress {
+    var recipientLabel: String {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !email.isEmpty else { return label }
+        switch label.lowercased() {
+        case "", "hide my email", "隐藏邮件地址", "隱藏我的電子郵件": return email
+        default: return label
+        }
+    }
+}
+
 struct MessageDetailView: View {
     @Environment(AppStore.self) private var store
     @FocusState private var paneFocused: Bool
@@ -618,12 +629,13 @@ private struct ReadingPane: View {
                         let recipients = detail.to + detail.cc
                         if !recipients.isEmpty {
                             let displayed = (allRecipients ? recipients : Array(recipients.prefix(2)))
-                                .map { $0.name.isEmpty ? $0.email : $0.name }
+                                .map(\.recipientLabel)
                                 .joined(separator: "、")
                             Text("收件人：\(displayed)")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(allRecipients ? nil : 1)
+                                .help(recipients.map(\.email).joined(separator: "、"))
                             if recipients.count > 2 {
                                 Button(allRecipients ? "收起" : "等 \(recipients.count) 人") {
                                     allRecipients.toggle()
