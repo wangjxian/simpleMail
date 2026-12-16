@@ -12,12 +12,12 @@ use simplemail_core::{
     Folder, HEADER_LIMIT, Header, SentReceipt,
     cache::MAX_ATTACHMENT_BYTES,
     provider::{
-        DraftUploadOutcome, FolderRole, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE, GmailMessage,
-        GmailProfile, HistoryResult, MAX_GMAIL_RETRY_AFTER, MailProvider, MessageLocation,
-        MetadataResults, MoveOutcome, ProviderError, ProviderFuture, ProviderResult,
-        REMOTE_SEARCH_LIMIT, RemoteFolder, RemoteLocation, RemoteMessageState, RemoteSearchHits,
-        RemoteSearchKnown, RemoteSearchPage, SNOOZED_FOLDER, SendOutcome, SentCopyStatus,
-        gmail_in_archive, gmail_move_source,
+        DraftUploadOutcome, FolderRole, FolderSnapshot, GMAIL_ARCHIVE, GMAIL_METADATA_BATCH_SIZE,
+        GmailMessage, GmailProfile, HistoryResult, MAX_GMAIL_RETRY_AFTER, MailProvider,
+        MessageLocation, MetadataResults, MoveOutcome, ProviderError, ProviderFuture,
+        ProviderResult, REMOTE_SEARCH_LIMIT, RemoteFolder, RemoteLocation, RemoteMessageState,
+        RemoteSearchHits, RemoteSearchKnown, RemoteSearchPage, SNOOZED_FOLDER, SendOutcome,
+        SentCopyStatus, gmail_in_archive, gmail_move_source,
     },
 };
 use simplemail_mime::{BodyPart, BodySource, ParsedAttachment, normalize_cid, raw_part_index};
@@ -1102,14 +1102,20 @@ impl Gmail {
 
     pub async fn trash_message(&self, id: &str) -> ProviderResult<()> {
         let response = self
-            .send(self.request(Method::POST, &["messages", id, "trash"]))
+            .send(
+                self.request(Method::POST, &["messages", id, "trash"])
+                    .header(reqwest::header::CONTENT_LENGTH, 0),
+            )
             .await?;
         check_status(response.status())
     }
 
     async fn untrash_message(&self, id: &str) -> ProviderResult<()> {
         let response = self
-            .send(self.request(Method::POST, &["messages", id, "untrash"]))
+            .send(
+                self.request(Method::POST, &["messages", id, "untrash"])
+                    .header(reqwest::header::CONTENT_LENGTH, 0),
+            )
             .await?;
         let status = response.status();
         // A retry after the Inbox update failed may find the message already restored from Trash.
@@ -1126,25 +1132,19 @@ impl Gmail {
         check_status(status)
     }
 
-    pub async fn empty_folder(&self, label: &str) -> ProviderResult<()> {
+    async fn folder_ids(&self, label: &str) -> ProviderResult<Vec<String>> {
         if !matches!(label, "TRASH" | "SPAM") {
             return Err(ProviderError::Permanent(
                 "only Gmail Trash and Spam can be permanently emptied".into(),
             ));
         }
-        loop {
-            let ids = self.list_message_ids(label, 1000).await?;
-            if ids.is_empty() {
-                return Ok(());
-            }
-            let response = self
-                .send(
-                    self.request(Method::POST, &["messages", "batchDelete"])
-                        .json(&serde_json::json!({"ids": ids})),
-                )
-                .await?;
-            check_status(response.status())?;
-        }
+        let mut ids = self.list_message_ids(label, usize::MAX).await?;
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    pub async fn empty_folder(&self, label: &str) -> ProviderResult<()> {
+        MailProvider::empty_folder(self, label, None).await
     }
 
     pub async fn create_label(&self, name: &str) -> ProviderResult<RemoteFolder> {
@@ -1647,8 +1647,40 @@ impl MailProvider for Gmail {
         })
     }
 
-    fn empty_folder<'a>(&'a self, folder: &'a str) -> ProviderFuture<'a, ()> {
-        Box::pin(self.empty_folder(folder))
+    fn folder_snapshot<'a>(&'a self, folder: &'a str) -> ProviderFuture<'a, FolderSnapshot> {
+        Box::pin(async move { self.folder_ids(folder).await.map(FolderSnapshot::Gmail) })
+    }
+
+    fn empty_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        expected: Option<&'a FolderSnapshot>,
+    ) -> ProviderFuture<'a, ()> {
+        Box::pin(async move {
+            let ids = self.folder_ids(folder).await?;
+            if let Some(snapshot) = expected
+                && !matches!(snapshot, FolderSnapshot::Gmail(saved) if *saved == ids)
+            {
+                return Err(ProviderError::Permanent(
+                    "文件夹内容已变化，请重新确认".into(),
+                ));
+            }
+            for batch in ids.chunks(1000) {
+                let response = self
+                    .send(
+                        self.request(Method::POST, &["messages", "batchDelete"])
+                            .json(&serde_json::json!({"ids": batch})),
+                    )
+                    .await?;
+                check_status(response.status())?;
+            }
+            if !ids.is_empty() && !self.list_message_ids(folder, 1).await?.is_empty() {
+                return Err(ProviderError::Other(
+                    "文件夹仍有邮件，请刷新后重新确认".into(),
+                ));
+            }
+            Ok(())
+        })
     }
 
     fn create_folder<'a>(&'a self, name: &'a str) -> ProviderFuture<'a, RemoteFolder> {

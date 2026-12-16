@@ -79,7 +79,23 @@ struct MessageDateSection {
 }
 
 typealias ArchivePrompt = (accountID: String, accountLabel: String, messageIDs: [Int64])
-typealias EmptyFolderPrompt = (folders: [FfiFolder], scope: String)
+struct EmptyFolderPrompt {
+    let targets: [(folder: FfiFolder, plan: EmptyFolderPlan)]
+    let scope: String
+    let skipped: [String]
+    var count: UInt64 { targets.reduce(0) { $0 + $1.plan.count() } }
+    var action: String {
+        if count == 0 { return "更新本地列表" }
+        return skipped.isEmpty ? "清空文件夹" : "仅清空已核对的账户"
+    }
+    var confirmation: String {
+        let summary = count == 0
+            ? "\(scope)在服务器上已为空。将移除本地列表中已失效的邮件记录。"
+            : "将永久删除\(scope)中的 \(count) 封邮件。此操作无法撤销。"
+        guard !skipped.isEmpty else { return summary }
+        return summary + "\n\n以下账户无法核对，本次不会清空：\n" + skipped.joined(separator: "\n")
+    }
+}
 
 private struct PendingRefreshFlags {
     var accounts = false
@@ -147,6 +163,34 @@ final class AppStore {
     var counts = FfiUnifiedCounts(inbox: 0, drafts: 0, outbox: 0, archive: 0, sent: 0, trash: 0, junk: 0, snoozed: 0)
     var statuses: [String: FfiSyncStatus] = [:]
     var accountErrors: [String: String] = [:]
+    private(set) var pendingSync: [String: FfiPendingSync] = [:]
+    var syncingAccounts: [FfiAccount] {
+        accounts.filter { !$0.syncPaused && statuses[$0.id] == .syncing }
+    }
+    var syncHelp: String {
+        var lines = syncingAccounts.map { "正在同步：\(accountNames[$0.id] ?? $0.email)" }
+        if lines.isEmpty { lines.append("立即同步所有账户 (⌘R)") }
+        for account in accounts {
+            guard let pending = pendingSync[account.id] else { continue }
+            let status = pending.reason.map { "，\($0)" } ?? ""
+            lines.append("\(accountNames[account.id] ?? account.email)：\(pending.count) 项待同步\(status)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func refreshPendingSync(_ engine: SimpleMailEngine) throws {
+        let updated = Dictionary(uniqueKeysWithValues: try engine.pendingSync().map { ($0.accountId, $0) })
+        if pendingSync != updated { pendingSync = updated }
+    }
+
+    func retryPending(_ account: FfiAccount) {
+        guard let engine, !account.syncPaused else { return }
+        run {
+            try engine.retryPending(accountId: account.id)
+            showToast("已请求重试「\(accountNames[account.id] ?? account.email)」的待同步操作")
+        }
+    }
+
     var mailbox: Mailbox = .unified("inbox") {
         didSet {
             if mailbox == oldValue {
@@ -215,6 +259,10 @@ final class AppStore {
     var pendingArchivePrompt: ArchivePrompt?
     var pendingEmptyFolderPrompt: EmptyFolderPrompt?
     private(set) var isEmptyingFolders = false
+    private(set) var checkingFolders = false
+    var canEmptyFolders: Bool {
+        engine != nil && !isEmptyingFolders && !checkingFolders && !searchActive && senderFilter == nil && listFilter == .all
+    }
     private(set) var selection: Set<Int64> = []
     private(set) var selectedAccountID: String?
     private(set) var detail: FfiMessageDetail?
@@ -256,6 +304,8 @@ final class AppStore {
     private var pendingRefresh = PendingRefreshFlags()
     private var refreshTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
+    @ObservationIgnored private var flagTask: Task<Void, Never>?
+    @ObservationIgnored private var flagWrites = 0
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var remoteSearchTask: Task<Void, Never>?
     @ObservationIgnored private var removedSearchIDs: Set<Int64> = []
@@ -295,6 +345,7 @@ final class AppStore {
         inlineCompose?.persistLocally()
         for draft in composeWindows.values { draft.persistLocally() }
         monitor = nil
+        await flagTask?.value
         await engine?.shutdown()
     }
 
@@ -302,6 +353,7 @@ final class AppStore {
         guard let engine else { return }
         run {
             try refreshAccounts(engine)
+            try refreshPendingSync(engine)
             proxies = try engine.listProxies()
             counts = try engine.unifiedCounts()
             allOutbox = try engine.listOutbox(accountId: nil)
@@ -314,6 +366,9 @@ final class AppStore {
 
     private func refreshAccounts(_ engine: SimpleMailEngine) throws {
         let updatedAccounts = try engine.listAccounts()
+        let active = Set(updatedAccounts.filter { !$0.syncPaused }.map(\.id))
+        statuses = statuses.filter { active.contains($0.key) }
+        accountErrors = accountErrors.filter { active.contains($0.key) }
         if accounts != updatedAccounts { accounts = updatedAccounts }
     }
 
@@ -538,6 +593,9 @@ final class AppStore {
         remoteSearchFinished = false
         remoteSearchWarnings = []
         if searchActive, !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            showingSearchResults = true
+            searchResults = []
+            choose([])
             loadLocalSearch(older: false)
         } else if showingSearchResults {
             showingSearchResults = false
@@ -708,6 +766,7 @@ final class AppStore {
         pendingRefresh = PendingRefreshFlags()
         guard let engine else { return }
         if pending.accounts { run { try refreshAccounts(engine) } }
+        run { try refreshPendingSync(engine) }
         run { counts = try engine.unifiedCounts() }
         if pending.outbox { run { allOutbox = try engine.listOutbox(accountId: nil) } }
         guard isMainWindowVisible else { return }
@@ -835,24 +894,72 @@ final class AppStore {
     }
 
     func markRead(_ ids: [Int64], isRead: Bool) {
-        guard let engine else { return }
-        run {
-            try engine.markMessagesRead(messageIds: ids, isRead: isRead)
-            if let id = detail?.summary.id, ids.contains(id) { detailIsRead = isRead }
-            for index in searchResults.indices where ids.contains(searchResults[index].id) {
-                searchResults[index].isRead = isRead
-            }
-        }
+        updateFlags(ids, read: true, value: isRead)
     }
 
     func setStarred(_ ids: [Int64], isStarred: Bool) {
-        guard let engine else { return }
-        run {
-            try engine.setMessagesStarred(messageIds: ids, isStarred: isStarred)
-            if let id = detail?.summary.id, ids.contains(id) { detailIsStarred = isStarred }
-            for index in searchResults.indices where ids.contains(searchResults[index].id) {
-                searchResults[index].isStarred = isStarred
+        updateFlags(ids, read: false, value: isStarred)
+    }
+
+    private func updateFlags(_ ids: [Int64], read: Bool, value: Bool) {
+        guard let engine, !ids.isEmpty else { return }
+        let write: @Sendable () throws -> Void = {
+            if read { try engine.markMessagesRead(messageIds: ids, isRead: value) }
+            else { try engine.setMessagesStarred(messageIds: ids, isStarred: value) }
+        }
+        func apply() {
+            let changed = Set(ids)
+            if let id = detail?.summary.id, changed.contains(id) {
+                if read { detailIsRead = value } else { detailIsStarred = value }
             }
+            if read && value && searchUnreadOnly {
+                removedSearchIDs.formUnion(changed)
+                searchResults.removeAll { changed.contains($0.id) }
+                // Keep the message that was just opened readable after automatic marking.
+                if selection.count > 1 { choose(selection.subtracting(changed)) }
+            } else {
+                if read && searchUnreadOnly && !changed.isDisjoint(with: removedSearchIDs) {
+                    restartSearch()
+                    return
+                }
+                for index in searchResults.indices where changed.contains(searchResults[index].id) {
+                    if read { searchResults[index].isRead = value }
+                    else { searchResults[index].isStarred = value }
+                }
+            }
+        }
+        if ids.count == 1 && flagTask == nil {
+            run {
+                try write()
+                apply()
+            }
+            return
+        }
+        enqueueFlagWrite(write, apply: apply)
+    }
+
+    func markFolderAllRead(_ folderID: Int64) {
+        guard let engine else { return }
+        enqueueFlagWrite({ try engine.markFolderAllRead(folderId: folderID) }) {
+            if self.showingSearchResults { self.restartSearch() }
+        }
+    }
+
+    private func enqueueFlagWrite(_ write: @escaping @Sendable () throws -> Void,
+                                  apply: @escaping @MainActor () -> Void) {
+        // Serialize rapid toggles so the most recent intent wins even across batches.
+        let previous = flagTask
+        flagWrites += 1
+        flagTask = Task {
+            defer {
+                flagWrites -= 1
+                if flagWrites == 0 { flagTask = nil }
+            }
+            await previous?.value
+            do {
+                try await Task.detached(priority: .userInitiated, operation: write).value
+                apply()
+            } catch { showToast(message(for: error)) }
         }
     }
 
@@ -971,7 +1078,9 @@ final class AppStore {
     }
 
     func requestEmptyFolder(_ target: Mailbox) {
-        guard engine != nil, !isEmptyingFolders else { return }
+        guard canEmptyFolders, let engine else { return }
+        let candidates: [FfiFolder]
+        let scope: String
         switch target {
         case .unified("trash"):
             let trashFolders = accounts.flatMap { account in
@@ -981,26 +1090,67 @@ final class AppStore {
                 showToast("尚未找到已删除邮件文件夹")
                 return
             }
-            pendingEmptyFolderPrompt = (trashFolders, "所有账户的「已删除邮件」")
+            candidates = trashFolders
+            scope = "所有账户的「已删除邮件」"
         case let .folder(id, accountID, _):
             guard let folder = folders[accountID]?.first(where: { $0.id == id }),
                   folder.role == "trash" || folder.role == "junk" else { return }
             let name = Mailbox.folderTitle(folder, accounts: accounts)
             let accountName = accountNames[accountID] ?? accountID
-            pendingEmptyFolderPrompt = ([folder], "「\(accountName)」的「\(name)」")
+            candidates = [folder]
+            scope = "「\(accountName)」的「\(name)」"
         default:
-            break
+            return
+        }
+        let original = mailbox
+        checkingFolders = true
+        Task {
+            defer { checkingFolders = false }
+            var targets: [(folder: FfiFolder, plan: EmptyFolderPlan)] = []
+            var skipped: [String] = []
+            await withTaskGroup(of: (FfiFolder, Result<EmptyFolderPlan, Error>).self) { group in
+                for folder in candidates {
+                    group.addTask {
+                        do { return (folder, .success(try await engine.previewEmptyFolder(target: folder))) }
+                        catch { return (folder, .failure(error)) }
+                    }
+                }
+                for await (folder, result) in group {
+                    switch result {
+                    case .success(let plan):
+                        if plan.count() > 0 || folder.total > 0 { targets.append((folder, plan)) }
+                    case .failure(let error):
+                        let name = accountNames[folder.accountId] ?? folder.name
+                        skipped.append("「\(name)」\(message(for: error))")
+                    }
+                }
+            }
+            guard isMainWindowVisible, mailbox == original, !searchActive, senderFilter == nil, listFilter == .all else { return }
+            guard !targets.isEmpty else {
+                showToast(skipped.isEmpty ? "服务器上的文件夹已为空" : "无法核对邮件数量，未执行清空。\(skipped.joined(separator: "\n"))")
+                return
+            }
+            targets.sort { $0.folder.id < $1.folder.id }
+            let confirmedScope: String
+            if skipped.isEmpty {
+                confirmedScope = scope
+            } else {
+                let names = targets.map { accountNames[$0.folder.accountId] ?? $0.folder.name }
+                confirmedScope = "「\(names.joined(separator: "」、「"))」的「已删除邮件」"
+            }
+            pendingEmptyFolderPrompt = EmptyFolderPrompt(targets: targets, scope: confirmedScope, skipped: skipped.sorted())
         }
     }
 
     func emptyFolders(_ prompt: EmptyFolderPrompt) {
-        guard let engine, !isEmptyingFolders else { return }
+        guard canEmptyFolders, let engine else { return }
         isEmptyingFolders = true
         perform {
+            await self.flagTask?.value
             var failures: [String] = []
-            for folder in prompt.folders {
+            for (folder, plan) in prompt.targets {
                 do {
-                    try await engine.emptyFolder(folderId: folder.id)
+                    try await engine.emptyConfirmedFolder(plan: plan)
                 } catch {
                     let account = self.accountNames[folder.accountId] ?? folder.accountId
                     failures.append("「\(account)」清空失败（\(message(for: error))）")
@@ -1080,6 +1230,7 @@ final class AppStore {
     }
 
     func snooze(messageIDs: [Int64], wakeAt: Int64) {
+        guard !isEmptyingFolders else { showToast("正在清空文件夹，请稍后重试"); return }
         guard let engine, !messageIDs.isEmpty else { return }
         run {
             try engine.snoozeMessages(messageIds: messageIDs, wakeAt: wakeAt)
@@ -1089,6 +1240,7 @@ final class AppStore {
     }
 
     func unsnooze(messageIDs: [Int64]) {
+        guard !isEmptyingFolders else { showToast("正在清空文件夹，请稍后重试"); return }
         guard let engine, !messageIDs.isEmpty else { return }
         run {
             try engine.unsnoozeMessages(messageIds: messageIDs)

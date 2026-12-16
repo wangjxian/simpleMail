@@ -11,8 +11,8 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::{
     provider::{
-        EventSink, FolderRole, GMAIL_ARCHIVE, MAX_GMAIL_RETRY_AFTER, MailEvent, MailProvider,
-        MessageMetadata, MoveOutcome, ProviderError, ProviderResult, RemoteLocation,
+        EventSink, FolderRole, FolderSnapshot, GMAIL_ARCHIVE, MAX_GMAIL_RETRY_AFTER, MailEvent,
+        MailProvider, MessageMetadata, MoveOutcome, ProviderError, ProviderResult, RemoteLocation,
         RemoteMessageState, ToastLevel, backoff, cancelled, gmail_in_archive, gmail_move_source,
         imap_personal_folder_name,
     },
@@ -444,7 +444,28 @@ pub(crate) fn record_synced_state(
     Ok(())
 }
 
+pub struct PendingSync {
+    pub account_id: String,
+    pub count: u64,
+    pub error: Option<String>,
+}
+
 impl MailStore {
+    pub fn pending_sync(&self) -> StoreResult<Vec<PendingSync>> {
+        rows(
+            &*self.read_db()?,
+            "SELECT account_id, COUNT(*), MAX(last_error) FROM pending_ops GROUP BY account_id",
+            [],
+            |r| {
+                Ok(PendingSync {
+                    account_id: r.get(0)?,
+                    count: r.get(1)?,
+                    error: r.get(2)?,
+                })
+            },
+        )
+    }
+
     pub fn pending_ops(&self, account: &str) -> StoreResult<Vec<PendingOp>> {
         let db = self.read_db()?;
         Ok(rows(
@@ -468,16 +489,6 @@ impl MailStore {
 
     pub fn archive_operation(&self, account: &str) -> StoreResult<Operation> {
         archive_operation(&*self.read_db()?, account)
-    }
-
-    fn enqueue(&self, account: &str, id: i64, op: Operation) -> StoreResult<()> {
-        self.write(|db| {
-            let message = message_by_id(db, id)?
-                .filter(|m| m.account_id == account)
-                .ok_or("unknown message for account")?;
-            enqueue_operation(db, &message, op, false)?;
-            recount_account(db, account)
-        })
     }
 }
 
@@ -649,10 +660,32 @@ impl QueueProcessor {
     }
 
     pub fn enqueue_op(&self, message_id: i64, op: Operation) -> StoreResult<()> {
-        if matches!(op, Operation::Snooze { .. } | Operation::Unsnooze { .. }) {
-            return Err("use the snooze or unsnooze command to change the wake schedule".into());
+        self.enqueue_ops(&[(message_id, op)])
+    }
+
+    pub fn enqueue_ops(&self, operations: &[(i64, Operation)]) -> StoreResult<()> {
+        if operations.is_empty() {
+            return Ok(());
         }
-        self.store.enqueue(&self.account_id, message_id, op)?;
+        let runtime = self.store.runtime(&self.account_id);
+        let _guard = runtime
+            .emptying
+            .try_read()
+            .map_err(|_| "正在清空此账户的文件夹，请稍后重试")?;
+        self.store.write(|db| {
+            for &(id, op) in operations {
+                if matches!(op, Operation::Snooze { .. } | Operation::Unsnooze { .. }) {
+                    return Err(
+                        "use the snooze or unsnooze command to change the wake schedule".into(),
+                    );
+                }
+                let message = message_by_id(db, id)?
+                    .filter(|m| m.account_id == self.account_id)
+                    .ok_or("unknown message for account")?;
+                enqueue_operation(db, &message, op, false)?;
+            }
+            recount_account(db, &self.account_id)
+        })?;
         self.queue_changed()
     }
 
@@ -770,6 +803,24 @@ impl QueueProcessor {
         self.store.on_network_online(&self.account_id)
     }
 
+    pub fn retry_pending(&self) -> StoreResult<()> {
+        let runtime = self.store.runtime(&self.account_id);
+        if runtime.queue_auth_paused.load(Ordering::Acquire) {
+            return Err("请先重新授权此账户".into());
+        }
+        // A manual retry must still respect the provider's Retry-After window.
+        let changed = self.store.write_db()?.execute(
+            "UPDATE pending_ops SET next_retry_at=NULL WHERE account_id=?1 AND state='queued'
+             AND next_retry_at IS NOT NULL AND last_error NOT LIKE 'Gmail request rate limit exceeded%'",
+            [&self.account_id],
+        )?;
+        if changed == 0 {
+            return Err("操作正在处理或服务器限流中，请稍后重试".into());
+        }
+        runtime.queue_wakeup.notify_one();
+        Ok(())
+    }
+
     pub fn on_auth_restored(&self) -> StoreResult<()> {
         self.store
             .runtime(&self.account_id)
@@ -881,10 +932,9 @@ impl QueueProcessor {
             .as_mut()
             .ok_or("missing confirmed queue state")?;
         if payload.completion.is_none() {
-            let op = entry.op.operation;
             payload.completion = Some(
                 match self
-                    .execute(&message, remote, op, payload.wake_unread)
+                    .execute(&message, remote, &entry.op, payload.wake_unread)
                     .await
                 {
                     Ok((op, destinations, outcome)) if message.gmail_id.is_none() => {
@@ -918,6 +968,14 @@ impl QueueProcessor {
                 let loc =
                     message.location(payload.remote.ok_or("missing refresh location")?.locations);
                 let state = match self.provider.fetch_message_state(&loc).await {
+                    // A different mailbox may contain a sent copy with the same Message-ID.
+                    Ok(Some(state))
+                        if loc.gmail_id.is_none()
+                            && matches!(loc.locations.as_slice(), [old] if old.uid.is_none()
+                            && !state.locations.iter().any(|new| old.folder == new.folder)) =>
+                    {
+                        None
+                    }
                     Ok(state) => state,
                     // Keep separately synced copies intact when a stale message cannot be identified.
                     Err(ProviderError::AmbiguousMessage(_)) if warning.is_some() => None,
@@ -940,9 +998,10 @@ impl QueueProcessor {
         &self,
         message: &CachedMessage,
         remote: &mut RemoteMessageState,
-        mut op: Operation,
+        pending: &PendingOp,
         wake_unread: bool,
     ) -> ProviderResult<(Operation, Destinations, MoveOutcome)> {
+        let mut op = pending.operation;
         let store_error =
             |e: Box<dyn std::error::Error + Send + Sync>| ProviderError::Other(e.to_string());
         if matches!(op, Operation::Archive { .. }) {
@@ -986,7 +1045,17 @@ impl QueueProcessor {
                     .relocate_message(&location.folder, rfc)
                     .await?
                     .ok_or_else(|| {
-                        ProviderError::Transient("moved message is not visible yet".into())
+                        const MISSING: &str = "moved message is not visible yet";
+                        // Allow indexing lag, then use the normal full refresh before retiring stale work.
+                        if pending.retry_count >= 8
+                            && pending.last_error.as_deref() == Some(MISSING)
+                        {
+                            ProviderError::Permanent(
+                                "无法唯一定位已移动的邮件，已重新核对服务器状态".into(),
+                            )
+                        } else {
+                            ProviderError::Transient(MISSING.into())
+                        }
                     })?;
                 location.uid = Some(uid);
             }
@@ -1122,19 +1191,68 @@ impl QueueProcessor {
             "UPDATE pending_ops SET state='queued',retry_count=retry_count+1,next_retry_at=?2,last_error=?3 WHERE id=?1",
             params![op.id,now()+delay.as_secs() as i64,error.to_string()],
         )?;
+        if op.last_error.as_deref() != Some(error.to_string().as_str()) {
+            self.changed()?;
+        }
         Ok(())
     }
 
-    pub async fn empty_folder(&self, folder_id: i64) -> StoreResult<()> {
-        let _permit = self.semaphore.acquire_many(self.limit as u32).await?;
-        let runtime = self.store.runtime(&self.account_id);
-        let _write = runtime.gate.write().await;
+    fn checked_folder(
+        &self,
+        folder_id: i64,
+        expected: Option<&CachedFolder>,
+    ) -> StoreResult<CachedFolder> {
         let folder = self
             .store
             .folder(folder_id)?
             .filter(|f| f.account_id == self.account_id)
             .ok_or("unknown folder for queue account")?;
-        self.provider.empty_folder(&folder.remote_name).await?;
+        if let Some(old) = expected
+            && (old.id != folder.id
+                || old.account_id != folder.account_id
+                || old.remote_name != folder.remote_name
+                || old.role != folder.role)
+        {
+            return Err("文件夹已变更，请重新确认".into());
+        }
+        // Emptying the server now would miss incoming moves and destroy pending restores.
+        let moving: bool = self.store.read_db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_ops p
+             WHERE p.account_id=?1 AND json_type(p.payload_json,'$.remote')='object'
+             AND EXISTS(SELECT 1 FROM message_folders WHERE message_id=p.message_id AND folder_id=?2)
+              <> EXISTS(SELECT 1 FROM json_each(p.payload_json,'$.remote.locations') l
+                        WHERE json_extract(l.value,'$.folder')=?3))",
+            params![self.account_id, folder_id, folder.remote_name], |r| r.get(0),
+        )?;
+        if moving {
+            return Err("仍有邮件正在移入或移出，请在同步完成后重试".into());
+        }
+        Ok(folder)
+    }
+
+    pub async fn folder_snapshot(&self, folder: &CachedFolder) -> StoreResult<FolderSnapshot> {
+        self.checked_folder(folder.id, Some(folder))?;
+        Ok(self.provider.folder_snapshot(&folder.remote_name).await?)
+    }
+
+    pub async fn empty_folder(&self, folder_id: i64) -> StoreResult<()> {
+        self.empty_folder_checked(folder_id, None).await
+    }
+
+    pub async fn empty_folder_checked(
+        &self,
+        folder_id: i64,
+        expected: Option<(&CachedFolder, &FolderSnapshot)>,
+    ) -> StoreResult<()> {
+        let _permit = self.semaphore.acquire_many(self.limit as u32).await?;
+        let runtime = self.store.runtime(&self.account_id);
+        let _write = runtime.gate.write().await;
+        // Synchronous drag/restore must not enqueue a move after the membership check.
+        let _emptying = runtime.emptying.write().await;
+        let folder = self.checked_folder(folder_id, expected.map(|(f, _)| f))?;
+        self.provider
+            .empty_folder(&folder.remote_name, expected.map(|(_, snapshot)| snapshot))
+            .await?;
         self.store.write(|db| {
             // Use confirmed memberships so offline moves into or out of this folder cannot hide the affected messages.
             db.execute("DELETE FROM messages WHERE account_id=?1 AND (
@@ -1145,7 +1263,15 @@ impl QueueProcessor {
             )",params![self.account_id,folder_id,folder.remote_name])?;
             recount_account(db, &self.account_id)
         })?;
-        self.changed()
+        self.changed()?;
+        if self
+            .store
+            .folder(folder_id)?
+            .is_some_and(|f| f.total_count > 0)
+        {
+            return Err("清空期间又有邮件移入，请在同步完成后重试".into());
+        }
+        Ok(())
     }
 }
 
@@ -1384,6 +1510,21 @@ mod tests {
             })
         }
 
+        fn relocate_message<'a>(
+            &'a self,
+            folder: &'a str,
+            rfc: &'a str,
+        ) -> ProviderFuture<'a, Option<u32>> {
+            Box::pin(async move {
+                Ok(self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .get(rfc)
+                    .and_then(|state| state.locations.iter().find(|loc| loc.folder == folder)?.uid))
+            })
+        }
+
         fn fetch_message_state<'a>(
             &'a self,
             loc: &'a MessageLocation,
@@ -1406,7 +1547,11 @@ mod tests {
             })
         }
 
-        fn empty_folder<'a>(&'a self, folder: &'a str) -> ProviderFuture<'a, ()> {
+        fn empty_folder<'a>(
+            &'a self,
+            folder: &'a str,
+            _: Option<&'a FolderSnapshot>,
+        ) -> ProviderFuture<'a, ()> {
             Box::pin(async move {
                 if self.fail_empty.load(Ordering::Relaxed) {
                     return Err(ProviderError::Transient("offline".into()));
@@ -1499,6 +1644,51 @@ mod tests {
             );
             Ok(id)
         }
+    }
+
+    #[test]
+    fn batch_is_atomic_per_account_and_notifies_once_in_queue_order() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        let first = f.message(1, false)?;
+        let second = f.message(2, false)?;
+        f.store.insert_account(&account("b", "imap"))?;
+        let other = f
+            .store
+            .upsert_folder("b", &remote("INBOX", Some(FolderRole::Inbox)))?;
+        let foreign = f
+            .store
+            .upsert_imap_message(other, 1, &MessageMetadata::default())?;
+        for bad in [foreign, -1] {
+            assert!(
+                f.queue
+                    .enqueue_ops(&[(first, Operation::MarkRead), (bad, Operation::Star)])
+                    .is_err()
+            );
+            assert!(!f.store.message(first)?.unwrap().is_read);
+            assert!(f.store.pending_ops("a")?.is_empty());
+            assert!(f.events.0.lock().unwrap().is_empty());
+        }
+        let ops = [
+            (first, Operation::MarkRead),
+            (second, Operation::MarkRead),
+            (first, Operation::Star),
+        ];
+        f.queue.enqueue_ops(&ops)?;
+        assert_eq!(f.store.folder(f.inbox)?.unwrap().unread_count, 0);
+        assert!(f.store.message(first)?.unwrap().is_starred);
+        assert_eq!(
+            f.store
+                .pending_ops("a")?
+                .into_iter()
+                .map(|op| (op.message_id, op.operation))
+                .collect::<Vec<_>>(),
+            ops
+        );
+        assert!(matches!(
+            f.events.0.lock().unwrap().as_slice(),
+            [MailEvent::MessagesUpdated { .. }]
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1744,6 +1934,8 @@ mod tests {
             )?;
             let next = f.store.pending_ops("a")?[0].next_retry_at.unwrap();
             assert!((before + expected..=now() + expected).contains(&next));
+            assert!(f.queue.retry_pending().is_err());
+            assert_eq!(f.store.pending_ops("a")?[0].next_retry_at, Some(next));
         }
         Ok(())
     }
@@ -1760,7 +1952,11 @@ mod tests {
         assert_eq!(ops[0].retry_count, 1);
         assert!(ops[0].next_retry_at.unwrap() >= first + 2);
         assert_eq!(ops[1].retry_count, 0);
-        f.queue.on_network_online()?;
+        let summary = f.store.pending_sync()?;
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].count, 2);
+        assert_eq!(summary[0].error.as_deref(), Some("offline"));
+        f.queue.retry_pending()?;
         f.queue.drain().await?;
         let op = &f.store.pending_ops("a")?[0];
         assert_eq!(op.retry_count, 2);
@@ -2335,6 +2531,141 @@ mod tests {
         f.queue.drain().await?;
         assert!(f.store.pending_ops("a")?.is_empty());
         assert!(f.server.state.lock().unwrap()["1@example.test"].is_read);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn delayed_uid_still_replays_the_original_trash() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        let id = f.message(1, false)?;
+        f.store.write_db()?.execute(
+            "UPDATE message_folders SET uid=NULL WHERE message_id=?1",
+            [id],
+        )?;
+        let trash = f
+            .store
+            .upsert_folder("a", &remote("Trash", Some(FolderRole::Trash)))?;
+        f.queue.enqueue_op(
+            id,
+            Operation::Trash {
+                to_folder_id: Some(trash),
+            },
+        )?;
+        let state = f
+            .server
+            .state
+            .lock()
+            .unwrap()
+            .remove("1@example.test")
+            .unwrap();
+        f.queue.drain().await?;
+        assert_eq!(f.store.pending_ops("a")?[0].retry_count, 1);
+        f.server
+            .state
+            .lock()
+            .unwrap()
+            .insert("1@example.test".into(), state);
+        f.server.online.store(true, Ordering::Relaxed);
+        f.queue.on_network_online()?;
+        f.queue.drain().await?;
+        assert!(f.store.pending_ops("a")?.is_empty());
+        assert_eq!(
+            f.server.state.lock().unwrap()["1@example.test"].locations[0].folder,
+            "Trash"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unresolved_move_rechecks_server_without_trashing_a_sent_copy() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        let id = f.message(1, false)?;
+        let sent = sent_copy(&f, "1@example.test")?;
+        f.server.state.lock().unwrap().clear();
+        f.server.online.store(true, Ordering::Relaxed);
+        f.store.write_db()?.execute(
+            "UPDATE message_folders SET uid=NULL WHERE message_id=?1",
+            [id],
+        )?;
+        let trash = f
+            .store
+            .upsert_folder("a", &remote("Trash", Some(FolderRole::Trash)))?;
+        let op = Operation::Trash {
+            to_folder_id: Some(trash),
+        };
+        f.queue.enqueue_op(id, op)?;
+        f.queue.enqueue_op(id, op)?;
+        f.queue.drain().await?;
+        assert_eq!(f.store.pending_ops("a")?[0].retry_count, 1);
+        f.store.write_db()?.execute(
+            "UPDATE pending_ops SET retry_count=1146,next_retry_at=NULL WHERE message_id=?1",
+            [id],
+        )?;
+        f.server.fail_refresh.store(true, Ordering::Relaxed);
+        f.queue.drain().await?;
+        assert_eq!(f.store.pending_ops("a")?.len(), 2);
+        assert!(f.store.message(id)?.is_some());
+        f.queue.on_network_online()?;
+        f.queue.drain().await?;
+        assert!(f.store.pending_ops("a")?.is_empty());
+        assert!(f.store.message(id)?.is_none());
+        assert_eq!(f.store.message_detail(sent)?.unwrap().1[0].folder, "Sent");
+        assert!(f.server.attempts.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_folder_waits_for_pending_moves_in_both_directions() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        let id = f.message(1, false)?;
+        f.queue.enqueue_op(
+            id,
+            Operation::Move {
+                to_folder_id: f.target,
+            },
+        )?;
+        assert!(f.queue.empty_folder(f.target).await.is_err());
+        assert!(f.queue.empty_folder(f.inbox).await.is_err());
+        assert_eq!(f.store.pending_ops("a")?.len(), 1);
+        assert_eq!(f.server.state.lock().unwrap().len(), 1);
+        f.server.online.store(true, Ordering::Relaxed);
+        f.queue.drain().await?;
+        f.queue.empty_folder(f.target).await?;
+        assert!(f.server.state.lock().unwrap().is_empty());
+        assert!(f.store.message(id)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_folder_rejects_reused_ids_and_concurrent_moves() -> StoreResult<()> {
+        let f = Fixture::new()?;
+        let id = f.message(1, false)?;
+        let mut old = f.store.folder(f.inbox)?.unwrap();
+        old.remote_name = "OldTrash".into();
+        let snapshot = FolderSnapshot::Imap {
+            validity: 1,
+            uids: vec![1],
+        };
+        assert!(
+            f.queue
+                .empty_folder_checked(f.inbox, Some((&old, &snapshot)))
+                .await
+                .is_err()
+        );
+        let runtime = f.store.runtime("a");
+        let _emptying = runtime.emptying.write().await;
+        assert!(
+            f.queue
+                .enqueue_op(
+                    id,
+                    Operation::Move {
+                        to_folder_id: f.target
+                    }
+                )
+                .is_err()
+        );
+        assert!(f.store.pending_ops("a")?.is_empty());
+        assert_eq!(f.server.state.lock().unwrap().len(), 1);
         Ok(())
     }
 

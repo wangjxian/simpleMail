@@ -139,6 +139,35 @@ enum M25Probe {
             !panel.isVisible && panel.dataSource == nil && panel.delegate == nil
                 && preview.numberOfPreviewItems(in: panel) == 0
         }
+        store.receive(.syncStatusChanged(accountId: "removed", status: .syncing))
+        precondition(store.syncingAccounts.isEmpty)
+        store.mailbox = .unified("trash")
+        store.listFilter = .starred
+        store.requestEmptyFolder(store.mailbox)
+        precondition(!store.canEmptyFolders && !store.checkingFolders && store.pendingEmptyFolderPrompt == nil)
+        store.listFilter = .all
+        precondition(store.canEmptyFolders)
+        store.searchQuery = "fixture"
+        try await waitFor("local search") { !store.searchLocalLoading && !store.searchResults.isEmpty }
+        precondition(!store.canEmptyFolders)
+        store.searchQuery = "xyznotfound"
+        precondition(store.visibleMessages.isEmpty && store.searchLocalLoading)
+        store.endSearch()
+        store.setStarred([1, 2], isStarred: true)
+        store.setStarred([1], isStarred: false)
+        try await waitFor("ordered star writes") {
+            (try? store.engine?.messageSummary(messageId: 2)?.isStarred) == true
+                && (try? store.engine?.messageSummary(messageId: 1)?.isStarred) == false
+                && store.pendingSync["fixture"] != nil
+        }
+        store.markRead([1, 2], isRead: false)
+        store.markFolderAllRead(1)
+        store.setStarred([3], isStarred: true)
+        try await waitFor("folder read ordered after batch") {
+            (try? store.engine?.messageSummary(messageId: 3)?.isStarred) == true
+                && (try? store.engine?.messageSummary(messageId: 1)?.isRead) == true
+                && (try? store.engine?.messageSummary(messageId: 2)?.isRead) == true
+        }
         try await checkpoint(53)
         #endif
     }

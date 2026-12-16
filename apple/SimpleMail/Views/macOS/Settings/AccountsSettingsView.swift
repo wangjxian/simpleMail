@@ -155,7 +155,7 @@ struct AccountsSettingsView: View {
                     HoverIconButton(label: "立即同步", systemImage: "arrow.clockwise") {
                         store.perform { try await store.engine?.syncAccount(accountId: account.id) }
                     }
-                    .disabled(account.syncPaused)
+                    .disabled(account.syncPaused || store.statuses[account.id] == .syncing)
 
                     HoverIconButton(label: "编辑账户", systemImage: "pencil") {
                         editing = account
@@ -166,6 +166,18 @@ struct AccountsSettingsView: View {
                         removing = account
                     }
                 }
+            }
+
+            if let pending = store.pendingSync[account.id] {
+                HStack {
+                    Text("\(pending.count) 项待同步" + (pending.reason.map { " · \($0)" } ?? ""))
+                        .foregroundStyle(pending.reason == nil ? Color.secondary : MailTheme.Colors.warning)
+                    Spacer()
+                    if pending.reason != nil && !account.syncPaused {
+                        Button("立即重试") { store.retryPending(account) }
+                    }
+                }
+                .font(.caption)
             }
 
             if let error = store.accountErrors[account.id] {
@@ -199,7 +211,11 @@ struct AccountsSettingsView: View {
         case .syncing: return ("同步中", MailTheme.Colors.accent)
         case .backingOff: return ("正在重试", MailTheme.Colors.warning)
         case .authRequired: return ("需要授权", MailTheme.Colors.warning)
-        default: return ("待命", MailTheme.Colors.success)
+        default:
+            if let pending = store.pendingSync[account.id] {
+                return pending.reason == nil ? ("待同步", .secondary) : ("写回失败", MailTheme.Colors.warning)
+            }
+            return ("待命", MailTheme.Colors.success)
         }
     }
 }

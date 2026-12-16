@@ -290,10 +290,12 @@ private struct MessageListHeader: View {
                     if store.mailbox.role == "inbox" {
                         FocusSegmentBar(selection: $store.focusFilter)
                     } else if store.isViewingTrash {
-                        HoverPillButton(title: "清空已删除邮件", systemImage: "trash", destructive: true) {
+                        HoverPillButton(title: store.checkingFolders ? "核对邮件数量…" : store.isEmptyingFolders ? "正在清空…" : "清空已删除邮件",
+                                        systemImage: "trash", destructive: true) {
                             store.requestEmptyFolder(store.mailbox)
                         }
-                        .disabled(store.engine == nil || store.isEmptyingFolders)
+                        .disabled(!store.canEmptyFolders)
+                        .help(store.listFilter == .all ? "永久清空此范围内的邮件" : "请先清除筛选再清空")
                     }
                     Spacer(minLength: 0)
                     Menu {

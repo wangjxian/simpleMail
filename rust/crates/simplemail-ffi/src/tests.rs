@@ -487,6 +487,29 @@ async fn inbox_is_protected_and_subjects_preserve_literal_markup() {
         .unwrap();
     assert_eq!(rows[0].id, id);
     assert_eq!(rows[0].subject, subject);
+    let trash = store
+        .upsert_folder(
+            &account.id,
+            &RemoteFolder {
+                remote_name: "Trash".into(),
+                display_name: "Trash".into(),
+                role: Some(FolderRole::Trash),
+                delimiter: None,
+            },
+        )
+        .unwrap();
+    let mut stale = FfiFolder::from(store.folder(trash).unwrap().unwrap());
+    stale.account_id = "other".into();
+    assert!(
+        matches!(engine.preview_empty_folder(stale).await, Err(MailError::Failed { message }) if message.contains("文件夹已变更"))
+    );
+    engine.set_messages_starred(vec![id], true).unwrap();
+    let pending = engine.pending_sync().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].account_id, account.id);
+    assert_eq!(pending[0].count, 1);
+    assert!(pending[0].reason.is_none());
+    assert!(engine.retry_pending(account.id).is_err());
     engine.shutdown().await;
 }
 

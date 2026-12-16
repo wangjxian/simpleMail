@@ -74,7 +74,7 @@ struct SimpleMailApp: App {
                     .disabled(store.engine == nil)
                 Button("立即同步") { store.perform { try await store.engine?.syncAll() } }
                     .keyboardShortcut("r", modifiers: .command)
-                    .disabled(store.engine == nil)
+                    .disabled(store.engine == nil || !store.syncingAccounts.isEmpty)
             }
         }
 
@@ -163,7 +163,7 @@ private struct MailMenu: View {
     var body: some View {
         Button("打开 SimpleMail", action: showMain)
         Button("新建邮件") { showMain(); store.newMail() }
-        Button("立即同步") { store.perform { try await store.engine?.syncAll() } }.disabled(store.engine == nil)
+        Button("立即同步") { store.perform { try await store.engine?.syncAll() } }.disabled(store.engine == nil || !store.syncingAccounts.isEmpty)
         SettingsLink { Text("设置…") }
         Divider()
         Button("退出 SimpleMail") { NSApp.terminate(nil) }

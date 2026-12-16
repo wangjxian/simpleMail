@@ -7,16 +7,16 @@ use async_imap::{
         AttributeValue, BodyStructure, MailboxDatum, MessageSection, RequestId, Response,
         ResponseCode, SectionPath, Status, rfc4315::UidSetMember,
     },
-    types::{Capabilities, Capability, Mailbox, NameAttribute},
+    types::{Capabilities, Capability, NameAttribute},
 };
 use futures_util::StreamExt;
 use simplemail_core::{
     provider::{
-        DraftUploadOutcome, FolderRole, IdleEvent, ImapCursor, ImapDelta, ImapFlags,
-        ImapFolderSearchHits, MailProvider, MessageLocation, MessageMetadata, MoveOutcome,
-        ProviderError, ProviderFuture, ProviderResult, REMOTE_SEARCH_LIMIT, REMOTE_SEARCH_TIMEOUT,
-        RemoteFolder, RemoteLocation, RemoteMessageState, RemoteSearchHits, RemoteSearchKnown,
-        RemoteSearchPage, SNOOZED_FOLDER, SendOutcome,
+        DraftUploadOutcome, FolderRole, FolderSnapshot, IdleEvent, ImapCursor, ImapDelta,
+        ImapFlags, ImapFolderSearchHits, MailProvider, MessageLocation, MessageMetadata,
+        MoveOutcome, ProviderError, ProviderFuture, ProviderResult, REMOTE_SEARCH_LIMIT,
+        REMOTE_SEARCH_TIMEOUT, RemoteFolder, RemoteLocation, RemoteMessageState, RemoteSearchHits,
+        RemoteSearchKnown, RemoteSearchPage, SNOOZED_FOLDER, SendOutcome,
     },
     sync::SYNC_WINDOW,
 };
@@ -709,6 +709,101 @@ async fn search_uids<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     })
     .await?;
     Ok(found)
+}
+
+async fn folder_snapshot<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    folder: &str,
+    writable: bool,
+) -> ProviderResult<FolderSnapshot> {
+    let mailbox = if writable {
+        session.select(folder).await
+    } else {
+        session.examine(folder).await
+    }
+    .map_err(|error| selection_error(folder, error))?;
+    let validity = mailbox
+        .uid_validity
+        .filter(|v| *v != 0)
+        .ok_or_else(|| ProviderError::Other("IMAP 未提供 UIDVALIDITY".into()))?;
+    // As in folder sync, an empty selection has no UIDs to search or delete.
+    if mailbox.exists == 0 {
+        return Ok(FolderSnapshot::Imap {
+            validity,
+            uids: Vec::new(),
+        });
+    }
+    let mut uids = search_uids(session, "ALL").await?;
+    uids.sort_unstable();
+    uids.dedup();
+    if uids.len() != mailbox.exists as usize || uids.first() == Some(&0) {
+        // Check incomplete SEARCH results independently without fetching message bodies.
+        let mut fetched = checked_fetch(session, "UID FETCH 1:* (UID)", |uid, _| Some(uid)).await?;
+        fetched.sort_unstable();
+        fetched.dedup();
+        if fetched.len() != mailbox.exists as usize
+            || fetched.first() == Some(&0)
+            || uids
+                .iter()
+                .any(|uid| *uid != 0 && fetched.binary_search(uid).is_err())
+        {
+            return Err(ProviderError::Other("文件夹内容已变化，请重新确认".into()));
+        }
+        uids = fetched;
+    }
+    Ok(FolderSnapshot::Imap { validity, uids })
+}
+
+async fn empty_folder<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<T>,
+    folder: &str,
+    expected: Option<&FolderSnapshot>,
+    disable_uidplus: bool,
+) -> ProviderResult<()> {
+    let current = folder_snapshot(session, folder, true).await?;
+    if expected.is_some_and(|saved| *saved != current) {
+        return Err(ProviderError::Permanent(
+            "文件夹内容已变化，请重新确认".into(),
+        ));
+    }
+    let FolderSnapshot::Imap { validity, uids } = current else {
+        unreachable!()
+    };
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let caps = session.capabilities().await.map_err(protocol_error)?;
+    let uidplus = !disable_uidplus && (has(&caps, "UIDPLUS") || has(&caps, "IMAP4rev2"));
+    // ALL includes every live UID up to this point. Newly delivered UIDs must be higher.
+    let range = format!("1:{}", uids.last().unwrap());
+    session
+        .run_command_and_check_ok(format!("UID STORE {range} +FLAGS.SILENT (\\Deleted)"))
+        .await
+        .map_err(protocol_error)?;
+    let expunge = if uidplus {
+        format!("UID EXPUNGE {range}")
+    } else {
+        let mut deleted = search_uids(session, "DELETED").await?;
+        deleted.sort_unstable();
+        if deleted != uids {
+            return Err(ProviderError::Other(
+                "待永久删除的邮件已变化，已停止清空".into(),
+            ));
+        }
+        "EXPUNGE".into()
+    };
+    session
+        .run_command_and_check_ok(expunge)
+        .await
+        .map_err(protocol_error)?;
+    if !matches!(folder_snapshot(session, folder, false).await?,
+        FolderSnapshot::Imap { validity: epoch, uids } if epoch == validity && uids.is_empty())
+    {
+        return Err(ProviderError::Other(
+            "文件夹仍有邮件或已重建，请刷新后重新确认".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn utf8_search<T: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -1442,23 +1537,26 @@ impl MailProvider for ImapProvider {
         }))
     }
 
-    fn empty_folder<'a>(&'a self, folder: &'a str) -> ProviderFuture<'a, ()> {
+    fn folder_snapshot<'a>(&'a self, folder: &'a str) -> ProviderFuture<'a, FolderSnapshot> {
         let folder = folder.to_owned();
-        Box::pin(self.with_session(|session| {
+        Box::pin(self.with_session(move |session| {
+            Box::pin(async move { folder_snapshot(session, &folder, false).await })
+        }))
+    }
+
+    fn empty_folder<'a>(
+        &'a self,
+        folder: &'a str,
+        expected: Option<&'a FolderSnapshot>,
+    ) -> ProviderFuture<'a, ()> {
+        let folder = folder.to_owned();
+        let expected = expected.cloned();
+        let disable_uidplus = self.disable_uidplus;
+        let fallback_moves = self.fallback_moves.clone();
+        Box::pin(self.with_session(move |session| {
             Box::pin(async move {
-                let mailbox: Mailbox = session.select(folder).await.map_err(protocol_error)?;
-                if mailbox.exists == 0 {
-                    return Ok(());
-                }
-                session
-                    .run_command_and_check_ok("UID STORE 1:* +FLAGS.SILENT (\\Deleted)")
-                    .await
-                    .map_err(protocol_error)?;
-                session
-                    .run_command_and_check_ok("EXPUNGE")
-                    .await
-                    .map_err(protocol_error)?;
-                Ok(())
+                let _guard = fallback_moves.lock().await;
+                empty_folder(session, &folder, expected.as_ref(), disable_uidplus).await
             })
         }))
     }
@@ -2134,6 +2232,139 @@ mod tests {
             IdleEvent::Unsupported
         );
         server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_snapshot_accepts_zero_exists_and_cross_checks_incomplete_search()
+    -> crate::Result<()> {
+        for (count, search, fetched, expected) in [
+            (0, "", "", Some(vec![])),
+            (
+                2,
+                "7",
+                "* 1 FETCH (UID 7)\r\n* 2 FETCH (UID 12)\r\n",
+                Some(vec![7, 12]),
+            ),
+            (
+                2,
+                "0",
+                "* 1 FETCH (UID 7)\r\n* 2 FETCH (UID 12)\r\n",
+                Some(vec![7, 12]),
+            ),
+            (2, "7", "* 1 FETCH (UID 7)\r\n* 2 FETCH (UID 7)\r\n", None),
+            (2, "8", "* 1 FETCH (UID 7)\r\n* 2 FETCH (UID 12)\r\n", None),
+        ] {
+            let mut script = vec![(
+                "EXAMINE \"Trash\"".into(),
+                format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 3] valid\r\n"),
+            )];
+            if count > 0 {
+                script.push(("UID SEARCH ALL".into(), format!("* SEARCH {search}\r\n")));
+                script.push(("UID FETCH 1:* (UID)".into(), fetched.into()));
+            }
+            let (mut client, server) = scripted(script).await;
+            let result = folder_snapshot(&mut client, "Trash", false).await;
+            server.await?;
+            if let Some(uids) = expected {
+                assert_eq!(result?, FolderSnapshot::Imap { validity: 3, uids });
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checked_empty_limits_uids_and_rejects_unconfirmed_or_partial_deletes()
+    -> crate::Result<()> {
+        let expected = FolderSnapshot::Imap {
+            validity: 3,
+            uids: vec![7, 12],
+        };
+        for scenario in [
+            "epoch",
+            "replacement",
+            "incomplete",
+            "foreign_deleted",
+            "residual",
+            "ok",
+            "fallback",
+        ] {
+            let epoch = if scenario == "epoch" { 4 } else { 3 };
+            let ids = match scenario {
+                "replacement" => "7 11",
+                "incomplete" => "7",
+                _ => "12 7",
+            };
+            let mut script = vec![
+                (
+                    "SELECT \"Trash\"".into(),
+                    format!("* 2 EXISTS\r\n* OK [UIDVALIDITY {epoch}] valid\r\n"),
+                ),
+                ("UID SEARCH ALL".into(), format!("* SEARCH {ids}\r\n")),
+            ];
+            if scenario == "incomplete" {
+                script.push(("UID FETCH 1:* (UID)".into(), "* 1 FETCH (UID 7)\r\n".into()));
+            }
+            if !matches!(scenario, "epoch" | "replacement" | "incomplete") {
+                let fallback = matches!(scenario, "foreign_deleted" | "fallback");
+                let caps = if fallback { "" } else { " UIDPLUS" };
+                script.push((
+                    "CAPABILITY".into(),
+                    format!("* CAPABILITY IMAP4rev1{caps}\r\n"),
+                ));
+                script.push((
+                    "UID STORE 1:12 +FLAGS.SILENT (\\Deleted)".into(),
+                    String::new(),
+                ));
+                if fallback {
+                    let extra = if scenario == "foreign_deleted" {
+                        " 13"
+                    } else {
+                        ""
+                    };
+                    script.push((
+                        "UID SEARCH DELETED".into(),
+                        format!("* SEARCH 7 12{extra}\r\n"),
+                    ));
+                }
+                if scenario != "foreign_deleted" {
+                    let command = if fallback {
+                        "EXPUNGE"
+                    } else {
+                        "UID EXPUNGE 1:12"
+                    };
+                    script.push((command.into(), String::new()));
+                    let (count, rest) = if scenario == "residual" {
+                        (1, " 7")
+                    } else {
+                        (0, "")
+                    };
+                    script.push((
+                        "EXAMINE \"Trash\"".into(),
+                        format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 3] valid\r\n"),
+                    ));
+                    if count > 0 {
+                        script.push(("UID SEARCH ALL".into(), format!("* SEARCH{rest}\r\n")));
+                    }
+                }
+            }
+            let (mut client, server) = scripted(script).await;
+            let result = empty_folder(&mut client, "Trash", Some(&expected), false).await;
+            server.await?;
+            if matches!(scenario, "ok" | "fallback") {
+                result?;
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ProviderError::Permanent(_) | ProviderError::Other(_))
+                    ),
+                    "{scenario}: {result:?}"
+                );
+            }
+        }
         Ok(())
     }
 

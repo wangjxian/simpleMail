@@ -1,16 +1,18 @@
 # SimpleMail 完整技术方案与 UI 交互细化规范（施工蓝图）
 
 > **修订说明（2026-12-08，评审后）**：macOS 先行，iPhone 与跨设备同步推后；同步范围收窄为「仅邮箱账号配置」；Gmail 保持 REST API；新邮件通知（macOS 系统通知 + 自建 Bark 推到 iPhone）进入 MVP；补齐基础数据表，以及推迟/存档、离线队列、译文回填、代理层的实现细节；验收标准改为可测量指标。
+>
+> **2026-12-10** 更新 M3 收尾和 M4 规划。含 QQ 推迟修复的本地提交 `01e901e` 已通过 M3 真机验收，作为 M4 开发基线。M4 采用免费 Personal Team 真机安装和 iCloud Drive 加密文件同步。
 
 > **最终锁定边界**
 > - **使用定位**：个人自用（零商业中转服务器、无 Google CASA 审核包袱）
-> - **平台与技术栈**：**macOS 先行（macOS 26+）**，iPhone 推后到 M4（Rust Core `Tokio` + 原生 SwiftUI `Swift 6` via Mozilla `UniFFI`）
+> - **平台与技术栈**：**macOS 先行（macOS 26+）**，M4 增加 iPhone 自用版（Rust Core `Tokio` + 原生 SwiftUI `Swift 6` via Mozilla `UniFFI`）
 > - **邮箱接入**：**「直连」**（10 个预置服务商 + 其他 IMAP，按账户选代理）+ **「OAuth2 授权」**（**仅 Google**：Gmail / Google Workspace，在应用设置中配置 OAuth 客户端，**走 Gmail REST API**）
 > - **翻译设计**：引擎与参数统一收口在「设置 → 翻译」（默认 Apple 端侧离线免费 + BYOK DeepL / OpenAI 兼容 LLM / Ollama）；列表不预译、阅读区不双语对照、写信不做复杂翻译，**仅在邮件详情内保留一个「🌐 翻译 / 查看原文」按需按钮**
 > - **写信设计**：标准常规富文本写信（macOS 默认内嵌第三栏并支持弹出独立窗口；iPhone 的 Sheet + 最小化草稿条随 M4 一起做）
-> - **签名**：免费 Apple 个人账号（Personal Team）开发证书签名，MVP 不依赖任何付费 Entitlement
+> - **签名**：macOS 与 M4 iPhone 自用版均采用免费 Personal Team 开发证书签名
 > - **通知**：macOS 系统通知 + 自建 Bark 推送到 iPhone（MVP 阶段 iPhone 不需要安装 SimpleMail）
-> - **同步（推后到 M4）**：只同步邮箱账号配置，方案为 iCloud Drive 加密文件 `vault.smvault`（见 2.2.9）；代理、翻译、通知等属于本机设置，不同步
+> - **M4 同步**只同步邮箱账号配置。Mac 和 iPhone 各自授权访问同一个 iCloud Drive 目录，应用在其中读写加密文件 `vault.smvault`（见 2.2.9）。
 
 ---
 
@@ -21,7 +23,7 @@
 | 平台 | 视图结构 | 窗口与多任务能力 |
 | :--- | :--- | :--- |
 | **macOS（M1–M3）** | `NavigationSplitView` 三栏自适应：<br>- 栏 1（侧边栏）：`190–240 pt`，可折叠<br>- 栏 2（列表）：`260–340 pt`，可拖宽<br>- 栏 3（阅读/写信）：弹性 `≥ 460 pt` | - **内嵌写信 / 独立窗口**：点击「✎ 新邮件」默认在栏 3 打开写信；点右上角 `↗` 弹出为独立 `WindowGroup`，支持同时打开多封草稿<br>- **设置窗口**：原生 `Settings` Scene（`⌘,` 或侧边栏左下角 `⚙️ 设置`）<br>- **菜单栏常驻**：关闭主窗口后退入菜单栏图标，继续收信与发送新邮件通知（Gmail 轮询和 IMAP IDLE 都要求 App 在运行） |
-| **iPhone（M4，推后）** | `NavigationSplitView` 在 iPhone 上自动折叠为「邮箱 → 列表 → 详情」三层（不做自定义抽屉，避免与系统返回手势冲突） | - **草稿最小化**：写信 Sheet 下拉收起自动保存草稿，在列表底部形成细条随时点开续写 |
+| **iPhone（M4）** | `NavigationSplitView` 在 iPhone 上自动折叠为「邮箱 → 列表 → 详情」三层（不做自定义抽屉，避免与系统返回手势冲突） | - **草稿最小化**：写信 Sheet 下拉收起自动保存草稿，在列表底部形成细条随时点开续写 |
 
 ---
 
@@ -266,7 +268,7 @@ SimpleMail/
 - **推迟**：IMAP 和 Gmail 都没有可用的原生推迟接口，统一用服务器上的文件夹实现，这样其他客户端（以及以后的 iPhone 版）也不会在收件箱里看到它：
   - **IMAP**：首次使用时 `CREATE "SimpleMail/Snoozed"`（分隔符按服务器的层级分隔符）；推迟 = 把邮件移到这个文件夹。
   - **Gmail**：创建用户标签 `SimpleMail/Snoozed`；推迟 = 去掉 `INBOX` 并加上这个标签。
-  - **唤醒**：唤醒时间存在本地 `snoozes` 表。到点由 Mac 把邮件移回收件箱、标为未读并发通知；Mac 关机或 App 没运行时，下次启动先处理所有已到期的推迟。
+  - **唤醒**：发起推迟的设备把唤醒时间存在本地 `snoozes` 表，并负责到期补处理。Mac 继续使用本地调度。iPhone 在前台处理到期推迟，退到后台后由系统决定刷新时机，下次回到前台补处理。两台设备都能看到服务器上的移出和回流，唤醒计划只保存在发起设备。 [Apple 后台任务说明](https://developer.apple.com/documentation/BackgroundTasks/choosing-background-strategies-for-your-app)
   - 「所有账户 → 已推迟」= 本地 `snoozes` 表的汇总。
 - **存档**：
   - **Gmail**：去掉 `INBOX` 标签。
@@ -290,7 +292,7 @@ SimpleMail/
 - **凭据存储**：所有授权码、OAuth refresh token、API Key、Bark 密钥都存本机钥匙串（不设置 `kSecAttrSynchronizable`），SQLite 里只存引用。
 - **macOS 签名**：用 Personal Team **开发证书**签名，不用 ad-hoc 的「Sign to Run Locally」。ad-hoc 签名每次重新编译都会变，钥匙串会反复弹授权框。M1 实测「重新编译后读取钥匙串不弹框」。
 - **MVP 用到的能力都不需要付费账号**：App Sandbox（网络客户端、用户选择的文件）、本机钥匙串、本地通知、`ASWebAuthenticationSession`、Translation framework、MenuBarExtra。
-- **iPhone（M4）的限制**：免费账号装到 iPhone 上的签名 7 天过期，过期后要连 Xcode 重装；每台设备最多同时装 3 个这样的 App。到 M4 时再决定是接受每周重签，还是开通付费账号。
+- **iPhone（M4）**用免费 Personal Team 从 Xcode 安装到自用真机。描述文件 7 天过期，届时用同一 Team 和 Bundle ID 重新构建安装。每台设备最多同时安装 3 个此类 App。 [Apple 开发者账号说明](https://developer.apple.com/help/account/basics/about-your-developer-account)
 
 #### 8. 重点 / 其他本地零成本分流规则
 默认采用本地轻量规则（无 API 成本）：
@@ -299,19 +301,20 @@ SimpleMail/
 3. 含 `List-Unsubscribe` / `Precedence: bulk` 邮件头且非 VIP 白名单 → 归入 **其他**；
 4. 其余默认归入 **重点**（右键任意邮件可一键「移至其他 / 移至重点」并记住发件人偏好）。
 
-#### 9. （M4，推后）账号配置同步
+#### 9. M4 账号配置同步（免费 iCloud Drive 方案）
 - **同步范围只有邮箱账号配置**：地址、显示名、发件人名、服务商与服务器参数、签名、颜色与排序，以及凭据（授权码 / OAuth refresh token）。Gmail 账户连同它的 Google Client ID 一起同步，因为 refresh token 和 Client ID 是绑定的。
-- **不同步**：代理配置与账户的代理选择、翻译引擎与 API Key、通知与 Bark、信任白名单、推迟、界面状态（都属于本机设置）。
-- **方案要点**（M4 开工前再定稿）：
-  - **存储位置**：用户通过系统文件选择器选择 iCloud Drive 中的**目录**（如 `iCloud Drive/SimpleMail/`），每台设备各自保存 Security-Scoped Bookmark。必须选目录而不是文件，因为写入时要在同一目录建临时文件再替换。
+- **设备与邮箱数据**：邮件和服务商草稿由各端从 IMAP / Gmail 同步，本地 SQLite 和附件缓存留在各设备。代理与账户代理选择、翻译引擎与 API Key、通知与 Bark、信任白名单、推迟计划和界面状态仍为本机设置。
+- **首次配对**从有账号的一端启用同步，选择 iCloud Drive 目录并生成恢复密钥。另一端点「从 iCloud Drive 恢复账号」，选择同一目录并输入恢复密钥。恢复的凭据写入本机钥匙串。服务商要求重新授权时保留账号配置并提示重新登录。
+- **待样机验证的读写方案**
+  - **目录授权**由用户在系统文件选择器授予。每台设备保存自己的 Security-Scoped Bookmark，重启后尝试恢复访问，授权失效时请用户重新选择。选择目录可以在同一目录协调写入临时文件并替换 `vault.smvault`。 [Apple 目录访问说明](https://developer.apple.com/documentation/uikit/providing-access-to-directories)
   - **加密格式**：
     - 文件头：魔数、格式版本、Argon2id 参数（m=64 MiB / t=3 / p=1）、salt、nonce；
     - 正文：AES-256-GCM 密文，文件头作为附加认证数据（AAD），每次写入都使用新的随机 nonce；
     - 密钥：由 App 生成的高强度恢复密钥派生（分组显示给用户抄写），不让用户自己设口令；恢复密钥存本机钥匙串。
   - **合并**：每条账户记录带 `updated_at` 和 `device_id`；删除时留墓碑（tombstone）记录，否则另一台设备会把已删除的账户合回来。按记录取最新值，时间相同时用 `device_id` 决胜。
   - **冲突处理**：写之前先用 `NSFileCoordinator` 协调读取并合并，再原子替换。读取时把 `NSFileVersion.unresolvedConflictVersionsOfItem` 里的冲突版本也合进来，然后标记为已解决。
-  - **同步时机**：没有 iCloud 容器权限就无法监听文件变化，所以只在 App 回到前台和手动「立即同步」时读取，不承诺"几秒同步"。
-  - **升级口**：将来开通付费账号时，通过 `ConfigSyncProvider` 协议切换到 CloudKit + iCloud 钥匙串（全文统一只用这一个名字）。
+  - **同步时机**为进入前台和手动「立即同步」。文件未下载、目录无权访问、恢复密钥错误或解密失败时保留本地账号与远端文件，提示原因并允许重试。区分「本机已写入」和「另一端已读到」，跨端到达时间由 iCloud Drive 决定。
+- **付费能力以后单独评估**。CloudKit、TestFlight、App Store 和自有 APNs 推送排在免费自用版之后，M4 期间继续由 Mac 发 Bark。 [Apple iOS 能力表](https://developer.apple.com/help/account/reference/supported-capabilities-ios/) · [Apple Developer Program](https://developer.apple.com/help/account/membership/programs-overview/)
 
 #### 10. 中文全文搜索
 - **写入**：在 Rust 里用 `jieba-rs` 对主题、发件人、正文分词，用空格连接后写入 FTS5（`unicode61` 分词器）；查询词同样先分词再查。
@@ -524,7 +527,22 @@ CREATE TABLE settings (
 | **M1：工程骨架与协议联通（macOS）** | Cargo Workspace + `xtask` 构建 macOS XCFramework + macOS App 工程；`ProxyTransport`（明文 / 隐式 TLS / STARTTLS）；10 个直连 Profile；Google OAuth2 + Gmail REST API；4 项技术验证 | 1. 一条命令编出 XCFramework，SwiftUI 成功调用一个 async 接口，并在 Swift 6 严格并发模式下编译通过<br>2. QQ、163（带 `ID`）、iCloud（SMTP 587 STARTTLS）、Gmail REST（走 SOCKS5 代理）四个账户各自能列出文件夹、拉取最近 50 封邮件头、发一封信，并且「已发送」里恰好出现 1 份<br>3. 4 项技术验证都有结论：① 重新编译后读钥匙串不弹框；② SMTP 库能走 SOCKS5 / HTTP CONNECT + STARTTLS；③ `TranslationSession(installedSource:target:)` 的最低系统版本；④ 同意屏幕「In production、未审核」下，refresh token 超过 7 天仍可用（M1 开始时授权，M2 期间检查） |
 | **M2：macOS MVP** | 三栏 UI + 侧边栏树 + 列表 + 阅读（沙箱、CSP、追踪拦截、附件 QuickLook）；常规富文本写信（草稿、Recall、发件箱）；设置 4 页；离线操作队列；按需翻译（Apple / DeepL / LLM）+ 缓存；新邮件通知（系统通知 + Bark）+ 菜单栏常驻；键盘快捷键 | 1. 断网时标记已读、移动共 20 封，联网后 1 分钟内服务器状态与本地一致<br>2. Recall 倒计时内强制退出 App，重启后邮件发出且只发 1 次<br>3. 翻译过的邮件在断网后仍能切换翻译 / 原文<br>4. 翻译安全用例：正文含提示注入的邮件经 LLM 翻译后，没有出现原文之外的链接或图片<br>5. 持续编辑草稿时，远端草稿每分钟最多上传 1 次<br>6. IMAP 账户新邮件到达后 10 秒内出现系统通知和 Bark 推送，Gmail 在轮询间隔 + 10 秒内；重启 App 不重复推送；首次添加账户不推送历史邮件 |
 | **M3：体验闭环** | 会话聚合、重点/其他分流、推迟、存档规则、FTS5 中文搜索 + 远端补搜、深色模式适配 | 1. 本地 1 万封邮件时，两字中文词搜索 < 30 ms（Apple Silicon Mac）<br>2. 推迟到点后 1 分钟内邮件回到收件箱、标为未读并通知；App 没运行时，下次启动立即补处理<br>3. 没有存档文件夹的账户第一次存档时按规则提示创建或禁用 |
-| **M4（推后）：iPhone 与账号同步** | iOS target（`NavigationSplitView`、滑动手势、写信 Sheet、`BGAppRefreshTask`）；账号配置同步（2.2.9）；Bark 深链；可选 `simplemail-pushd` | 开工前先决定：接受 7 天重签，还是开通付费账号；验收标准届时再定 |
+| **M4：iPhone 自用版与账号同步** | iOS target 与 Rust / UniFFI 构建、iPhone 邮件工作流、iCloud Drive 加密账号文件、Bark 深链 | 免费 Personal Team 安装到 iPhone 真机，完成真实邮箱收发和 Mac / iPhone 双向账号配置同步。分步验收见下文。 |
+
+#### M3 收尾（macOS）
+
+实现已合入 `main`（`870d740`）。133 项自动化测试、GreenMail 9 / 9 和双架构构建通过。万封邮件的两字中文检索中位耗时为 1.34–1.87 ms。本地签名 DMG 已完成镜像与应用签名验证。 [M3 验收报告](docs/m3-report.md)
+
+签名版在真实 Gmail 与 QQ IMAP 邮箱通过中文搜索与远端补搜、推迟到点、退出后重启补处理和 QQ 首次归档。Mac 通知和 Bark 手机送达已核实，重点/其他、发件人规则、会话和外观走查结果已记录。本地提交 `01e901e` 包含验收后的 QQ 修复，作为 M4 的 macOS 回归基线。远端 `main` 已包含 M3 功能，验收修复尚在本地分支。 [M3 验收报告](docs/m3-report.md)
+
+#### M4 实施顺序与验收
+
+| 阶段 | 交付 | 完成标准 |
+| :--- | :--- | :--- |
+| **M4.1 iPhone 工程** | 在现有 Xcode 工程增加 iOS target。为 Rust XCFramework 补齐 iPhone 真机与模拟器切片，复用 UniFFI 绑定并适配 iOS 钥匙串、OAuth 回调和 App 生命周期。 | 模拟器编译通过。用 Personal Team 在真机启动并调用 Rust 核心。macOS 双架构仍能构建。根据适配结果确定 iOS 最低版本。 |
+| **M4.2 iPhone 邮件工作流** | 邮箱 → 列表 → 详情导航、重点/其他、会话和搜索、附件预览、滑动动作、写信 Sheet 与草稿恢复。沿用现有直连、Gmail REST 和阅读安全策略，优先跑通手机前台收发。 | 真实 IMAP 和 Gmail 账户均可添加、拉取、阅读、回复和发送。覆盖标记已读、移动、归档、删除，以及断网编辑草稿后重启恢复。 |
+| **M4.3 免费账号同步** | 先在签名 Mac 和 iPhone 上用样例文件验证目录授权、重启后的读写和文件替换，再接入 2.2.9 的加密账号文件、恢复入口及同步状态。 | Mac 创建账号文件 → iPhone 恢复后实际收发 → iPhone 修改账号配置 → Mac 同步读到。重复导入不产生重复账号。覆盖离线修改合并、删除后旧记录不复活、恢复密钥错误、目录授权失效和文件未下载。 |
+| **M4.4 自用验收** | 补齐 iPhone 推迟的前台补处理，验证 Mac → Bark → iPhone 邮件深链。后台刷新按系统调度，记录实测结果。记录免费签名到期后的重新安装步骤。 | 真机从 Bark 定位到正确邮件。iPhone 重签覆盖安装后验证账号、草稿和同步授权，记录需要重新授权的场景。完成 macOS M3 回归与两端真机验收。 |
 
 ### 2.5 测试策略
 - **IMAP / SMTP 集成测试**：本地用容器跑 Dovecot + Postfix（或 GreenMail），覆盖 `CONDSTORE`、`MOVE` / `UIDPLUS`、`IDLE`；再准备一份关闭 `UIDPLUS` 的配置，测试移动后的重新定位。

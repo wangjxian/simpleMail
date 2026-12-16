@@ -44,6 +44,7 @@ enum ReadConnections {
 #[derive(Default)]
 pub(crate) struct AccountRuntime {
     pub gate: RwLock<()>,
+    pub emptying: RwLock<()>,
     pub network: watch::Sender<()>,
     pub queue_auth_paused: AtomicBool,
     pub queue_wakeup: Notify,
@@ -1452,8 +1453,9 @@ fn message_list_query<'a>(
             } else {
                 "t.received_at"
             };
+            // Without statistics SQLite can scan the entire focus index for each candidate thread.
             sql.push_str(&format!(
-                " AND (m.thread_key='' OR NOT EXISTS (SELECT 1 FROM messages t
+                " AND (m.thread_key='' OR NOT EXISTS (SELECT 1 FROM messages t INDEXED BY idx_messages_thread
                 WHERE t.account_id=m.account_id AND t.thread_key=m.thread_key AND {scope}
                 AND ({thread_sort},t.id)>({sort},m.id)"
             ));

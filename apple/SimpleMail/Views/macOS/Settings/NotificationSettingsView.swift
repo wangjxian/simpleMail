@@ -68,6 +68,7 @@ struct NotificationSettingsView: View {
                         }
                     }
                     .formStyle(.grouped)
+                    .disabled(busy)
 
                     Divider()
                         .overlay(MailTheme.Colors.hairline)
@@ -89,7 +90,11 @@ struct NotificationSettingsView: View {
                 MailEmptyState(icon: "bell", title: "邮件资料库尚未打开")
             }
         }
+        .onChange(of: deviceKey) { if !deviceKey.isEmpty { feedback = nil } }
+        .onChange(of: encryptionKey) { if !encryptionKey.isEmpty { feedback = nil } }
+        .onChange(of: settings) { feedback = nil }
         .task {
+            guard settings == nil else { return }
             settings = try? store.engine?.getNotificationSettings()
             hasDeviceKey = (try? KeychainStore.contains("notification:bark:device_key")) == true
             hasEncryptionKey = (try? KeychainStore.contains("notification:bark:encryption_key")) == true

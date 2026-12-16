@@ -2,7 +2,7 @@
 
 一个个人自用的原生 macOS 邮件客户端：Rust 写核心，SwiftUI 写界面，两者通过 [UniFFI](https://github.com/mozilla/uniffi-rs) 连接。不依赖任何中转服务器，邮箱直连服务商；Gmail 走 OAuth2 + Gmail REST API。
 
-> 当前状态：M1（工程骨架与协议联通）、M2（macOS MVP）和 M2.5（性能与内存优化）已完成，M3（会话聚合、推迟、中文全文搜索等）尚未开始，iPhone 版和账号同步推后到 M4。完整规划见 [architecture_and_spec.md](architecture_and_spec.md)。
+> M3 的会话聚合、重点/其他分流、推迟、存档和中文全文搜索已合入 `main`。含 QQ 推迟修复的本地提交 `01e901e` 已通过 macOS 真机验收，并作为 M4 的开发基线。M4 先做 iPhone 自用版，使用免费 Personal Team 签名，再通过 iCloud Drive 加密文件同步邮箱账号配置。详见 [M3 验收报告](docs/m3-report.md) 和 [M3 / M4 规划](architecture_and_spec.md#24-分阶段工程验收清单)。
 
 ## 功能
 

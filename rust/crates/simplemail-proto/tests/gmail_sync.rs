@@ -43,6 +43,7 @@ struct Data {
     expired_metadata_auth: bool,
     bad_metadata: bool,
     next_modify_error: Option<u16>,
+    deliver_during_delete: bool,
     modify_calls: usize,
     modify_requests: Vec<Value>,
     label_requests: Vec<Value>,
@@ -130,7 +131,7 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
     let mut fields = first.split_whitespace();
     let method = fields.next().unwrap();
     let target = fields.next().unwrap();
-    let mut length = 0;
+    let mut length = None;
     let mut token = String::new();
     loop {
         let mut line = String::new();
@@ -139,7 +140,7 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
         }
         let (name, value) = line.split_once(':').unwrap();
         if name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse()?;
+            length = Some(value.trim().parse()?);
         }
         if name.eq_ignore_ascii_case("authorization") {
             token = value.trim().into();
@@ -148,15 +149,22 @@ async fn serve(stream: TcpStream, state: Arc<Mutex<Data>>) -> Result<()> {
             assert_eq!(value.trim(), "message/rfc822");
         }
     }
-    let mut body = vec![0; length];
+    let mut body = vec![0; length.unwrap_or(0)];
     stream.read_exact(&mut body).await?;
-    let response = route(
-        &mut state.lock().unwrap(),
-        method,
-        target,
-        &token,
-        std::str::from_utf8(&body)?,
-    );
+    let response = if method == "POST"
+        && (target.ends_with("/trash") || target.ends_with("/untrash"))
+        && length != Some(0)
+    {
+        reply(411, json!({"error":"Length Required"}))
+    } else {
+        route(
+            &mut state.lock().unwrap(),
+            method,
+            target,
+            &token,
+            std::str::from_utf8(&body)?,
+        )
+    };
     stream.write_all(format!("HTTP/1.1 {} Fixture\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         response.status,response.content_type,response.body.len(),response.body).as_bytes()).await?;
     Ok(())
@@ -518,6 +526,26 @@ fn route(data: &mut Data, method: &str, target: &str, token: &str, body: &str) -
             let (status, body) = metadata(data, path.trim_start_matches("messages/"));
             reply(status, body)
         }
+        ("POST", "messages/batchDelete") => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert!(request["ids"].as_array().unwrap().len() <= 1000);
+            if std::mem::take(&mut data.deliver_during_delete) {
+                data.messages
+                    .insert("just-arrived".into(), Labels::from(["TRASH".into()]));
+            }
+            for id in request["ids"].as_array().unwrap() {
+                let labels = data.messages.remove(id.as_str().unwrap()).unwrap();
+                assert!(labels.contains("TRASH"));
+            }
+            reply(200, json!({}))
+        }
+        ("POST", path) if path.ends_with("/trash") => {
+            let id = path.split('/').nth(1).unwrap();
+            let labels = data.messages.get_mut(id).unwrap();
+            labels.remove("INBOX");
+            labels.insert("TRASH".into());
+            reply(200, json!({"id":id,"labelIds":labels}))
+        }
         ("POST", path) if path.ends_with("/untrash") => {
             let id = path.split('/').nth(1).unwrap();
             let Some(labels) = data.messages.get_mut(id) else {
@@ -745,6 +773,77 @@ async fn gmail_loads_body_and_inline_cid_before_requesting_a_native_attachment()
 
 fn store() -> Result<Arc<MailStore>> {
     gmail_store(MailStore::open_in_memory()?)
+}
+
+#[tokio::test]
+async fn checked_empty_rejects_replacements_and_preserves_new_arrivals() -> Result<()> {
+    let mut data = seeded(1001);
+    for labels in data.messages.values_mut() {
+        *labels = Labels::from(["TRASH".into()]);
+    }
+    let mock = Mock::new(data).await?;
+    let gmail = mock.gmail("fixture")?;
+    let saved = gmail.folder_snapshot("TRASH").await?;
+    assert_eq!(saved.count(), 1001);
+    {
+        let mut data = mock.data.lock().unwrap();
+        let labels = data.messages.remove("m0").unwrap();
+        data.messages.insert("m1200".into(), labels);
+    }
+    assert!(
+        MailProvider::empty_folder(&gmail, "TRASH", Some(&saved))
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.data.lock().unwrap().messages.len(), 1001);
+    let updated = gmail.folder_snapshot("TRASH").await?;
+    mock.data.lock().unwrap().deliver_during_delete = true;
+    assert!(
+        MailProvider::empty_folder(&gmail, "TRASH", Some(&updated))
+            .await
+            .is_err()
+    );
+    let remaining = gmail.folder_snapshot("TRASH").await?;
+    assert_eq!(remaining.count(), 1);
+    assert!(
+        mock.data
+            .lock()
+            .unwrap()
+            .messages
+            .contains_key("just-arrived")
+    );
+    MailProvider::empty_folder(&gmail, "TRASH", Some(&remaining)).await?;
+    assert!(mock.data.lock().unwrap().messages.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn gmail_trash_reaches_server_before_emptying() -> Result<()> {
+    let mock = Mock::new(seeded(2)).await?;
+    let gmail = Arc::new(mock.gmail("fixture")?);
+    let store = store()?;
+    let events = Arc::new(broadcast::channel(32).0);
+    SyncCoordinator::new(store.clone(), events.clone())
+        .sync_account("gmail", &*gmail)
+        .await?;
+    let id = store.unified_messages(FolderRole::Inbox, 1, 0)?[0].id;
+    let trash = store.folder_by_role("gmail", FolderRole::Trash)?.unwrap();
+    let queue = QueueProcessor::new(store.clone(), gmail, events, "gmail".into())?;
+    queue.enqueue_op(id, Operation::Trash { to_folder_id: None })?;
+    queue.drain().await?;
+    assert!(store.pending_ops("gmail")?.is_empty());
+    assert!(
+        mock.data
+            .lock()
+            .unwrap()
+            .messages
+            .values()
+            .any(|labels| labels.contains("TRASH"))
+    );
+    queue.empty_folder(trash.id).await?;
+    assert!(store.message(id)?.is_none());
+    assert_eq!(mock.data.lock().unwrap().messages.len(), 1);
+    Ok(())
 }
 
 #[tokio::test]
