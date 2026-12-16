@@ -2,7 +2,7 @@
 
 一个个人自用的原生 macOS 邮件客户端：Rust 写核心，SwiftUI 写界面，两者通过 [UniFFI](https://github.com/mozilla/uniffi-rs) 连接。不依赖任何中转服务器，邮箱直连服务商；Gmail 走 OAuth2 + Gmail REST API。
 
-> M3 macOS 真机验收基线为 `01e901e`。M4 新增 iPhone 客户端和 Mac、iPhone 的加密账号备份。免费 Personal Team 签名和 iCloud Drive 双向备份恢复已在实体 iPhone 上验证，云端恢复验收使用合成账号。真实邮箱的 iPhone 收发仍待复验。
+> [M3 macOS 真机验收](docs/m3-report.md)以包含 QQ 推迟修复的 `01e901e` 为基线。详见[分阶段验收清单](architecture_and_spec.md#24-分阶段工程验收清单)。M4 新增 iPhone 客户端和 Mac、iPhone 的加密账号备份。免费 Personal Team 签名和 iCloud Drive 双向备份恢复已在实体 iPhone 上验证，云端恢复验收使用合成账号。真实邮箱的 iPhone 收发仍待复验。
 
 ## 功能
 

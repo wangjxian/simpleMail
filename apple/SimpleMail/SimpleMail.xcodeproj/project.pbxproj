@@ -426,6 +426,7 @@
 			baseConfigurationReference = A00000000000000000000036 /* App/Build.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				DEVELOPMENT_TEAM = JVPSV9AASN;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
 			name = Debug;
@@ -435,6 +436,7 @@
 			baseConfigurationReference = A00000000000000000000036 /* App/Build.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				DEVELOPMENT_TEAM = JVPSV9AASN;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
 			name = Release;
