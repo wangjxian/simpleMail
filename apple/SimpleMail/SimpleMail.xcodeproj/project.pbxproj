@@ -20,6 +20,7 @@
 		A00000000000000000020004 /* Platform/AppleTranslationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */; };
 		A00000000000000000020005 /* Platform/NetworkMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010005 /* Platform/NetworkMonitor.swift */; };
 		A00000000000000000020006 /* Platform/NotificationBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010006 /* Platform/NotificationBridge.swift */; };
+		A000000000000000000200F1 /* Platform/NotchNotification.swift in Sources */ = {isa = PBXBuildFile; fileRef = A000000000000000000100F1 /* Platform/NotchNotification.swift */; };
 		F55B00000000000000020006 /* Platform/RemotePush.swift in Sources */ = {isa = PBXBuildFile; fileRef = F55B00000000000000010006 /* Platform/RemotePush.swift */; };
 		A00000000000000000020007 /* Platform/QuarantineHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010007 /* Platform/QuarantineHelper.swift */; };
 		A00000000000000000020008 /* State/AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010008 /* State/AppStore.swift */; };
@@ -98,6 +99,7 @@
 		A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AppleTranslationBridge.swift; sourceTree = "<group>"; };
 		A00000000000000000010005 /* Platform/NetworkMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NetworkMonitor.swift; sourceTree = "<group>"; };
 		A00000000000000000010006 /* Platform/NotificationBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NotificationBridge.swift; sourceTree = "<group>"; };
+		A000000000000000000100F1 /* Platform/NotchNotification.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NotchNotification.swift; sourceTree = "<group>"; };
 		F55B00000000000000010006 /* Platform/RemotePush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/RemotePush.swift; sourceTree = "<group>"; };
 		A00000000000000000010007 /* Platform/QuarantineHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/QuarantineHelper.swift; sourceTree = "<group>"; };
 		A00000000000000000010008 /* State/AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/AppStore.swift; sourceTree = "<group>"; };
@@ -189,6 +191,7 @@
 				A00000000000000000010004 /* Platform/AppleTranslationBridge.swift */,
 				A00000000000000000010005 /* Platform/NetworkMonitor.swift */,
 				A00000000000000000010006 /* Platform/NotificationBridge.swift */,
+				A000000000000000000100F1 /* Platform/NotchNotification.swift */,
 				F55B00000000000000010006 /* Platform/RemotePush.swift */,
 				A00000000000000000010007 /* Platform/QuarantineHelper.swift */,
 				A00000000000000000010008 /* State/AppStore.swift */,
@@ -345,6 +348,7 @@
 				A00000000000000000020004 /* Platform/AppleTranslationBridge.swift in Sources */,
 				A00000000000000000020005 /* Platform/NetworkMonitor.swift in Sources */,
 				A00000000000000000020006 /* Platform/NotificationBridge.swift in Sources */,
+				A000000000000000000200F1 /* Platform/NotchNotification.swift in Sources */,
 				F55B00000000000000020006 /* Platform/RemotePush.swift in Sources */,
 				A00000000000000000020007 /* Platform/QuarantineHelper.swift in Sources */,
 				A00000000000000000020008 /* State/AppStore.swift in Sources */,

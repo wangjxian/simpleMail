@@ -17,6 +17,7 @@ struct PhoneConversationView: View {
     @State private var selected: FfiMessageSummary?
     @State private var historyError: String?
     @State private var ready = false
+    @State private var showingConversation = false
 
     var body: some View {
         let message = selected ?? anchor
@@ -24,55 +25,86 @@ struct PhoneConversationView: View {
             if anchor.threadCount <= 1 || ready {
                 PhoneMessageView(mailbox: mailbox, engine: engine, message: message,
                     isCurrent: { isCurrent() && (selected ?? anchor).id == message.id },
-                    move: move, snooze: snooze, filterSender: filterSender, composeReply: composeReply)
+                    move: move, snooze: snooze, filterSender: filterSender, composeReply: composeReply
+                ) { summary in
+                    if let index = members.firstIndex(where: { $0.id == summary.id }) {
+                        members[index] = summary
+                    }
+                }
             } else {
                 ProgressView("正在读取会话…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if members.count > 1 {
-                    Menu {
-                        ForEach(members, id: \.id) { member in
-                            Button {
-                                selected = member
-                            } label: {
-                                Text(member.displaySubject)
-                                let sender = member.fromName.isEmpty ? member.fromAddr : member.fromName
-                                Text("\(sender) · \(MailDateFormatter.detailTimestamp(for: member.receivedAt))")
-                                if member.id == message.id { Image(systemName: "checkmark") }
-                            }
-                        }
+        .toolbar {
+            if members.count > 1 {
+                ToolbarItem(placement: .principal) {
+                    Button {
+                        mailbox.presentingMessagePanel = true
+                        showingConversation = true
                     } label: {
-                        HStack {
-                            Label("会话共 \(members.count) 封邮件", systemImage: "bubble.left.and.bubble.right")
-                            Spacer()
-                            Image(systemName: "chevron.down").font(.caption).accessibilityHidden(true)
+                        HStack(spacing: 4) {
+                            Text("会话 · \(members.count) 封")
+                            Image(systemName: "chevron.down").font(.caption2)
                         }
-                        .font(.subheadline)
+                        .font(.subheadline.weight(.semibold))
                         .frame(minHeight: 44)
-                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal)
-                    .background(MailTheme.Colors.surfaceSubtle)
-                } else if let historyError {
-                    Text(historyError).font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+                    .accessibilityHint("查看会话中的全部邮件")
                 }
             }
-            .task(id: anchor.id) {
-                guard anchor.threadCount > 1 else { return }
-                do {
-                    let history = try await Task.detached(priority: .userInitiated) { [engine, id = anchor.id] in
-                        try engine.listThreadMessages(messageId: id)
-                    }.value
-                    guard !Task.isCancelled, isCurrent() else { return }
-                    members = history
-                    selected = members.first(where: { !$0.isRead }) ?? members.first(where: { $0.id == anchor.id }) ?? members.last
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    historyError = "无法读取会话。\(phoneError(error))"
+        }
+        .sheet(isPresented: $showingConversation, onDismiss: { mailbox.presentingMessagePanel = false }) {
+            NavigationStack {
+                ScrollViewReader { proxy in
+                    List(members, id: \.id) { member in
+                        let current = member.id == message.id
+                        Button {
+                            selected = member
+                            showingConversation = false
+                        } label: {
+                            HStack {
+                                PhoneMessageRow(message: member, grouped: false, account: nil)
+                                if current {
+                                    Image(systemName: "checkmark").foregroundStyle(MailTheme.Colors.accent)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(current ? .isSelected : [])
+                    }
+                    .onAppear { proxy.scrollTo(message.id, anchor: .center) }
                 }
-                ready = true
+                .navigationTitle("会话 · \(members.count) 封")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showingConversation = false }
+                    }
+                }
             }
+            .presentationDetents([.medium, .large])
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let historyError {
+                Text(historyError).font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+            }
+        }
+        .task(id: anchor.id) {
+            guard anchor.threadCount > 1 else { return }
+            do {
+                let history = try await Task.detached(priority: .userInitiated) { [engine, id = anchor.id] in
+                    try engine.listThreadMessages(messageId: id)
+                }.value
+                guard !Task.isCancelled, isCurrent() else { return }
+                members = history
+                selected = members.first(where: { !$0.isRead }) ?? members.first(where: { $0.id == anchor.id }) ?? members.last
+            } catch {
+                guard !Task.isCancelled else { return }
+                historyError = "无法读取会话。\(phoneError(error))"
+            }
+            ready = true
+        }
     }
 }
 
@@ -85,6 +117,7 @@ private struct PhoneMessageView: View {
     let snooze: ([Int64]) -> Void
     let filterSender: (FfiAddress) -> Void
     let composeReply: (FfiComposeInput) -> Void
+    let updateMember: (FfiMessageSummary) -> Void
     @Environment(\.dynamicTypeSize) private var dynamicType
     @Environment(\.colorScheme) private var colorScheme
     @State private var loaded: FfiMessageDetail?
@@ -181,6 +214,9 @@ private struct PhoneMessageView: View {
             }
         }
         .task(id: LoadKey(id: message.id, retry: retry)) { await readMessage() }
+        .onChange(of: detail?.summary) { _, summary in
+            if let summary { updateMember(summary) }
+        }
         .onChange(of: mailbox.messageRevision) { _, _ in refreshFlags() }
         .onChange(of: showRemoteImages) { _, _ in remoteFailed = false }
         .onDisappear { actionTask?.cancel(); actionTask = nil }

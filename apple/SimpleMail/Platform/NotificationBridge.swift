@@ -45,11 +45,43 @@ final class NotificationBridge: NSObject, SystemNotificationBridge, UNUserNotifi
         return UInt16((time.hour ?? 0) * 60 + (time.minute ?? 0))
     }
 
+    #if os(macOS)
+    @MainActor private var incoming: [FfiSystemNotification] = []
+
+    // Check permission once per burst to preserve delivery order across the suspension.
+    @MainActor private func present(_ mail: FfiSystemNotification) async {
+        incoming.append(mail)
+        guard incoming.count == 1 else { return }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        let show = UserDefaults.standard.bool(forKey: NotchNotification.preference)
+            && settings.authorizationStatus == .authorized && settings.alertSetting == .enabled
+            && settings.showPreviewsSetting != .never && NotchNotification.canPresent
+        for item in incoming {
+            let presented = show && NotchNotification.shared.show(item) {
+                self.route(item.accountId, item.messageId, false)
+            }
+            post(item, passive: presented)
+        }
+        incoming.removeAll()
+    }
+    #endif
+
     func deliverNotification(notification: FfiSystemNotification) throws {
+        #if os(macOS)
+        if !notification.isOutboxFailure && UserDefaults.standard.bool(forKey: NotchNotification.preference) {
+            Task { @MainActor in await self.present(notification) }
+            return
+        }
+        #endif
+        post(notification, passive: false)
+    }
+
+    private func post(_ notification: FfiSystemNotification, passive: Bool) {
         let content = UNMutableNotificationContent()
         content.title = notification.isOutboxFailure ? "邮件发送失败" : notification.title
         content.body = notification.body
-        content.sound = .default
+        if passive { content.interruptionLevel = .passive }
+        else { content.sound = .default }
         content.threadIdentifier = notification.accountId
         content.userInfo = ["accountId": notification.accountId, "messageId": notification.messageId, "outbox": notification.isOutboxFailure]
         let request = UNNotificationRequest(identifier: "\(notification.accountId):\(notification.isOutboxFailure):\(notification.messageId)", content: content, trigger: nil)
@@ -77,6 +109,8 @@ final class NotificationBridge: NSObject, SystemNotificationBridge, UNUserNotifi
                   await RemotePush.shared.active(push) != nil else { return [] }
             return [.banner, .list, .sound, .badge]
         }
+        #else
+        if notification.request.content.interruptionLevel == .passive { return [.list] }
         #endif
         return [.banner, .list, .sound]
     }

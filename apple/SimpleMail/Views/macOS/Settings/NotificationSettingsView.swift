@@ -1,3 +1,4 @@
+import Intents
 import SimpleMailCore
 import SwiftUI
 
@@ -7,6 +8,7 @@ struct NotificationSettingsView: View {
     @State private var pushDraft = PushSettings.Draft()
     @State private var feedback: SettingsMessage?
     @State private var busy = false
+    @State private var notch = UserDefaults.standard.bool(forKey: NotchNotification.preference)
 
     var body: some View {
         Group {
@@ -17,7 +19,20 @@ struct NotificationSettingsView: View {
                             PushSettings(engine: engine, accounts: store.accounts, draft: $pushDraft)
                         }
                         Section {
-                            Toggle("启用 macOS 系统通知", isOn: settings.systemEnabled)
+                            Toggle("启用 Mac 通知", isOn: settings.systemEnabled)
+                            Picker("新邮件提醒", selection: $notch) {
+                                Text("系统通知").tag(false)
+                                Text("灵动岛").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            if notch {
+                                HStack {
+                                    Text("顶部显示 5 秒，悬停暂停。通知中心静默保留记录。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("预览") { NotchNotification.shared.preview() }
+                                }
+                            }
                             if !store.accounts.isEmpty {
                                 ForEach(store.accounts, id: \.id) { account in
                                     Toggle(isOn: accountEnabled(account.id)) {
@@ -40,7 +55,7 @@ struct NotificationSettingsView: View {
                                 }
                             }
                         } header: {
-                            Text("系统通知")
+                            Text("Mac 通知")
                         }
                     }
                     .formStyle(.grouped)
@@ -52,7 +67,7 @@ struct NotificationSettingsView: View {
                     HStack(spacing: 10) {
                         SettingsFeedback(feedback: feedback, busy: busy)
                         Spacer()
-                        Button("保存系统通知设置") { save() }
+                        Button("保存 Mac 通知设置") { save() }
                             .buttonStyle(.borderedProminent)
                     }
                     .disabled(busy)
@@ -66,6 +81,7 @@ struct NotificationSettingsView: View {
         }
         .onChange(of: pushDraft) { feedback = nil }
         .onChange(of: RemotePush.shared.status) { feedback = nil }
+        .onChange(of: notch) { feedback = nil }
         .onChange(of: settings) { feedback = nil }
         .task {
             guard settings == nil else { return }
@@ -100,9 +116,13 @@ struct NotificationSettingsView: View {
             defer { busy = false }
             do {
                 try engine.saveNotificationSettings(settings: settings)
+                UserDefaults.standard.set(notch, forKey: NotchNotification.preference)
+                if !notch || !settings.systemEnabled { NotchNotification.shared.reset() }
                 if settings.systemEnabled, try await !NotificationBridge.authorize() {
-                    feedback = SettingsMessage("系统通知设置已保存。请在系统设置中允许 SimpleMail 通知。", .warning)
-                } else { feedback = SettingsMessage("系统通知设置已保存", .success) }
+                    feedback = SettingsMessage("Mac 通知设置已保存。请在系统设置中允许 SimpleMail 通知。", .warning)
+                } else if settings.systemEnabled && notch, await INFocusStatusCenter.default.requestAuthorization() != .authorized {
+                    feedback = SettingsMessage("已保存。未获专注状态权限，灵动岛仅遵循应用内免打扰时段。", .warning)
+                } else { feedback = SettingsMessage("Mac 通知设置已保存", .success) }
             } catch { feedback = SettingsMessage(message(for: error), .error) }
         }
     }

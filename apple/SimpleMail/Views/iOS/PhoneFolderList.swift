@@ -4,6 +4,8 @@ import SwiftUI
 struct PhoneFolderList: View {
     let mailbox: PhoneMailbox
     let open: (Mailbox) -> Void
+    @AppStorage("phone.unifiedFoldersExpanded") private var unifiedExpanded = true
+    @AppStorage("phone.mailboxesExpanded") private var mailboxesExpanded = true
     @State private var expanded: Set<String> = []
     @State private var newFolderAccount: FfiAccount?
     @State private var newFolderName = ""
@@ -35,13 +37,13 @@ struct PhoneFolderList: View {
                     }
                 }
             }
-            Section("所有账户") {
+            folderSection("所有账户", expanded: $unifiedExpanded) {
                 ForEach(MailFolderPresentation.unifiedFolders, id: \.key) { entry in
                     row(entry.title, icon: entry.icon, count: mailbox.count(for: entry.key),
                         countLabel: countLabel(for: entry.key), target: .unified(entry.key))
                 }
             }
-            Section("邮箱") {
+            folderSection("邮箱", expanded: $mailboxesExpanded, count: mailbox.accounts.count) {
                 ForEach(mailbox.accounts, id: \.id) { account in
                     let isExpanded = Binding(
                         get: { expanded.contains(account.id) },
@@ -98,6 +100,30 @@ struct PhoneFolderList: View {
             }
         } message: { folder in
             Text(MailFolderPresentation.folderTitle(folder, accounts: mailbox.accounts))
+        }
+    }
+
+    private func folderSection<Content: View>(_ title: String, expanded: Binding<Bool>, count: Int? = nil,
+                                              @ViewBuilder content: () -> Content) -> some View {
+        Section {
+            if expanded.wrappedValue { content() }
+        } header: {
+            Button {
+                withAnimation { expanded.wrappedValue.toggle() }
+            } label: {
+                HStack {
+                    Text(title)
+                    if let count { Text(count, format: .number).foregroundStyle(.secondary) }
+                    Spacer()
+                    Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.forward")
+                        .font(.caption.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded.wrappedValue ? "已展开" : "已收起")
         }
     }
 

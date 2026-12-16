@@ -641,7 +641,7 @@ private struct LoadOlderButton: View {
     }
 }
 
-private struct PhoneMessageRow: View, Equatable {
+struct PhoneMessageRow: View, Equatable {
     let message: FfiMessageSummary
     let grouped: Bool
     let account: FfiAccount?

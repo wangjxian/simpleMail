@@ -205,6 +205,7 @@ private struct ReadingPane: View {
     @Environment(\.colorScheme) private var colorScheme
     let detail: FfiMessageDetail
     @State private var showSender = false
+    @State private var showConversation = false
     @State private var senderHovered = false
     @State private var allRecipients = false
     /// nil uses the message's automatic preference.
@@ -241,14 +242,16 @@ private struct ReadingPane: View {
     }
     private var sender: String { detail.summary.fromName.isEmpty ? detail.summary.fromAddr : detail.summary.fromName }
 
+    private var compactConversation: Bool { store.threadMessages.count > 4 }
+
     var body: some View {
         VStack(spacing: 0) {
             let messages = store.threadMessages
-            let index = messages.count > 1 ? messages.firstIndex { $0.id == detail.summary.id } : nil
-            if let index { collapsedStrip(messages[..<index], anchor: .bottom) }
+            let index = !compactConversation && messages.count > 1 ? messages.firstIndex { $0.id == detail.summary.id } : nil
+            if let index { collapsedMessages(messages[..<index]) }
             // The active card keeps its identity as messages move above or below it.
             readingCard.id("active-message")
-            if let index { collapsedStrip(messages.dropFirst(index + 1), anchor: .top) }
+            if let index { collapsedMessages(messages.dropFirst(index + 1)) }
         }
         .background(MailTheme.Colors.surfaceCanvas)
         .toolbar { readingToolbar }
@@ -298,22 +301,37 @@ private struct ReadingPane: View {
         .background(MailTheme.Colors.surfaceCanvas)
     }
 
-    @ViewBuilder
-    private func collapsedStrip(_ messages: ArraySlice<FfiMessageSummary>, anchor: UnitPoint) -> some View {
-        if messages.count > 3 {
-            ScrollView {
-                LazyVStack(spacing: 0) { collapsedMessages(messages) }
+    private var conversationPicker: some View {
+        let messages = store.threadMessages
+        return Button { showConversation.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                Text("会话 · \(messages.count) 封")
+                Image(systemName: "chevron.down").font(.caption2)
             }
-            .defaultScrollAnchor(anchor)
-            .frame(maxHeight: 150)
-        } else {
-            collapsedMessages(messages)
+        }
+        .controlSize(.small)
+        .fixedSize()
+        .help("查看会话中的全部邮件")
+        .popover(isPresented: $showConversation, arrowEdge: .bottom) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) { collapsedMessages(messages[...]) }
+                        .padding(.vertical, 8)
+                }
+                .frame(width: 480, height: min(368, CGFloat(messages.count) * 44 + 16))
+                .onAppear { proxy.scrollTo(detail.summary.id, anchor: .center) }
+            }
         }
     }
 
     private func collapsedMessages(_ messages: ArraySlice<FfiMessageSummary>) -> some View {
         ForEach(messages, id: \.id) { summary in
-            Button { store.expandThreadMessage(summary) } label: {
+            let current = summary.id == detail.summary.id
+            Button {
+                showConversation = false
+                store.expandThreadMessage(summary)
+            } label: {
                 HStack(spacing: 8) {
                     SenderAvatar(name: summary.fromName, email: summary.fromAddr, size: 24)
                     Text(summary.fromName.isEmpty ? summary.fromAddr : summary.fromName)
@@ -338,21 +356,22 @@ private struct ReadingPane: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                    Image(systemName: "chevron.down")
-                        .foregroundStyle(.secondary)
+                    Image(systemName: current ? "checkmark" : "chevron.down")
+                        .foregroundStyle(current ? MailTheme.Colors.accent : Color.secondary)
                         .accessibilityHidden(true)
                 }
                 .font(.system(size: 12))
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(MailTheme.Colors.surfaceSubtle, in: RoundedRectangle(cornerRadius: MailTheme.Radius.sm))
+                .background(current ? MailTheme.Colors.accentSoft : MailTheme.Colors.surfaceSubtle, in: RoundedRectangle(cornerRadius: MailTheme.Radius.sm))
                 .overlay(RoundedRectangle(cornerRadius: MailTheme.Radius.sm).strokeBorder(MailTheme.Colors.hairline, lineWidth: 0.75))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 14)
             .padding(.vertical, 3)
-            .accessibilityHint("展开邮件")
+            .accessibilityAddTraits(current ? .isSelected : [])
+            .accessibilityHint(current ? "当前邮件" : "展开邮件")
         }
     }
 
@@ -368,6 +387,7 @@ private struct ReadingPane: View {
         languagePack = nil
         languagePackFeedback = nil
         showSender = false
+        showConversation = false
         allRecipients = false
         downloads = [:]
         downloading = []
@@ -555,10 +575,16 @@ private struct ReadingPane: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: translated?.subject ?? (detail.summary.subject.isEmpty ? "无主题" : detail.summary.subject))
-                    .font(.system(size: 19, weight: .bold))
-                    .lineSpacing(2)
-                    .textSelection(.enabled)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(verbatim: translated?.subject ?? (detail.summary.subject.isEmpty ? "无主题" : detail.summary.subject))
+                        .font(.system(size: 19, weight: .bold))
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                    if compactConversation {
+                        Spacer(minLength: 0)
+                        conversationPicker
+                    }
+                }
 
                 if let translated {
                     HStack(spacing: 5) {
