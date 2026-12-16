@@ -23,6 +23,9 @@
 		A000000000000000000200F1 /* Platform/NotchNotification.swift in Sources */ = {isa = PBXBuildFile; fileRef = A000000000000000000100F1 /* Platform/NotchNotification.swift */; };
 		F55B00000000000000020006 /* Platform/RemotePush.swift in Sources */ = {isa = PBXBuildFile; fileRef = F55B00000000000000010006 /* Platform/RemotePush.swift */; };
 		A00000000000000000020007 /* Platform/QuarantineHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010007 /* Platform/QuarantineHelper.swift */; };
+		A00000000000000000020017 /* Platform/AgentSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010017 /* Platform/AgentSocket.swift */; };
+		A00000000000000000020018 /* Platform/AgentAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010018 /* Platform/AgentAccess.swift */; };
+		A00000000000000000020019 /* Platform/AgentActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010019 /* Platform/AgentActions.swift */; };
 		A00000000000000000020008 /* State/AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010008 /* State/AppStore.swift */; };
 		A00000000000000000020009 /* State/ComposeDraftState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000010009 /* State/ComposeDraftState.swift */; };
 		A0000000000000000002000A /* Views/macOS/ComposeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0000000000000000001000A /* Views/macOS/ComposeView.swift */; };
@@ -102,6 +105,9 @@
 		A000000000000000000100F1 /* Platform/NotchNotification.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/NotchNotification.swift; sourceTree = "<group>"; };
 		F55B00000000000000010006 /* Platform/RemotePush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/RemotePush.swift; sourceTree = "<group>"; };
 		A00000000000000000010007 /* Platform/QuarantineHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/QuarantineHelper.swift; sourceTree = "<group>"; };
+		A00000000000000000010017 /* Platform/AgentSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AgentSocket.swift; sourceTree = "<group>"; };
+		A00000000000000000010018 /* Platform/AgentAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AgentAccess.swift; sourceTree = "<group>"; };
+		A00000000000000000010019 /* Platform/AgentActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform/AgentActions.swift; sourceTree = "<group>"; };
 		A00000000000000000010008 /* State/AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/AppStore.swift; sourceTree = "<group>"; };
 		A00000000000000000010009 /* State/ComposeDraftState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = State/ComposeDraftState.swift; sourceTree = "<group>"; };
 		A0000000000000000001000A /* Views/macOS/ComposeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Views/macOS/ComposeView.swift; sourceTree = "<group>"; };
@@ -194,6 +200,9 @@
 				A000000000000000000100F1 /* Platform/NotchNotification.swift */,
 				F55B00000000000000010006 /* Platform/RemotePush.swift */,
 				A00000000000000000010007 /* Platform/QuarantineHelper.swift */,
+				A00000000000000000010017 /* Platform/AgentSocket.swift */,
+				A00000000000000000010018 /* Platform/AgentAccess.swift */,
+				A00000000000000000010019 /* Platform/AgentActions.swift */,
 				A00000000000000000010008 /* State/AppStore.swift */,
 				A00000000000000000010009 /* State/ComposeDraftState.swift */,
 				A0000000000000000001000A /* Views/macOS/ComposeView.swift */,
@@ -351,6 +360,9 @@
 				A000000000000000000200F1 /* Platform/NotchNotification.swift in Sources */,
 				F55B00000000000000020006 /* Platform/RemotePush.swift in Sources */,
 				A00000000000000000020007 /* Platform/QuarantineHelper.swift in Sources */,
+				A00000000000000000020017 /* Platform/AgentSocket.swift in Sources */,
+				A00000000000000000020018 /* Platform/AgentAccess.swift in Sources */,
+				A00000000000000000020019 /* Platform/AgentActions.swift in Sources */,
 				A00000000000000000020008 /* State/AppStore.swift in Sources */,
 				A00000000000000000020009 /* State/ComposeDraftState.swift in Sources */,
 				A0000000000000000002000A /* Views/macOS/ComposeView.swift in Sources */,

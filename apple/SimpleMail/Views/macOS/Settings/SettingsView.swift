@@ -1,7 +1,7 @@
 import SimpleMailCore
 import SwiftUI
 
-enum SettingsTab { case accounts, translation, notifications, general }
+enum SettingsTab { case accounts, translation, notifications, general, agent }
 
 struct SettingsView: View {
     @Environment(AppStore.self) private var store
@@ -21,6 +21,9 @@ struct SettingsView: View {
             GeneralProxySettingsView()
                 .tabItem { Label("常规与代理", systemImage: "slider.horizontal.3") }
                 .tag(SettingsTab.general)
+            AgentSettingsView()
+                .tabItem { Label("Agent 接入", systemImage: "terminal") }
+                .tag(SettingsTab.agent)
         }
         .frame(width: 740, height: 580)
     }

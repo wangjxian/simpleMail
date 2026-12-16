@@ -101,6 +101,7 @@ final class AppStore {
 
     let incoming = IncomingCompose()
     let widget = WidgetCounts()
+    let agentAccess = AgentAccess()
     var engine: SimpleMailEngine?
     var startupError: String?
     private(set) var accounts: [FfiAccount] = [] {
@@ -324,6 +325,7 @@ final class AppStore {
             if draft === inlineCompose && !isMainWindowVisible { openMain?() }
             return "草稿未能保存。\(draft.status)"
         }
+        agentAccess.stop()
         cancelListRefresh()
         monitor = nil
         await flagTask?.value

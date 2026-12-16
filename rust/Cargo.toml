@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/simplemail-core", "crates/simplemail-proto", "crates/simplemail-ffi", "crates/simplemail-mime", "crates/simplemail-translate", "crates/simplemail-notify", "xtask"]
+members = ["crates/simplemail-cli", "crates/simplemail-core", "crates/simplemail-proto", "crates/simplemail-ffi", "crates/simplemail-mime", "crates/simplemail-translate", "crates/simplemail-notify", "xtask"]
 resolver = "3"
 
 [workspace.package]

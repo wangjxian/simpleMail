@@ -134,6 +134,36 @@ python3 -B apple/prepare-integrations.py --extensions --mail-client
 
 备份格式 v1 最大为 4 MiB。文件头为 8 字节标识 `SMVAULT\0`、1 字节版本号、16 字节随机盐、12 字节随机 nonce，随后是密文和 16 字节认证标签。CryptoKit 使用 HKDF-SHA256 从 App 生成的 256 位随机恢复密钥派生 AES-256-GCM 密钥，文件头也参与认证。该格式接受 App 生成的高熵恢复密钥。请选择系统文件选择器中实际可用的文件，iCloud Drive 负责文件传输。
 
+## Codex 通过本地 CLI 操作邮件
+
+使用包含「Agent 接入」设置的 macOS 版 SimpleMail。先按上文构建并运行 App，再从仓库根目录安装 CLI 和 Codex Skill。下面的命令适用于首次安装，确保 `~/.local/bin` 在 PATH 中。
+
+```sh
+cargo install --locked --path rust/crates/simplemail-cli --root "$HOME/.local"
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/simplemail"
+cp -n skills/simplemail/SKILL.md "${CODEX_HOME:-$HOME/.codex}/skills/simplemail/"
+```
+
+在「设置 → Agent 接入」开启本机 CLI，勾选邮箱，按需开放附件、写草稿、整理邮件或移到废纸篓。关闭接口或退出 App 会清空授权。App 可留在菜单栏。新建 Codex 会话，用 `$simplemail 总结工作邮箱最近的未读邮件` 调用。
+
+**授权范围是当前 macOS 用户。** App 和 CLI 通过沙盒容器中的 Unix Socket 通信，检查双方的用户 ID。同一用户下的其他本地进程也能使用已开放的权限。读取包括已有草稿和发件箱。草稿可能同步到服务器。CLI 不接触钥匙串，不启动第二套同步引擎。
+
+```sh
+simplemail accounts
+# 将下方的 ID 替换成 accounts 返回的邮箱 id
+account='ID'
+simplemail list --account "$account" --unread --limit 10
+simplemail search '会议' --account "$account"
+simplemail read 123 --account "$account"
+printf '%s' '收到，谢谢。' | simplemail reply 123 --account "$account" --body-file -
+simplemail draft send 456 --account "$account"
+simplemail --help
+```
+
+输出为 JSON。read 不标记已读，正文最多 64,000 字符，附件下载上限 25 MiB。reply 只创建草稿，draft send 打开撰写窗口，返回 `awaiting_user` 后仍需手动发送。整理操作返回 `applied_locally` 表示本地已更新，服务端同步可能尚未完成。写入超时先回查，创建草稿不会自动去重。
+
+隔离联调可在完成 Debug 构建后运行 `cargo build --manifest-path rust/Cargo.toml -p simplemail-cli` 和 `python3 apple/tests/agent-smoke.py apple/DerivedData/Build/Products/Debug`（按实际构建路径调整）。测试使用临时签名的独立沙盒、暂停同步的合成邮箱与真实 CLI。
+
 ## 测试
 
 ```sh
